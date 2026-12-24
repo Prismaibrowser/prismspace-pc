@@ -1,0 +1,19 @@
+# Audited Gitleaks baseline for legacy commit fingerprints and historical false positives.
+# New commits and future changes are still strictly scanned by `gitleaks detect`.
+
+# False positive: curl documentation header example (deleted in HEAD)
+399f8acf800d7f6c58d7c53675ff12e8078fbd71:model/DEPLOYMENT.md:curl-auth-header:17
+
+# False positives: browser localStorage key names (deleted in HEAD)
+32c211a39db7587998f90e7b7bc75dea31fe1c23:components/tools/HabitTracker.tsx:generic-api-key:22
+79f440da31d158c87bd2fef40aeaf1a9418df9dd:public/dev-space/habit-tracker.html:generic-api-key:87
+79f440da31d158c87bd2fef40aeaf1a9418df9dd:public/dev-space/shortcut-reference.html:generic-api-key:50
+602318a0bd9fbbb25b6c87d62bea272316f66c20:dev-space/habit-tracker.html:generic-api-key:87
+602318a0bd9fbbb25b6c87d62bea272316f66c20:dev-space/shortcut-reference.html:generic-api-key:50
+
+# Remediated historical commits (files removed from HEAD; exposed keys must be rotated/revoked)
+56fd96614b9e4bcde3c66f410155db6426ddb907:tests/test_openrouter_byok.mjs:generic-api-key:118
+56fd96614b9e4bcde3c66f410155db6426ddb907:backend/hive_api.py:generic-api-key:667
+b72d62bfdcf68822c69301f6aa6c8b72fe91aa79:backend/hive_api.py:generic-api-key:651
+3329f08fa7a850fa432d7010174aa39a0a0f23af:hive-backend/hive_api.py:generic-api-key:384
+ad3d76cf264985ff56d6d07e3ebf9699cc402fab:hive-backend/hive_api.py:generic-api-key:347

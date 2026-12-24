@@ -1154,7 +1154,9 @@ async def _call_nvidia(
 ) -> str:
     """Call NVIDIA NIM API (OpenAI-compatible) for nvidia/nemotron-3.5-lightning-30b-a3b with thinking."""
     from openai import AsyncOpenAI
-    key = api_key or os.environ.get("NVIDIA_API_KEY", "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")
+    key = api_key or os.environ.get("NVIDIA_API_KEY")
+    if not key:
+        raise ValueError("NVIDIA_API_KEY is not configured. Please provide your NVIDIA NIM API key (BYOK).")
     client = AsyncOpenAI(
         base_url="https://integrate.api.nvidia.com/v1",
         api_key=key,
