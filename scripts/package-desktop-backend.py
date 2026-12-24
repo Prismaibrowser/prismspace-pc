@@ -134,8 +134,21 @@ def main() -> int:
         "PATH",
         "HOME",
         "USERPROFILE",
-        "SystemRoot",
+        "SYSTEMROOT",
         "WINDIR",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+        "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "OS",
         "TEMP",
         "TMP",
         "LANG",
@@ -144,10 +157,22 @@ def main() -> int:
         "INCLUDE",
         "SDKROOT",
         "MACOSX_DEPLOYMENT_TARGET",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
     }
     playwright_browsers_dir = ROOT / "desktop" / "playwright-browsers"
     playwright_browsers_dir.mkdir(parents=True, exist_ok=True)
-    env = {key: value for key, value in os.environ.items() if key in allowed_environment}
+    # Windows os.environ uppercases keys on iteration, so match case-insensitively.
+    if on_windows:
+        env = {key: value for key, value in os.environ.items() if key.upper() in allowed_environment}
+        env.setdefault("SYSTEMROOT", os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
+    else:
+        env = {key: value for key, value in os.environ.items() if key in allowed_environment}
     env["PLAYWRIGHT_BROWSERS_PATH"] = str(playwright_browsers_dir)
     subprocess.run(
         [sys.executable, "-m", "playwright", "install", "chromium"],
