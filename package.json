@@ -17,7 +17,7 @@
   "dependencies": {
     "@base-ui/react": "^1.6.0",
     "@number-flow/react": "^0.6.1",
-    "@opentelemetry/exporter-logs-otlp-http": "^0.222.0",
+    "@opentelemetry/exporter-logs-otlp-http": "^0.303.0",
     "@opentelemetry/resources": "^2.11.0",
     "@opentelemetry/sdk-logs": "^0.222.0",
     "@posthog/react": "^1.11.3",
