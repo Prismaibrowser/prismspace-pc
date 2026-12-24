@@ -308,10 +308,10 @@ fn start_backend(app: &tauri::App) -> Result<BackendState, String> {
             format!("http://127.0.0.1:{port}/api/auth/google/callback"),
         )
         .env(
-            "GITHUB_CLIENT_ID",
+            "PRISM_GITHUB_OAUTH_CLIENT_ID",
             option_env!("PRISM_GITHUB_OAUTH_CLIENT_ID").unwrap_or(""),
         )
-        .env("GITHUB_CLIENT_SECRET", "")
+        .env("PRISM_GITHUB_OAUTH_CLIENT_SECRET", "")
         .env("PRISM_DATA_DIR", &data_dir)
         .env("PRISM_RESOURCE_DIR", &resource_dir)
         .env("PRISM_MODEL_DIR", resource_dir.join("model"))

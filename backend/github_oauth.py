@@ -56,11 +56,35 @@ def dec(v: str) -> str:
         raise RuntimeError("FERNET_KEY mismatch — cannot decrypt stored GitHub token")
 
 
+def _github_client_id() -> str:
+    return (
+        os.environ.get("PRISM_GITHUB_OAUTH_CLIENT_ID")
+        or os.environ.get("GITHUB_CLIENT_ID")
+        or ""
+    ).strip()
+
+
+def _github_client_secret() -> str:
+    return (
+        os.environ.get("PRISM_GITHUB_OAUTH_CLIENT_SECRET")
+        or os.environ.get("GITHUB_CLIENT_SECRET")
+        or ""
+    ).strip()
+
+
+def _github_redirect_uri() -> str:
+    return (
+        os.environ.get("PRISM_GITHUB_OAUTH_REDIRECT_URI")
+        or os.environ.get("GITHUB_REDIRECT_URI")
+        or ""
+    ).strip()
+
+
 def build_login_url() -> str:
-    cid = os.environ.get("GITHUB_CLIENT_ID", "").strip()
-    redir = os.environ.get("GITHUB_REDIRECT_URI", "").strip()
+    cid = _github_client_id()
+    redir = _github_redirect_uri()
     if not cid or not redir:
-        raise RuntimeError("GITHUB_CLIENT_ID / GITHUB_REDIRECT_URI not set in backend/.env")
+        raise RuntimeError("PRISM_GITHUB_OAUTH_CLIENT_ID / PRISM_GITHUB_OAUTH_REDIRECT_URI not set in backend/.env")
     state = create_state(DB_PATH, "github")
     q = urllib.parse.urlencode({
         "client_id": cid,
@@ -79,10 +103,10 @@ def exchange_code(code: str, state: str) -> dict:
         TOKEN_URL,
         headers={"Accept": "application/json"},
         data={
-            "client_id": os.environ.get("GITHUB_CLIENT_ID", "").strip(),
-            "client_secret": os.environ.get("GITHUB_CLIENT_SECRET", "").strip(),
+            "client_id": _github_client_id(),
+            "client_secret": _github_client_secret(),
             "code": code,
-            "redirect_uri": os.environ.get("GITHUB_REDIRECT_URI", "").strip(),
+            "redirect_uri": _github_redirect_uri(),
         },
         timeout=20.0,
     )
@@ -126,9 +150,9 @@ def _store_access_token(access: str, user: dict) -> dict:
 
 
 def begin_device_flow() -> dict:
-    client_id = os.environ.get("GITHUB_CLIENT_ID", "").strip()
+    client_id = _github_client_id()
     if not client_id:
-        raise RuntimeError("GITHUB_CLIENT_ID is not configured")
+        raise RuntimeError("PRISM_GITHUB_OAUTH_CLIENT_ID is not configured")
     response = httpx.post(
         DEVICE_CODE_URL,
         headers={"Accept": "application/json"},
@@ -148,7 +172,7 @@ def begin_device_flow() -> dict:
 
 
 def poll_device_flow(device_code: str) -> dict:
-    client_id = os.environ.get("GITHUB_CLIENT_ID", "").strip()
+    client_id = _github_client_id()
     if not client_id or not device_code:
         raise RuntimeError("Invalid GitHub device authorization session")
     response = httpx.post(

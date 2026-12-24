@@ -28,6 +28,12 @@ jobs:
           if ((git rev-parse HEAD).Trim() -ne '${{ github.sha }}') { throw 'Checked out SHA does not match the workflow event.' }
           git merge-base --is-ancestor '${{ github.sha }}' origin/main
           if ($LASTEXITCODE -ne 0) { throw 'Workflow commit is not contained in main.' }
+      - name: Validate desktop OAuth build variables
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace('${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}') -or [string]::IsNullOrWhiteSpace('${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}')) {
+            throw 'Set repository variables PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in GitHub Settings -> Secrets and variables -> Actions -> Variables.'
+          }
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -86,6 +92,12 @@ jobs:
           test "$GITHUB_REF" = refs/heads/main
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Validate desktop OAuth build variables
+        run: |
+          if [ -z "${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}" ] || [ -z "${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}" ]; then
+            echo "::error::Set repository variables PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in GitHub Settings -> Secrets and variables -> Actions -> Variables."
+            exit 1
+          fi
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -142,6 +154,12 @@ jobs:
           test "$GITHUB_REF" = refs/heads/main
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Validate desktop OAuth build variables
+        run: |
+          if [ -z "${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}" ] || [ -z "${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}" ]; then
+            echo "::error::Set repository variables PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in GitHub Settings -> Secrets and variables -> Actions -> Variables."
+            exit 1
+          fi
       - name: Build RPM in Fedora
         env:
           PRISM_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}
@@ -151,13 +169,14 @@ jobs:
             -e PRISM_GOOGLE_DESKTOP_CLIENT_ID \
             -e PRISM_GITHUB_OAUTH_CLIENT_ID \
             -v "$PWD:/work" -w /work fedora:45 bash -lc '
+              set -euo pipefail
               dnf install -y gcc gcc-c++ make curl tar gzip xz git nodejs npm gtk3-devel libayatana-appindicator-gtk3-devel librsvg2-devel webkit2gtk4.1-devel openssl-devel dbus-devel rpm-build patchelf libatomic alsa-lib atk at-spi2-atk cups-libs libdrm libxkbcommon mesa-libgbm glib2 nspr nss libX11 libXcomposite libXdamage libXext libXfixes libXrandr libxcb libxshmfence pango cairo fontconfig freetype
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
               . "$HOME/.cargo/env"
               curl -LsSf https://astral.sh/uv/install.sh | sh
               export PATH="$HOME/.local/bin:$PATH"
               uv python install 3.11
-              uv venv --python 3.11 .desktop-python
+              uv venv --seed --python 3.11 .desktop-python
               . .desktop-python/bin/activate
               python -m pip install -r backend/requirements-desktop-build.txt
               python scripts/package-desktop-backend.py --target linux-x64

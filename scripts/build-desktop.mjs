@@ -36,7 +36,7 @@ const githubClientId = inherited.PRISM_GITHUB_OAUTH_CLIENT_ID
   || fileValues.GITHUB_CLIENT_ID;
 
 if (!googleClientId || !githubClientId) {
-  process.stderr.write('Desktop OAuth client IDs are missing. Set GOOGLE_CLIENT_ID and GITHUB_CLIENT_ID in backend/.env or provide the PRISM_* build variables.\n');
+  process.stderr.write('Desktop OAuth client IDs are missing. Set GOOGLE_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in backend/.env or provide PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID.\n');
   process.exit(1);
 }
 

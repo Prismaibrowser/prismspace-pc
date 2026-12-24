@@ -38,9 +38,9 @@ Only variable names were inspected; secret values were not copied into this docu
 
 | Variable(s) | Used by | Classification | Desktop location / decision |
 |---|---|---|---|
-| `GOOGLE_CLIENT_ID`, `GITHUB_CLIENT_ID` | Google/GitHub OAuth modules | Public identifier | Public desktop config only if provider setup supports the selected desktop flow |
-| `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_SECRET` | Python OAuth code exchange | Server-only credentials | Must remain on a trusted remote auth service. A packaged desktop executable cannot protect these values |
-| `GOOGLE_REDIRECT_URI`, `GITHUB_REDIRECT_URI` | OAuth redirect and code exchange | Public protocol configuration | Must be changed to registered desktop loopback/custom-scheme redirect handling and verified state/PKCE flow |
+| `GOOGLE_CLIENT_ID`, `PRISM_GITHUB_OAUTH_CLIENT_ID` | Google/GitHub OAuth modules | Public identifier | Public desktop config only if provider setup supports the selected desktop flow |
+| `GOOGLE_CLIENT_SECRET`, `PRISM_GITHUB_OAUTH_CLIENT_SECRET` | Python OAuth code exchange | Server-only credentials | Must remain on a trusted remote auth service. A packaged desktop executable cannot protect these values |
+| `GOOGLE_REDIRECT_URI`, `PRISM_GITHUB_OAUTH_REDIRECT_URI` | OAuth redirect and code exchange | Public protocol configuration | Must be changed to registered desktop loopback/custom-scheme redirect handling and verified state/PKCE flow |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `NVIDIA_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY` | Python providers/model routing | Sensitive provider credentials | User-owned credentials in OS credential storage; never installer/build values |
 | `FERNET_KEY` | Encryption for OAuth tokens in `backend/user_tokens.db` | Sensitive user encryption key | Per-install user secret in OS credential storage; migration must preserve access to existing encrypted tokens |
 | `GITHUB_PERSONAL_ACCESS_TOKEN`, `GITHUB_TOKEN`, `GOOGLE_ACCESS_TOKEN`, `GOOGLE_DRIVE_CREDENTIALS`, `GDRIVE_API_KEY` | MCP/provider fallbacks | Sensitive user credentials | OS credential storage or remove only after equivalent UI/settings migration |
