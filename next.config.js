@@ -12,9 +12,6 @@ const nextConfig = {
   ...(isDesktopExport
     ? { output: 'export', images: { unoptimized: true } }
     : {}),
-  experimental: {
-    instrumentationHook: true,
-  },
   ...(!isDesktopExport && {
     async headers() {
       return [

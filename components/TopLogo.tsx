@@ -5,6 +5,7 @@
 'use client';
 
 import Image from 'next/image';
+import Link from 'next/link';
 import { motion } from 'motion/react';
 
 export function TopLogo() {
@@ -15,7 +16,7 @@ export function TopLogo() {
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.6, ease: [0.16, 1, 0.3, 1] }}
     >
-      <a
+      <Link
         href="/"
         className="flex items-center group cursor-pointer rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#00df81]"
         title="PrismSpace"
@@ -29,7 +30,7 @@ export function TopLogo() {
           priority
           className="h-[32px] sm:h-[36px] w-auto object-contain transition-all duration-300 group-hover:scale-105 group-hover:brightness-110 drop-shadow-[0_2px_12px_rgba(0,0,0,0.6)]"
         />
-      </a>
+      </Link>
     </motion.div>
   );
 }

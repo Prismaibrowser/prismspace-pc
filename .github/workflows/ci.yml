@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run lint
@@ -53,9 +53,12 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - uses: gitleaks/gitleaks-action@v2
+      - name: Run Gitleaks CLI
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: 8.24.2
+        run: |
+          curl -sSLf "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" | tar -xz -C /usr/local/bin gitleaks
+          gitleaks detect --source . --redact --verbose
 
   dependency-audit:
     name: Dependency audit
@@ -65,14 +68,13 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v7
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
           cache: pip
       - run: npm ci
-      # This is report-only until the existing dependency baseline is reduced.
       - run: npm audit --audit-level=high
       - run: python -m pip install pip-audit
       - run: pip-audit -r backend/requirements.txt -r model/serving/requirements-api.txt

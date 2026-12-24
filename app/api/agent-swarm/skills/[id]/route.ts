@@ -10,10 +10,11 @@ const SWARM_URL = process.env.HIVE_API_URL ?? 'http://localhost:7433';
 
 export async function DELETE(
   _req: NextRequest,
-  context: { params: { id: string } },
+  context: { params: Promise<{ id: string }> },
 ) {
   try {
-    const skillId = encodeURIComponent(context.params.id);
+    const { id } = await context.params;
+    const skillId = encodeURIComponent(id);
     const res = await fetch(`${SWARM_URL}/api/skills/${skillId}`, {
       method: 'DELETE',
       signal: AbortSignal.timeout(5000),

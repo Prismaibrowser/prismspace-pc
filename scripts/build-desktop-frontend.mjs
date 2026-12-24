@@ -49,7 +49,7 @@ try {
   }
   await symlink(path.join(projectRoot, 'node_modules'), path.join(buildRoot, 'node_modules'), linkType);
 
-  const build = spawnSync(process.execPath, [nextBinary, 'build'], {
+  const build = spawnSync(process.execPath, [nextBinary, 'build', '--webpack'], {
     cwd: buildRoot,
     env: buildEnv,
     stdio: 'inherit',

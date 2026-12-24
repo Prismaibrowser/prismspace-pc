@@ -5,7 +5,7 @@ import { NextRequest, NextResponse } from 'next/server';
  * event for API/health traffic. Query strings are deliberately excluded so
  * credentials and user input do not end up in logs.
  */
-export function middleware(request: NextRequest) {
+export function proxy(request: NextRequest) {
   const requestId = crypto.randomUUID();
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set('x-request-id', requestId);
