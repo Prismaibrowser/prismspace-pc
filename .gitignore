@@ -19,6 +19,11 @@ monitoring/.env
 
 # production
 /build
+/src-tauri/target/
+/.desktop-build/
+/.desktop-python/
+/desktop/playwright-browsers/
+/src-tauri/binaries/prismspace-backend-*
 
 # misc
 .DS_Store

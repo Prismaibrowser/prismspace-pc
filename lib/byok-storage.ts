@@ -8,6 +8,7 @@
  * Bring Your Own Key (BYOK) manager for all AI API providers in PrismSpace.
  * Supports secure browser storage, masking, key validation, and model mappings.
  */
+import { prismFetch } from '@/lib/desktop-api';
 
 export type ByokProviderId =
   | 'groq'
@@ -429,7 +430,7 @@ export async function verifyApiKey(
 
   // 1. Try server-side verification proxy (/api/byok/verify)
   try {
-    const res = await fetch('/api/byok/verify', {
+    const res = await prismFetch('/api/byok/verify', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ provider: normalized, apiKey: cleanKey }),

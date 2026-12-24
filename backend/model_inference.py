@@ -12,6 +12,7 @@ Each prediction is wrapped in try/except so one failing model never breaks the p
 
 from __future__ import annotations
 
+import os
 import re
 import logging
 from dataclasses import dataclass, field, asdict
@@ -28,7 +29,7 @@ LOG = logging.getLogger("model_inference")
 # Path to trained model artifacts
 # ---------------------------------------------------------------------------
 
-MODEL_DIR = Path(__file__).resolve().parent.parent / "model"
+MODEL_DIR = Path(os.environ.get("PRISM_MODEL_DIR", str(Path(__file__).resolve().parent.parent / "model")))
 ARTIFACTS_DIR = MODEL_DIR / "Prismspace_model" / "model_router" / "artifacts"
 
 # ---------------------------------------------------------------------------

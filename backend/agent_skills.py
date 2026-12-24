@@ -13,10 +13,17 @@ from __future__ import annotations
 
 import pathlib
 import re
+import os
 from typing import Any, Optional
+from runtime_paths import data_dir, resource_dir
 
-SKILLS_ROOT = pathlib.Path(__file__).resolve().parent.parent / "agent-skills"
-CUSTOM_SKILLS_DIR = SKILLS_ROOT / "custom"
+SKILLS_ROOT = pathlib.Path(os.environ.get("PRISM_SKILLS_DIR", str(resource_dir() / "agent-skills")))
+if os.environ.get("PRISM_CUSTOM_SKILLS_DIR"):
+    CUSTOM_SKILLS_DIR = pathlib.Path(os.environ["PRISM_CUSTOM_SKILLS_DIR"])
+elif os.environ.get("PRISM_DATA_DIR"):
+    CUSTOM_SKILLS_DIR = data_dir() / "agent-skills" / "custom"
+else:
+    CUSTOM_SKILLS_DIR = SKILLS_ROOT / "custom"
 MAX_SKILL_FILE_BYTES = 200 * 1024
 MAX_INJECTED_SKILLS = 2
 MAX_CHARS_PER_INJECTED_SKILL = 1400

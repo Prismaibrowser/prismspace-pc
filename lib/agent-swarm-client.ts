@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 import { capturePrismEvent } from '@/lib/posthog-client';
+import { invoke, isTauri } from '@tauri-apps/api/core';
+import { prismFetch } from '@/lib/desktop-api';
 /**
  * lib/agent-swarm-client.ts
  * ─────────────────────────
@@ -213,14 +215,31 @@ export function getGmailUserId(): string | null {
 }
 
 export async function connectGmail(): Promise<void> {
-  const res = await fetch('/api/auth/google/login', { cache: 'no-store' });
+  const res = await prismFetch('/api/auth/google/login', { cache: 'no-store' });
   const data = await res.json();
+  if (!res.ok) throw new Error(data.detail ?? 'Google login could not be started');
+  if (isTauri()) {
+    if (!data.url || typeof data.state !== 'string') throw new Error(data.detail ?? 'Google login URL failed');
+    await invoke('open_auth_url', { url: data.url });
+    const deadline = Date.now() + 10 * 60 * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => window.setTimeout(resolve, 1500));
+      const completion = await prismFetch(`/api/auth/google/complete?state=${encodeURIComponent(data.state)}`, { cache: 'no-store' });
+      const result = await completion.json();
+      if (completion.status === 202 || result.pending) continue;
+      if (!completion.ok) throw new Error(result.detail ?? 'Google authorization failed');
+      if (result.user_id) localStorage.setItem('prism_gmail_user_id', String(result.user_id));
+      window.location.reload();
+      return;
+    }
+    throw new Error('Google authorization timed out. Please connect again.');
+  }
   if (data.url) window.location.href = data.url;
   else throw new Error(data.detail ?? 'Login URL failed');
 }
 
 export async function gmailStatus(user_id: string) {
-  const res = await fetch(`/api/auth/google/status?user_id=${encodeURIComponent(user_id)}`, { cache: 'no-store' });
+  const res = await prismFetch(`/api/auth/google/status?user_id=${encodeURIComponent(user_id)}`, { cache: 'no-store' });
   return res.json();
 }
 
@@ -233,14 +252,49 @@ export function getGithubUserId(): string | null {
 }
 
 export async function connectGithub(): Promise<void> {
-  const res = await fetch('/api/auth/github/login', { cache: 'no-store' });
+  if (isTauri()) {
+    const start = await prismFetch('/api/auth/github/device/start', { method: 'POST', cache: 'no-store' });
+    const session = await start.json();
+    if (!start.ok) throw new Error(session.detail ?? 'GitHub device authorization could not be started');
+    if (!session.device_code || !session.user_code || !session.verification_uri) {
+      throw new Error('GitHub returned an invalid device authorization response');
+    }
+    await invoke('open_auth_url', { url: session.verification_uri });
+    const copied = await navigator.clipboard?.writeText(session.user_code).then(() => true).catch(() => false);
+    if (!copied) window.prompt('Enter this code on the GitHub page to connect PrismSpace:', session.user_code);
+    else window.alert(`GitHub opened in your browser. The device code was copied to your clipboard:\n\n${session.user_code}`);
+
+    const deadline = Date.now() + Math.max(1, Number(session.expires_in) || 900) * 1000;
+    let interval = Math.max(5, Number(session.interval) || 5) * 1000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => window.setTimeout(resolve, interval));
+      const poll = await prismFetch('/api/auth/github/device/poll', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_code: session.device_code }),
+        cache: 'no-store',
+      });
+      const result = await poll.json();
+      if (poll.status === 202 || result.pending) {
+        if (result.slow_down) interval += 5000;
+        continue;
+      }
+      if (!poll.ok) throw new Error(result.detail ?? 'GitHub authorization failed');
+      if (result.user_id) localStorage.setItem('prism_github_user_id', String(result.user_id));
+      window.location.reload();
+      return;
+    }
+    throw new Error('GitHub device authorization timed out. Please connect again.');
+  }
+  const res = await prismFetch('/api/auth/github/login', { cache: 'no-store' });
   const data = await res.json();
+  if (!res.ok) throw new Error(data.detail ?? 'GitHub login URL failed');
   if (data.url) window.location.href = data.url;
   else throw new Error(data.detail ?? 'GitHub login URL failed');
 }
 
 export async function githubStatus(user_id: string) {
-  const res = await fetch(`/api/auth/github/status?user_id=${encodeURIComponent(user_id)}`, { cache: 'no-store' });
+  const res = await prismFetch(`/api/auth/github/status?user_id=${encodeURIComponent(user_id)}`, { cache: 'no-store' });
   return res.json();
 }
 
@@ -249,14 +303,14 @@ const BASE = '/api/agent-swarm';
 // ── CRUD ─────────────────────────────────────────────────────────────────────
 
 export async function listAgents(): Promise<SwarmAgent[]> {
-  const res = await fetch(`${BASE}/agents`);
+  const res = await prismFetch(`${BASE}/agents`);
   if (!res.ok) throw new Error(`Failed to list agents: ${res.status}`);
   const data = await res.json();
   return data.agents as SwarmAgent[];
 }
 
 export async function createAgent(payload: CreateAgentPayload): Promise<SwarmAgent> {
-  const res = await fetch(`${BASE}/agents`, {
+  const res = await prismFetch(`${BASE}/agents`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -278,7 +332,7 @@ export async function createAgent(payload: CreateAgentPayload): Promise<SwarmAge
 }
 
 export async function getAgent(id: string): Promise<SwarmAgent> {
-  const res = await fetch(`${BASE}/agents/${id}`);
+  const res = await prismFetch(`${BASE}/agents/${id}`);
   if (!res.ok) throw new Error(`Agent not found: ${id}`);
   return res.json();
 }
@@ -338,13 +392,13 @@ export interface AgentWorkspaceState {
 }
 
 export async function getAgentBrowserState(id: string): Promise<AgentBrowserState> {
-  const res = await fetch(`${BASE}/agents/${id}/browser`, { cache: 'no-store' });
+  const res = await prismFetch(`${BASE}/agents/${id}/browser`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`Browser state unavailable: ${res.status}`);
   return res.json() as Promise<AgentBrowserState>;
 }
 
 export async function getAgentWorkspaceState(id: string): Promise<AgentWorkspaceState> {
-  const res = await fetch(`${BASE}/agents/${id}/workspace`, { cache: 'no-store' });
+  const res = await prismFetch(`${BASE}/agents/${id}/workspace`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`Workspace state unavailable: ${res.status}`);
   return res.json() as Promise<AgentWorkspaceState>;
 }
@@ -354,7 +408,7 @@ export async function saveAgentWorkspaceFile(
   path: string,
   content: string,
 ): Promise<{ ok: boolean; workspace: AgentWorkspaceState }> {
-  const res = await fetch(`${BASE}/agents/${id}/workspace`, {
+  const res = await prismFetch(`${BASE}/agents/${id}/workspace`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path, content }),
@@ -364,7 +418,7 @@ export async function saveAgentWorkspaceFile(
 }
 
 export async function analyzeSwarmIntelligence(text: string): Promise<SwarmIntelligence> {
-  const res = await fetch(`${BASE}/intelligence?text=${encodeURIComponent(text)}`, { cache: 'no-store' });
+  const res = await prismFetch(`${BASE}/intelligence?text=${encodeURIComponent(text)}`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`Intelligence analysis failed: ${res.status}`);
   return res.json() as Promise<SwarmIntelligence>;
 }
@@ -374,7 +428,7 @@ export async function approveAgent(
   approved: boolean,
   message?: string,
 ): Promise<void> {
-  const res = await fetch(`${BASE}/agents/${id}/approve`, {
+  const res = await prismFetch(`${BASE}/agents/${id}/approve`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ approved, message }),
@@ -402,7 +456,7 @@ export async function replyToAgent(
     worker_models?: Array<{ model: string; provider: ModelProvider; api_key?: string }>;
   },
 ): Promise<SwarmAgent> {
-  const res = await fetch(`${BASE}/agents/${id}/reply`, {
+  const res = await prismFetch(`${BASE}/agents/${id}/reply`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -438,7 +492,7 @@ export async function resumeAgent(
     worker_models?: Array<{ model: string; provider: ModelProvider; api_key?: string }>;
   },
 ): Promise<SwarmAgent> {
-  const res = await fetch(`${BASE}/agents/${id}/resume`, {
+  const res = await prismFetch(`${BASE}/agents/${id}/resume`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload ?? {}),
@@ -450,31 +504,45 @@ export async function resumeAgent(
 }
 
 export async function listAgentCheckpoints(id: string): Promise<SwarmCheckpoint[]> {
-  const res = await fetch(`${BASE}/agents/${id}/checkpoints`, { cache: 'no-store' });
+  const res = await prismFetch(`${BASE}/agents/${id}/checkpoints`, { cache: 'no-store' });
   if (!res.ok) return [];
   const data = (await res.json()) as { checkpoints?: SwarmCheckpoint[] };
   return data.checkpoints ?? [];
 }
 
 export async function deleteAgent(id: string): Promise<void> {
-  const res = await fetch(`${BASE}/agents/${id}`, { method: 'DELETE' });
+  const res = await prismFetch(`${BASE}/agents/${id}`, { method: 'DELETE' });
   if (res.status === 404) return;
   if (!res.ok) throw new Error(`Delete failed: ${res.status}`);
   capturePrismEvent('agent_deleted');
 }
 
 export async function cancelAgentOperation(id: string): Promise<boolean> {
-  const res = await fetch(`${BASE}/agents/${id}/cancel-operation`, { method: 'POST' });
+  const res = await prismFetch(`${BASE}/agents/${id}/cancel-operation`, { method: 'POST' });
   if (!res.ok) throw new Error(`Operation cancellation failed: ${res.status}`);
   const data = await res.json();
   capturePrismEvent('agent_operation_cancelled', { cancelled: Boolean(data.cancelled) });
   return Boolean(data.cancelled);
 }
 
+export async function stopAgent(id: string): Promise<SwarmAgent> {
+  const res = await prismFetch(`${BASE}/agents/${id}/stop`, { method: 'POST' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Failed to stop agent: ${res.status}`);
+  }
+  const agent = await res.json();
+  capturePrismEvent('agent_run_stopped', {
+    agent_id: id,
+    status: agent?.status,
+  });
+  return agent;
+}
+
 // ── MCP server/token management ─────────────────────────────────────────────
 
 export async function listMcpServers(): Promise<McpServerListResponse> {
-  const res = await fetch(`${BASE}/mcp`, { cache: 'no-store' });
+  const res = await prismFetch(`${BASE}/mcp`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`Failed to list MCP servers: ${res.status}`);
   const data = (await res.json()) as McpServerListResponse;
   return data;
@@ -485,7 +553,7 @@ export async function saveMcpToken(payload: {
   env_key: string;
   token: string;
 }): Promise<void> {
-  const res = await fetch(`${BASE}/mcp`, {
+  const res = await prismFetch(`${BASE}/mcp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -497,7 +565,7 @@ export async function removeMcpToken(payload: {
   server_name?: string;
   env_key: string;
 }): Promise<void> {
-  const res = await fetch(`${BASE}/mcp`, {
+  const res = await prismFetch(`${BASE}/mcp`, {
     method: 'DELETE',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -512,7 +580,7 @@ export async function pickMcpDirectory(): Promise<{
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 125_000);
   try {
-    const res = await fetch(`${BASE}/mcp/pick-directory`, {
+    const res = await prismFetch(`${BASE}/mcp/pick-directory`, {
       method: 'POST',
       cache: 'no-store',
       signal: controller.signal,
@@ -537,7 +605,7 @@ export async function pickMcpDirectory(): Promise<{
 
 export async function checkSwarmHealth(): Promise<boolean> {
   try {
-    const res = await fetch(`${BASE}/health`, { cache: 'no-store' });
+    const res = await prismFetch(`${BASE}/health`, { cache: 'no-store' });
     return res.ok;
   } catch {
     return false;
@@ -554,7 +622,7 @@ export interface LogSnapshotResponse {
 }
 
 export async function getAgentLogsSnapshot(agentId: string, since = 0): Promise<LogSnapshotResponse> {
-  const res = await fetch(`${BASE}/agents/${agentId}/logs?format=json&since=${since}`, {
+  const res = await prismFetch(`${BASE}/agents/${agentId}/logs?format=json&since=${since}`, {
     cache: 'no-store',
   });
   if (!res.ok) {
@@ -578,12 +646,16 @@ export function streamAgentLogs(
   let nextIndex = 0;
   const seen = new Set<number>();
   let es: EventSource | null = null;
+  let streamAbort: AbortController | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let syncTimer: ReturnType<typeof setInterval> | null = null;
+  let lastSseActivity = Date.now();
 
   const emitEntry = (line: string, index: number) => {
     if (closed || seen.has(index)) return;
     seen.add(index);
     if (index >= nextIndex) nextIndex = index + 1;
+    lastSseActivity = Date.now();
     onLine(line, index);
   };
 
@@ -591,14 +663,24 @@ export function streamAgentLogs(
     closed = true;
     es?.close();
     es = null;
+    streamAbort?.abort();
+    streamAbort = null;
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
+    }
+    if (syncTimer) {
+      clearInterval(syncTimer);
+      syncTimer = null;
     }
   };
 
   const startPollingFallback = () => {
     if (closed || pollTimer) return;
+    if (syncTimer) {
+      clearInterval(syncTimer);
+      syncTimer = null;
+    }
     pollTimer = setInterval(async () => {
       if (closed) return;
       try {
@@ -618,6 +700,77 @@ export function streamAgentLogs(
 
   const openStream = () => {
     if (closed) return;
+    if (isTauri()) {
+      const controller = new AbortController();
+      streamAbort = controller;
+      lastSseActivity = Date.now();
+      if (!syncTimer) {
+        // Safety sync if the WebKit fetch stream buffers SSE frames in desktop mode
+        syncTimer = setInterval(async () => {
+          if (closed || pollTimer) return;
+          if (Date.now() - lastSseActivity < 2000) return;
+          try {
+            const snap = await getAgentLogsSnapshot(agentId, nextIndex);
+            for (const entry of snap.entries ?? []) {
+              emitEntry(entry.line, entry.index);
+            }
+            if (snap.done) {
+              stopAll();
+              onDone();
+            }
+          } catch {
+            // keep waiting on SSE / next sync tick
+          }
+        }, 2000);
+      }
+      void (async () => {
+        try {
+          const response = await prismFetch(`${BASE}/agents/${agentId}/logs?since=${nextIndex}`, {
+            headers: { Accept: 'text/event-stream' },
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          if (!response.ok || !response.body) throw new Error(`Log stream failed: ${response.status}`);
+
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          while (!closed) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            lastSseActivity = Date.now();
+            buffer += decoder.decode(value, { stream: true });
+            const frames = buffer.split(/\r?\n\r?\n/);
+            buffer = frames.pop() ?? '';
+            for (const frame of frames) {
+              const data = frame
+                .split(/\r?\n/)
+                .filter((line) => line.startsWith('data:'))
+                .map((line) => line.slice(5).trimStart())
+                .join('\n');
+              if (!data) continue;
+              try {
+                const payload = JSON.parse(data);
+                if (payload.done) {
+                  stopAll();
+                  onDone();
+                  return;
+                }
+                if (payload.line !== undefined && typeof payload.index === 'number') {
+                  emitEntry(payload.line as string, payload.index as number);
+                }
+              } catch {
+                // Ignore malformed event data and keep reading the stream.
+              }
+            }
+          }
+          if (!closed) startPollingFallback();
+        } catch {
+          if (!closed && !controller.signal.aborted) startPollingFallback();
+        }
+      })();
+      return;
+    }
     es = new EventSource(`${BASE}/agents/${agentId}/logs?since=${nextIndex}`);
 
     es.onmessage = (evt) => {
@@ -692,7 +845,7 @@ export function isTerminal(status: AgentStatus): boolean {
 // ── Agent Skills ──────────────────────────────────────────────────────────────
 
 export async function listSwarmSkills(): Promise<SwarmSkill[]> {
-  const res = await fetch(`${BASE}/skills`, { cache: 'no-store' });
+  const res = await prismFetch(`${BASE}/skills`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`Failed to list skills: ${res.status}`);
   const data = await res.json();
   return (data.skills ?? []) as SwarmSkill[];
@@ -704,7 +857,7 @@ export async function uploadCustomSkill(payload: {
   name?: string;
   description?: string;
 }): Promise<{ skill: SwarmSkill; skills: SwarmSkill[] }> {
-  const res = await fetch(`${BASE}/skills`, {
+  const res = await prismFetch(`${BASE}/skills`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -715,7 +868,7 @@ export async function uploadCustomSkill(payload: {
 }
 
 export async function deleteCustomSkill(skillId: string): Promise<SwarmSkill[]> {
-  const res = await fetch(`${BASE}/skills/${encodeURIComponent(skillId)}`, {
+  const res = await prismFetch(`${BASE}/skills/${encodeURIComponent(skillId)}`, {
     method: 'DELETE',
   });
   const data = await res.json().catch(() => ({}));
@@ -763,7 +916,7 @@ export interface OrpoMistake {
 }
 
 export async function getOrpoStatus(): Promise<OrpoStatus> {
-  const res = await fetch(`${BASE}/orpo?view=status`, { cache: 'no-store' });
+  const res = await prismFetch(`${BASE}/orpo?view=status`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`ORPO status unavailable: ${res.status}`);
   return res.json() as Promise<OrpoStatus>;
 }
@@ -771,7 +924,7 @@ export async function getOrpoStatus(): Promise<OrpoStatus> {
 export async function listOrpoMistakes(query?: string, limit = 20): Promise<OrpoMistake[]> {
   const params = new URLSearchParams({ view: 'mistakes', limit: String(limit) });
   if (query?.trim()) params.set('q', query.trim());
-  const res = await fetch(`${BASE}/orpo?${params.toString()}`, { cache: 'no-store' });
+  const res = await prismFetch(`${BASE}/orpo?${params.toString()}`, { cache: 'no-store' });
   if (!res.ok) return [];
   const data = (await res.json()) as { mistakes?: OrpoMistake[] };
   return data.mistakes ?? [];
@@ -788,7 +941,7 @@ export async function submitOrpoFeedback(payload: {
   provider?: string;
   model?: string;
 }): Promise<{ ok: boolean; rating?: string; mistake_id?: number | null; preference_pair_id?: number | null }> {
-  const res = await fetch(`${BASE}/orpo`, {
+  const res = await prismFetch(`${BASE}/orpo`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -805,7 +958,7 @@ export async function runCodeWorkspace(payload: {
   stdin?: string;
   command?: string;
 }): Promise<WorkspaceRunResult> {
-  const res = await fetch(`${BASE}/workspace/run`, {
+  const res = await prismFetch(`${BASE}/workspace/run`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),

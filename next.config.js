@@ -1,5 +1,6 @@
 /** @type {import('next').NextConfig} */
 let isNext16OrAbove = false;
+const isDesktopExport = process.env.PRISM_DESKTOP_BUILD === '1';
 try {
   const nextVersion = require('next/package.json').version;
   isNext16OrAbove = parseInt(nextVersion.split('.')[0], 10) >= 16;
@@ -8,30 +9,35 @@ try {
 }
 
 const nextConfig = {
+  ...(isDesktopExport
+    ? { output: 'export', images: { unoptimized: true } }
+    : {}),
   experimental: {
     instrumentationHook: true,
   },
-  async headers() {
-    return [
-      {
-        source: '/api/:path*',
-        headers: [{ key: 'X-Robots-Tag', value: 'noindex, nofollow' }],
-      },
-      {
-        source: '/dev-space/:path*',
-        headers: [{ key: 'X-Robots-Tag', value: 'noindex, follow' }],
-      },
-      {
-        source: '/(.*)',
-        headers: [
-          { key: 'X-Content-Type-Options', value: 'nosniff' },
-          { key: 'X-Frame-Options', value: 'SAMEORIGIN' },
-          { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
-          { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' },
-        ],
-      },
-    ];
-  },
+  ...(!isDesktopExport && {
+    async headers() {
+      return [
+        {
+          source: '/api/:path*',
+          headers: [{ key: 'X-Robots-Tag', value: 'noindex, nofollow' }],
+        },
+        {
+          source: '/dev-space/:path*',
+          headers: [{ key: 'X-Robots-Tag', value: 'noindex, follow' }],
+        },
+        {
+          source: '/(.*)',
+          headers: [
+            { key: 'X-Content-Type-Options', value: 'nosniff' },
+            { key: 'X-Frame-Options', value: 'SAMEORIGIN' },
+            { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+            { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' },
+          ],
+        },
+      ];
+    },
+  }),
   ...(isNext16OrAbove ? { turbopack: {} } : {}),
   webpack: (config, { dev }) => {
     config.experiments = {

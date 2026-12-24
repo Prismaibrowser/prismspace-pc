@@ -1,0 +1,25 @@
+[package]
+name = "prismspace-desktop"
+version = "1.0.0"
+description = "PrismSpace native desktop application"
+authors = ["Prism AI Labs"]
+edition = "2021"
+
+[lib]
+name = "prismspace_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-shell = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+open = "5"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+keyring = { version = "3", default-features = false, features = ["windows-native", "sync-secret-service"] }

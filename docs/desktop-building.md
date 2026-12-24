@@ -1,0 +1,34 @@
+# Building PrismSpace Desktop
+
+Desktop builds require a native build host for each OS. The Python backend is packaged on the target OS because PyInstaller does not cross-compile.
+
+## Backend sidecar
+
+Install the backend requirements and PyInstaller into a clean Python 3.11 environment, then run one command on each platform:
+
+```bash
+python -m pip install -r backend/requirements-desktop-build.txt
+python scripts/package-desktop-backend.py --target linux-x64
+```
+
+On Windows, use `--target windows-x64`. The script writes the Tauri-compatible target-triple binary under `src-tauri/binaries/`. It clears secret environment variables before starting PyInstaller and only includes a non-secret MCP template. It does not include `.env`, SQLite databases, virtual environments, training datasets, or model files.
+
+The first implementation uses PyInstaller one-file because Tauri's current sidecar launcher expects one executable. This still needs measurements against an onedir layout and clean-machine runtime tests. Large model files are packaged separately by Tauri resources.
+
+## Packaging status and remaining validation
+
+- The sidecar build script installs Chromium into Playwright's package-local browser directory and collects that directory into the executable. The workflow runs a packaged browser smoke test on Windows and Linux. These steps are implemented but have not yet completed in CI, so do not treat browser support as verified until those jobs pass.
+- Desktop metadata maps the built-in Gmail, Drive, GitHub, filesystem, and browser tools to their existing Python in-process implementations. It does not start `npx` servers, so the installed app needs no Node runtime. These built-in paths are covered by the agent tool dispatcher; arbitrary user-added external MCP servers are not packaged.
+- A missing backend sidecar prevents `tauri build`; build and smoke-test it on the target OS first.
+- `.github/workflows/build-desktop.yml` defines main-only Windows NSIS, Ubuntu DEB, and Fedora RPM jobs. The Windows job builds the installer and sidecar, but install, launch, upgrade, and uninstall behavior still needs validation on a clean Windows machine. Live OAuth also needs provider registrations and a user consent session.
+- Existing SQLite files can now be imported from the legacy backend/project folder. Existing OAuth tokens are decrypted with the user-entered old `FERNET_KEY` and re-encrypted with the desktop OS key. MCP values in the old `backend/hive/tools/.env` are imported into encrypted desktop settings. The importer backs up existing target DBs, preserves source files, and skips transient OAuth state. Exercise it against representative user copies before relying on it for production data.
+- The desktop has no runtime dependency on Node for built-in MCP integrations. User-added external stdio MCP servers may still require their own runtimes and are not bundled.
+- `npm run desktop:build` and `npm run desktop:dev` read only `GOOGLE_CLIENT_ID` and `GITHUB_CLIENT_ID` from `backend/.env` and pass them as public Rust compile-time configuration. CI can override them with `PRISM_GOOGLE_DESKTOP_CLIENT_ID` and `PRISM_GITHUB_OAUTH_CLIENT_ID`. OAuth client secrets are not passed to the desktop app.
+
+## Clean Windows validation
+
+Before calling the Windows installer production-ready, use a clean Windows VM with no Node.js or Python installed. Install the NSIS artifact, launch PrismSpace, confirm the sidecar starts and browser smoke behavior works, then exercise OAuth with registered desktop clients. Create and reopen user data, upgrade over that install, and verify data remains. Uninstall and verify app files are removed while user data remains. Repeat installation and startup after reboot. Record the Windows version, installer SHA-256, app version, and results for each step. This validation requires an actual Windows desktop session and real OAuth provider configuration; a successful CI compile alone does not establish it.
+
+## Frontend
+
+`npm ci && npm run desktop:frontend` exports the static UI into `out/`. `npm run desktop:build` then invokes Tauri and packages the frontend, Rust shell, Python sidecar, and configured model/resource files.

@@ -46,6 +46,8 @@ interface CodeWorkspaceProps {
   onSaveFile?: (path: string, content: string) => void;
   onReply?: (message: string, attachments: SwarmAttachment[]) => Promise<void> | void;
   replyBusy?: boolean;
+  onStopRun?: () => void;
+  stopBusy?: boolean;
 }
 
 const WORKER_DOT_COLORS: Record<string, string> = {
@@ -232,6 +234,8 @@ export function CodeWorkspace({
   onSaveFile,
   onReply,
   replyBusy = false,
+  onStopRun,
+  stopBusy = false,
 }: CodeWorkspaceProps) {
   const [files, setFiles] = useState<WorkspaceFile[]>(
     workspaceFiles && workspaceFiles.length > 0 ? workspaceFiles : STARTER_FILES,
@@ -1009,6 +1013,8 @@ export function CodeWorkspace({
           onSend={onReply}
           busy={replyBusy}
           disabled={isLiveRun}
+          onStop={onStopRun}
+          stopping={stopBusy}
           placeholder={
             isLiveRun
               ? 'Agents are working… reply once the step finishes'

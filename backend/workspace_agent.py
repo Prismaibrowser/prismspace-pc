@@ -34,7 +34,7 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 BACKEND_DIR = pathlib.Path(__file__).resolve().parent
-WORKSPACES_ROOT = BACKEND_DIR / ".workspaces"
+WORKSPACES_ROOT = pathlib.Path(os.environ.get("PRISM_DATA_DIR", str(BACKEND_DIR))) / ".workspaces"
 _STATE_FILENAME = ".workspace_state.json"
 _LOCK = threading.RLock()
 

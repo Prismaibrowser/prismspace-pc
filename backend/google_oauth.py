@@ -8,7 +8,10 @@ Per-user Google Workspace OAuth store for PrismSpace Hive Bridge.
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
+import secrets
 import sqlite3
 import time
 import urllib.parse
@@ -16,8 +19,10 @@ from pathlib import Path
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
+from oauth_state import consume_state_record, create_state
+from runtime_paths import data_dir
 
-DB_PATH = Path(__file__).resolve().parent / "user_tokens.db"
+DB_PATH = data_dir() / "user_tokens.db"
 
 SCOPES = " ".join([
     "openid",
@@ -61,28 +66,43 @@ def dec(v: str) -> str:
         raise RuntimeError("FERNET_KEY mismatch — cannot decrypt stored token")
 
 
-def build_login_url(state: str = "prism") -> str:
+def build_login_url() -> str:
     cid = os.environ.get("GOOGLE_CLIENT_ID", "")
     redir = os.environ.get("GOOGLE_REDIRECT_URI", "")
     if not cid or not redir:
         raise RuntimeError("GOOGLE_CLIENT_ID / GOOGLE_REDIRECT_URI not set")
-    q = urllib.parse.urlencode({
+    desktop_mode = os.environ.get("PRISM_DESKTOP_MODE") == "1"
+    verifier = secrets.token_urlsafe(64) if desktop_mode else None
+    state = create_state(DB_PATH, "google", verifier)
+    params = {
         "client_id": cid, "redirect_uri": redir, "response_type": "code",
         "scope": SCOPES, "access_type": "offline", "prompt": "consent",
         "state": state,
-    })
+    }
+    if verifier:
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        params["code_challenge"] = challenge
+        params["code_challenge_method"] = "S256"
+    q = urllib.parse.urlencode(params)
     return f"{AUTH_URL}?{q}"
 
 
-def exchange_code(code: str) -> dict:
+def exchange_code(code: str, state: str) -> dict:
     """Exchange OAuth code -> verify -> store. Returns {user_id, email}."""
-    r = httpx.post(TOKEN_URL, data={
+    state_record = consume_state_record(DB_PATH, "google", state)
+    if state_record is None:
+        raise RuntimeError("OAuth state is invalid, expired, or already used")
+    token_request = {
         "code": code,
         "client_id": os.environ.get("GOOGLE_CLIENT_ID", ""),
-        "client_secret": os.environ.get("GOOGLE_CLIENT_SECRET", ""),
         "redirect_uri": os.environ.get("GOOGLE_REDIRECT_URI", ""),
         "grant_type": "authorization_code",
-    }, timeout=20.0)
+    }
+    if state_record["verifier"]:
+        token_request["code_verifier"] = state_record["verifier"]
+    if os.environ.get("PRISM_DESKTOP_MODE") != "1":
+        token_request["client_secret"] = os.environ.get("GOOGLE_CLIENT_SECRET", "")
+    r = httpx.post(TOKEN_URL, data=token_request, timeout=20.0)
     data = r.json()
     if r.status_code != 200 or "access_token" not in data:
         raise RuntimeError(f"Token exchange failed: {data}")

@@ -5,13 +5,15 @@
 'use client';
 
 import { useRef, useState } from 'react';
-import { FileText, Paperclip, Send, X } from 'lucide-react';
+import { FileText, Paperclip, Send, Square, X } from 'lucide-react';
 import type { SwarmAttachment } from '@/lib/agent-swarm-client';
 
 interface SwarmReplyBarProps {
   onSend: (message: string, attachments: SwarmAttachment[]) => Promise<void> | void;
   busy?: boolean;
   disabled?: boolean;
+  onStop?: () => void;
+  stopping?: boolean;
   placeholder?: string;
   className?: string;
 }
@@ -74,6 +76,8 @@ export function SwarmReplyBar({
   onSend,
   busy = false,
   disabled = false,
+  onStop,
+  stopping = false,
   placeholder = 'Reply to agents with changes or feedback…',
   className = '',
 }: SwarmReplyBarProps) {
@@ -167,6 +171,19 @@ export function SwarmReplyBar({
           placeholder={placeholder}
           className="h-8 min-w-0 flex-1 rounded-xl bg-white/[0.04] px-3 text-xs text-white placeholder:text-white/35 outline-none ring-1 ring-white/[0.08] transition-colors focus:bg-white/[0.06] focus:ring-white/20 disabled:opacity-50"
         />
+
+        {disabled && onStop && (
+          <button
+            type="button"
+            onClick={onStop}
+            disabled={stopping}
+            className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[#ff453a]/35 bg-[#ff453a]/15 px-3.5 text-xs font-semibold text-[#ff6961] transition-all hover:bg-[#ff453a]/25 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+            title="Stop active agents"
+          >
+            <Square className="size-3 fill-current" />
+            {stopping ? 'Stopping…' : 'Stop'}
+          </button>
+        )}
 
         <button
           type="submit"

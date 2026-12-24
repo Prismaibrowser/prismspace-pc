@@ -16,13 +16,16 @@ from pathlib import Path
 
 import httpx
 from cryptography.fernet import Fernet, InvalidToken
+from oauth_state import consume_state, create_state
+from runtime_paths import data_dir
 
-DB_PATH = Path(__file__).resolve().parent / "user_tokens.db"
+DB_PATH = data_dir() / "user_tokens.db"
 
 SCOPES = "repo read:user user:email"
 AUTH_URL = "https://github.com/login/oauth/authorize"
 TOKEN_URL = "https://github.com/login/oauth/access_token"
 USER_URL = "https://api.github.com/user"
+DEVICE_CODE_URL = "https://github.com/login/device/code"
 
 
 def _fernet() -> Fernet:
@@ -53,11 +56,12 @@ def dec(v: str) -> str:
         raise RuntimeError("FERNET_KEY mismatch — cannot decrypt stored GitHub token")
 
 
-def build_login_url(state: str = "prism_gh") -> str:
+def build_login_url() -> str:
     cid = os.environ.get("GITHUB_CLIENT_ID", "").strip()
     redir = os.environ.get("GITHUB_REDIRECT_URI", "").strip()
     if not cid or not redir:
         raise RuntimeError("GITHUB_CLIENT_ID / GITHUB_REDIRECT_URI not set in backend/.env")
+    state = create_state(DB_PATH, "github")
     q = urllib.parse.urlencode({
         "client_id": cid,
         "redirect_uri": redir,
@@ -67,8 +71,10 @@ def build_login_url(state: str = "prism_gh") -> str:
     return f"{AUTH_URL}?{q}"
 
 
-def exchange_code(code: str) -> dict:
+def exchange_code(code: str, state: str) -> dict:
     """Exchange OAuth code -> fetch GitHub login -> store encrypted token."""
+    if not consume_state(DB_PATH, "github", state):
+        raise RuntimeError("OAuth state is invalid, expired, or already used")
     r = httpx.post(
         TOKEN_URL,
         headers={"Accept": "application/json"},
@@ -98,6 +104,15 @@ def exchange_code(code: str) -> dict:
     if not user_id:
         raise RuntimeError(f"GitHub user lookup failed: {u}")
 
+    return _store_access_token(access, u)
+
+
+def _store_access_token(access: str, user: dict) -> dict:
+    user_id = str(user.get("id", "")).strip()
+    login = str(user.get("login", "")).strip()
+    if not user_id:
+        raise RuntimeError("GitHub user lookup failed")
+
     con = _db()
     try:
         con.execute(
@@ -108,6 +123,62 @@ def exchange_code(code: str) -> dict:
     finally:
         con.close()
     return {"user_id": user_id, "login": login}
+
+
+def begin_device_flow() -> dict:
+    client_id = os.environ.get("GITHUB_CLIENT_ID", "").strip()
+    if not client_id:
+        raise RuntimeError("GITHUB_CLIENT_ID is not configured")
+    response = httpx.post(
+        DEVICE_CODE_URL,
+        headers={"Accept": "application/json"},
+        data={"client_id": client_id, "scope": SCOPES},
+        timeout=20.0,
+    )
+    data = response.json()
+    if response.status_code != 200 or not data.get("device_code"):
+        raise RuntimeError("GitHub device authorization could not be started")
+    return {
+        "device_code": data["device_code"],
+        "user_code": data["user_code"],
+        "verification_uri": data["verification_uri"],
+        "interval": int(data.get("interval", 5)),
+        "expires_in": int(data.get("expires_in", 900)),
+    }
+
+
+def poll_device_flow(device_code: str) -> dict:
+    client_id = os.environ.get("GITHUB_CLIENT_ID", "").strip()
+    if not client_id or not device_code:
+        raise RuntimeError("Invalid GitHub device authorization session")
+    response = httpx.post(
+        TOKEN_URL,
+        headers={"Accept": "application/json"},
+        data={
+            "client_id": client_id,
+            "device_code": device_code,
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+        },
+        timeout=20.0,
+    )
+    data = response.json()
+    access = data.get("access_token", "")
+    if access:
+        user_response = httpx.get(
+            USER_URL,
+            headers={"Authorization": f"Bearer {access}", "Accept": "application/vnd.github+json"},
+            timeout=15.0,
+        )
+        user_response.raise_for_status()
+        return {"pending": False, **_store_access_token(access, user_response.json())}
+    error = data.get("error", "")
+    if error in {"authorization_pending", "slow_down"}:
+        return {"pending": True, "slow_down": error == "slow_down"}
+    if error == "expired_token":
+        raise RuntimeError("GitHub device code expired; start the connection again")
+    if error == "access_denied":
+        raise RuntimeError("GitHub access was denied")
+    raise RuntimeError("GitHub device authorization failed")
 
 
 def get_valid_access_token(user_id: str) -> str | None:

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import glob
+import hmac
 import json
 import os
 import pathlib
@@ -29,6 +30,7 @@ import time
 import uuid
 import shutil
 import stat
+from urllib.parse import parse_qs, urlparse
 from datetime import datetime
 from typing import AsyncGenerator, Optional
 
@@ -44,7 +46,7 @@ from langgraph_swarm import (
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from os_tools import DESTRUCTIVE_OS_TOOLS, execute_os_tool
@@ -72,6 +74,12 @@ from workspace_agent import (
     update_workspace_worker,
     write_workspace_file,
 )
+from oauth_state import consume_result, store_result
+from runtime_paths import data_dir, resource_dir
+from desktop_scraper import ScrapeError, scrape_docs as scrape_desktop_docs, scrape_result_to_csv
+from desktop_mcp_config import normalize_desktop_mcp_servers
+from legacy_data_migration import MigrationError, import_legacy_directory
+import user_secrets
 
 # ML Model Inference
 try:
@@ -162,6 +170,30 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def require_desktop_session_token(request: Request, call_next):
+    """Protect a packaged loopback API with the token supplied by its launcher."""
+    expected_token = os.environ.get("HIVE_DESKTOP_TOKEN", "").strip()
+    is_desktop_oauth_callback = (
+        os.environ.get("PRISM_DESKTOP_MODE") == "1"
+        and request.method == "GET"
+        and request.url.path == "/api/auth/google/callback"
+    )
+    if (
+        expected_token
+        and request.method != "OPTIONS"
+        and request.url.path.startswith("/api/")
+        and not is_desktop_oauth_callback
+    ):
+        supplied_token = request.headers.get("authorization", "")
+        if not supplied_token.startswith("Bearer ") or not hmac.compare_digest(
+            supplied_token[7:], expected_token
+        ):
+            return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+    return await call_next(request)
+
 install_metrics(app)
 
 # ---------------------------------------------------------------------------
@@ -181,14 +213,48 @@ _tool_approval_decisions: dict[str, bool] = {}
 _tool_approval_locks: dict[str, asyncio.Lock] = {}
 _active_operations: dict[str, subprocess.Popen] = {}
 _cancelled_operations: set[str] = set()
+_active_run_tasks: dict[str, asyncio.Task] = {}
+_cancelled_runs: set[str] = set()
 
-TOOLS_DIR = os.path.join(os.path.dirname(__file__), "hive", "tools")
+
+def _start_agent_task(agent_id: str, coro) -> asyncio.Task:
+    """Schedule an agent run task and track it so operators can stop it cleanly."""
+    _cancelled_runs.discard(agent_id)
+    _cancelled_operations.discard(agent_id)
+    existing = _active_run_tasks.get(agent_id)
+    if existing and not existing.done():
+        existing.cancel()
+    task = asyncio.create_task(coro)
+    _active_run_tasks[agent_id] = task
+
+    def _cleanup(done_task: asyncio.Task) -> None:
+        if _active_run_tasks.get(agent_id) is done_task:
+            _active_run_tasks.pop(agent_id, None)
+        try:
+            done_task.exception()
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    task.add_done_callback(_cleanup)
+    return task
+
+_LEGACY_TOOLS_DIR = os.path.join(os.path.dirname(__file__), "hive", "tools")
+TOOLS_DIR = os.environ.get(
+    "PRISM_TOOLS_DIR",
+    str(data_dir() / "tools") if os.environ.get("PRISM_DATA_DIR") else _LEGACY_TOOLS_DIR,
+)
 MCP_SERVERS_PATH = os.path.join(TOOLS_DIR, "mcp_servers.json")
 TOOLS_ENV_PATH = os.path.join(TOOLS_DIR, ".env")
+_MCP_SERVERS_TEMPLATE = resource_dir() / "backend" / "hive" / "tools" / "mcp_servers.json"
+if not os.path.exists(MCP_SERVERS_PATH) and _MCP_SERVERS_TEMPLATE.is_file():
+    os.makedirs(TOOLS_DIR, exist_ok=True)
+    shutil.copy2(_MCP_SERVERS_TEMPLATE, MCP_SERVERS_PATH)
 
 # Workspace root: parent of the backend directory (i.e. prismspace-web/)
-WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-RUNTIME_EVENTS_PATH = pathlib.Path(WORKSPACE_ROOT) / "model" / "datasets" / "prismspace_runtime_events.jsonl"
+WORKSPACE_ROOT = os.environ.get(
+    "PRISM_WORKSPACE_DIR", os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+RUNTIME_EVENTS_PATH = data_dir() / "datasets" / "prismspace_runtime_events.jsonl"
 
 # Hive backend directory (where most filesystem operations should happen by default)
 HIVE_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -352,6 +418,11 @@ def _log(agent_id: str, message: str) -> None:
 
 def _load_tools_env() -> dict:
     """Load environment variables from the tools .env file."""
+    if os.environ.get("PRISM_DESKTOP_MODE") == "1":
+        try:
+            return user_secrets.load_secrets()
+        except Exception:
+            return {}
     env_vars: dict = {}
     try:
         with open(TOOLS_ENV_PATH, encoding="utf-8") as f:
@@ -437,7 +508,7 @@ def _load_mcp_servers() -> dict:
         with open(MCP_SERVERS_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
             if data and isinstance(data, dict):
-                return data
+                return _desktop_mcp_servers(data)
     except (FileNotFoundError, json.JSONDecodeError):
         pass
 
@@ -445,7 +516,15 @@ def _load_mcp_servers() -> dict:
         _write_mcp_servers(DEFAULT_MCP_SERVERS)
     except Exception:
         pass
-    return DEFAULT_MCP_SERVERS.copy()
+    return _desktop_mcp_servers(DEFAULT_MCP_SERVERS.copy())
+
+
+def _desktop_mcp_servers(mcp_servers: dict) -> dict:
+    """Describe built-in desktop tools without external npx/Python processes."""
+    return normalize_desktop_mcp_servers(
+        mcp_servers,
+        os.environ.get("PRISM_DESKTOP_MODE") == "1",
+    )
 
 
 def _write_mcp_servers(mcp_servers: dict) -> None:
@@ -456,6 +535,10 @@ def _write_mcp_servers(mcp_servers: dict) -> None:
 
 
 def _write_tools_env_value(key: str, value: str) -> None:
+    if os.environ.get("PRISM_DESKTOP_MODE") == "1":
+        user_secrets.set_secret(key.strip().upper(), value)
+        os.environ[key.strip().upper()] = value
+        return
     os.makedirs(TOOLS_DIR, exist_ok=True)
     lines: list[str] = []
     if os.path.exists(TOOLS_ENV_PATH):
@@ -3595,6 +3678,8 @@ async def _execute_swarm_graph(
         graph_node: Optional[str],
         extra: Optional[dict],
     ) -> None:
+        if aid in _cancelled_runs:
+            return
         a = _agents.get(aid)
         if not a:
             return
@@ -3684,10 +3769,11 @@ async def _execute_swarm_graph(
             return
 
         gstate = outcome.get("state") or {}
-        if gstate.get("last_node") == "cancelled_end" or gstate.get("approved") is False:
+        if agent_id in _cancelled_runs or gstate.get("last_node") == "cancelled_end" or gstate.get("approved") is False:
             agent["status"] = "cancelled"
             agent["graph_node"] = "cancelled_end"
             agent["resumable"] = True
+            agent["pending_approval"] = None
             agent["updated_at"] = datetime.utcnow().isoformat()
             save_run_record(agent)
             mark_browser_run_finished(agent_id)
@@ -3757,7 +3843,32 @@ async def _execute_swarm_graph(
         mark_browser_run_finished(agent_id)
         _record_runtime_event(agent, request, started)
 
+    except asyncio.CancelledError:
+        agent["status"] = "cancelled"
+        agent["graph_node"] = "cancelled_end"
+        agent["resumable"] = True
+        agent["pending_approval"] = None
+        agent["updated_at"] = datetime.utcnow().isoformat()
+        if not agent.get("result"):
+            agent["result"] = "Stopped by operator. Click Resume to continue from the last LangGraph checkpoint."
+        if not any("Run stopped by operator" in line or "Stop requested by operator" in line for line in _logs.get(agent_id, [])[-5:]):
+            _log(agent_id, "🛑 Run stopped by operator")
+        save_run_record(agent)
+        mark_browser_run_finished(agent_id)
+        mark_workspace_run_finished(agent_id, ok=False)
+        return
+
     except Exception as exc:
+        if agent_id in _cancelled_runs:
+            agent["status"] = "cancelled"
+            agent["graph_node"] = "cancelled_end"
+            agent["resumable"] = True
+            agent["pending_approval"] = None
+            agent["updated_at"] = datetime.utcnow().isoformat()
+            save_run_record(agent)
+            mark_browser_run_finished(agent_id)
+            mark_workspace_run_finished(agent_id, ok=False)
+            return
         agent["status"] = "failed"
         agent["resumable"] = True
         agent["updated_at"] = datetime.utcnow().isoformat()
@@ -3821,6 +3932,102 @@ async def health_check():
     }
 
 
+@app.post("/api/byok/verify")
+async def verify_byok_key(request: Request):
+    """Verify a user-provided provider key without persisting or logging it."""
+    try:
+        body = await request.json()
+    except Exception:
+        return {"valid": False, "error": "Invalid request body"}
+    provider = body.get("provider") if isinstance(body, dict) else None
+    api_key = body.get("apiKey", "") if isinstance(body, dict) else ""
+    if not isinstance(provider, str) or not provider:
+        return JSONResponse({"valid": False, "error": "Missing provider identifier"}, status_code=400)
+    clean_key = api_key.strip() if isinstance(api_key, str) else ""
+    if not clean_key:
+        return JSONResponse({"valid": False, "error": "API key cannot be empty"}, status_code=400)
+
+    provider_name = provider.lower()
+    checks = {
+        "openrouter": ("https://openrouter.ai/api/v1/auth/key", {"Authorization": f"Bearer {clean_key}", "HTTP-Referer": "https://prismspace.app", "X-Title": "PrismSpace"}),
+        "groq": ("https://api.groq.com/openai/v1/models", {"Authorization": f"Bearer {clean_key}"}),
+        "openai": ("https://api.openai.com/v1/models", {"Authorization": f"Bearer {clean_key}"}),
+        "anthropic": ("https://api.anthropic.com/v1/models", {"x-api-key": clean_key, "anthropic-version": "2023-06-01"}),
+        "nvidia": ("https://integrate.api.nvidia.com/v1/models", {"Authorization": f"Bearer {clean_key}"}),
+        "deepseek": ("https://api.deepseek.com/models", {"Authorization": f"Bearer {clean_key}"}),
+    }
+    if provider_name == "google":
+        url = "https://generativelanguage.googleapis.com/v1beta/models"
+        params = {"key": clean_key}
+        headers = {}
+    elif provider_name in checks:
+        url, headers = checks[provider_name]
+        params = None
+    else:
+        return {"valid": True, "provider": provider_name, "message": "Key format accepted."}
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.get(url, headers=headers, params=params)
+        data = response.json() if response.content else {}
+    except Exception:
+        return JSONResponse(
+            {"valid": False, "provider": provider_name, "error": "Network error while verifying the provider key."},
+            status_code=502,
+        )
+
+    if not response.is_success:
+        if provider_name == "openrouter" and not (data.get("error") or {}).get("message"):
+            message = (
+                "Invalid OpenRouter API key (401 Unauthorized). Verify your key at openrouter.ai/keys"
+                if response.status_code == 401
+                else f"OpenRouter returned HTTP error {response.status_code}"
+            )
+        elif provider_name == "openrouter":
+            message = (data.get("error") or {}).get("message")
+        else:
+            message = {
+                "groq": "Invalid Groq API key (401 Unauthorized).",
+                "openai": "Invalid OpenAI API key (401 Unauthorized).",
+                "anthropic": "Invalid Anthropic API key (401 Unauthorized).",
+                "google": "Invalid Google Gemini API key.",
+                "nvidia": "Invalid NVIDIA NIM API key.",
+                "deepseek": "Invalid DeepSeek API key.",
+            }[provider_name]
+        return JSONResponse({"valid": False, "provider": provider_name, "error": message}, status_code=400)
+
+    if provider_name == "openrouter" and not data.get("data"):
+        return JSONResponse(
+            {"valid": False, "provider": provider_name, "error": "OpenRouter returned an unexpected response."},
+            status_code=400,
+        )
+
+    messages = {
+        "openrouter": "OpenRouter API key is valid and active!",
+        "groq": "Groq Cloud API key verified successfully!",
+        "openai": "OpenAI API key verified successfully!",
+        "anthropic": "Anthropic Claude API key verified successfully!",
+        "google": "Google Gemini API key verified successfully!",
+        "nvidia": "NVIDIA NIM API key verified successfully!",
+        "deepseek": "DeepSeek API key verified successfully!",
+    }
+    result = {"valid": True, "provider": provider_name, "message": messages[provider_name]}
+    if provider_name == "openrouter":
+        details = data.get("data") or {}
+        usage = details.get("usage")
+        limit = details.get("limit")
+        result["details"] = {
+            "label": details.get("label") or "Default API Key",
+            "usage": f"${float(usage):.4f}" if usage is not None else None,
+            "limit": f"${float(limit):.2f}" if limit is not None else "Unlimited",
+            "is_free_tier": bool(details.get("is_free_tier")),
+            "rate_limit": details.get("rate_limit"),
+        }
+    elif provider_name in {"groq", "openai"}:
+        result["details"] = {"models_available": len(data.get("data") or [])}
+    return result
+
+
 @app.get("/api/mcp")
 async def list_mcp_servers():
     """Return MCP server configuration with credential values masked."""
@@ -3861,7 +4068,11 @@ async def list_mcp_servers():
         for key in sorted(token_keys)
     ]
 
-    return {"servers": servers, "tokens": tokens, "env_file": TOOLS_ENV_PATH}
+    return {
+        "servers": servers,
+        "tokens": tokens,
+        "env_file": "OS-encrypted desktop settings" if os.environ.get("PRISM_DESKTOP_MODE") == "1" else TOOLS_ENV_PATH,
+    }
 
 
 @app.post("/api/mcp/pick-directory")
@@ -3951,7 +4162,7 @@ async def save_mcp_token(body: McpTokenRequest):
         "ok": True,
         "server": server_name or None,
         "env_key": env_key,
-        "env_file": TOOLS_ENV_PATH,
+        "env_file": "OS-encrypted desktop settings" if os.environ.get("PRISM_DESKTOP_MODE") == "1" else TOOLS_ENV_PATH,
         "configured": True,
     }
 
@@ -3965,25 +4176,28 @@ async def remove_mcp_token(body: McpTokenRemoveRequest):
     if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,80}", env_key):
         raise HTTPException(status_code=400, detail="Invalid environment variable name")
 
-    # Remove from tools .env
+    desktop_mode = os.environ.get("PRISM_DESKTOP_MODE") == "1"
     try:
-        if os.path.exists(TOOLS_ENV_PATH):
-            with open(TOOLS_ENV_PATH, encoding="utf-8") as f:
-                lines = f.read().splitlines()
+        if desktop_mode:
+            user_secrets.delete_secret(env_key)
+            os.environ.pop(env_key, None)
         else:
-            lines = []
-
-        new_lines = [ln for ln in lines if not ln.strip().startswith(f"{env_key}=")]
-
-        # Trim trailing empty lines
-        while new_lines and not new_lines[-1].strip():
-            new_lines.pop()
-
-        with open(TOOLS_ENV_PATH, "w", encoding="utf-8") as f:
-            if new_lines:
-                f.write("\n".join(new_lines).rstrip() + "\n")
+            if os.path.exists(TOOLS_ENV_PATH):
+                with open(TOOLS_ENV_PATH, encoding="utf-8") as f:
+                    lines = f.read().splitlines()
             else:
-                f.write("")
+                lines = []
+
+            new_lines = [ln for ln in lines if not ln.strip().startswith(f"{env_key}=")]
+
+            while new_lines and not new_lines[-1].strip():
+                new_lines.pop()
+
+            with open(TOOLS_ENV_PATH, "w", encoding="utf-8") as f:
+                if new_lines:
+                    f.write("\n".join(new_lines).rstrip() + "\n")
+                else:
+                    f.write("")
 
         # Also remove env reference from MCP server config if requested
         if server_name:
@@ -3999,7 +4213,7 @@ async def remove_mcp_token(body: McpTokenRemoveRequest):
                 server["env"] = envs
                 _write_mcp_servers(mcp_servers)
 
-        return {"ok": True, "env_key": env_key, "env_file": TOOLS_ENV_PATH}
+        return {"ok": True, "env_key": env_key, "env_file": "OS-encrypted desktop settings" if desktop_mode else TOOLS_ENV_PATH}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -4082,7 +4296,7 @@ async def create_agent(
              f"approval={'required' if intelligence.get('approval_required') else 'not needed'} "
              f"anomaly={'⚠️ YES' if intelligence.get('is_anomalous') else 'no'}")
 
-    background_tasks.add_task(_run_hive_agent, agent_id, request)
+    _start_agent_task(agent_id, _run_hive_agent(agent_id, request))
     return agent
 
 
@@ -4166,11 +4380,13 @@ async def approve_agent(
     _log(agent_id, f"👤 Operator {action}" + (f": {body.message}" if body.message else ""))
 
     req_obj = _reconstruct_agent_request(agent_id)
-    background_tasks.add_task(
-        _resume_hive_agent,
+    _start_agent_task(
         agent_id,
-        req_obj,
-        resume_decision=body.approved,
+        _resume_hive_agent(
+            agent_id,
+            req_obj,
+            resume_decision=body.approved,
+        ),
     )
     return {"ok": True, "action": action}
 
@@ -4243,7 +4459,7 @@ async def reply_to_agent(
     att_note = f" + {len(body.attachments)} attachment(s)" if body.attachments else ""
     _log(agent_id, f"💬 Operator follow-up{att_note}: {msg[:180]}")
 
-    background_tasks.add_task(_run_hive_agent, agent_id, req_obj)
+    _start_agent_task(agent_id, _run_hive_agent(agent_id, req_obj))
     return agent
 
 
@@ -4288,11 +4504,13 @@ async def resume_agent(
         api_key_override=api_key,
         worker_models_override=worker_models,
     )
-    background_tasks.add_task(
-        _resume_hive_agent,
+    _start_agent_task(
         agent_id,
-        req_obj,
-        checkpoint_id=checkpoint_id,
+        _resume_hive_agent(
+            agent_id,
+            req_obj,
+            checkpoint_id=checkpoint_id,
+        ),
     )
     return agent
 
@@ -4311,6 +4529,16 @@ async def delete_agent(agent_id: str):
     """Remove an agent from the registry and persisted SQLite store."""
     if agent_id not in _agents:
         raise HTTPException(status_code=404, detail="Agent not found")
+    _cancelled_runs.add(agent_id)
+    task = _active_run_tasks.pop(agent_id, None)
+    if task and not task.done():
+        task.cancel()
+    process = _active_operations.pop(agent_id, None)
+    if process and process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            pass
     _agents.pop(agent_id, None)
     _logs.pop(agent_id, None)
     _run_requests.pop(agent_id, None)
@@ -4318,6 +4546,49 @@ async def delete_agent(agent_id: str):
     delete_workspace_session(agent_id)
     delete_run_record(agent_id)
     return {"ok": True}
+
+
+@app.post("/api/agents/{agent_id}/stop")
+async def stop_agent(agent_id: str):
+    """Stop an active or paused swarm run and mark it cancelled/resumable."""
+    agent = _agents.get(agent_id)
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    if agent.get("status") in ("completed", "failed", "cancelled"):
+        return agent
+
+    _cancelled_runs.add(agent_id)
+    _cancelled_operations.add(agent_id)
+
+    process = _active_operations.get(agent_id)
+    if process is not None and process.poll() is None:
+        try:
+            process.kill()
+        except OSError:
+            pass
+
+    approval_event = _tool_approval_events.get(agent_id)
+    if approval_event is not None:
+        _tool_approval_decisions[agent_id] = False
+        approval_event.set()
+
+    task = _active_run_tasks.get(agent_id)
+    if task is not None and not task.done():
+        task.cancel()
+
+    agent["status"] = "cancelled"
+    agent["graph_node"] = "cancelled_end"
+    agent["resumable"] = True
+    agent["pending_approval"] = None
+    agent["updated_at"] = datetime.utcnow().isoformat()
+    if not agent.get("result"):
+        agent["result"] = "Stopped by operator. Click Resume to continue from the last LangGraph checkpoint."
+    _log(agent_id, "🛑 Stop requested by operator")
+    save_run_record(agent)
+    mark_browser_run_finished(agent_id)
+    mark_workspace_run_finished(agent_id, ok=False)
+    return agent
 
 
 @app.get("/api/agents/{agent_id}/logs/snapshot")
@@ -4334,13 +4605,16 @@ async def get_logs_snapshot(agent_id: str, since: int = 0):
 
 
 @app.get("/api/agents/{agent_id}/logs")
-async def stream_logs(agent_id: str, since: int = 0):
+async def stream_logs(agent_id: str, since: int = 0, format: Optional[str] = None):
     """
     Server-Sent Events stream of agent log lines.
     `since` is the index of the last log line already seen by the client.
+    When `format=json` is supplied, return the snapshot immediately.
     """
     if agent_id not in _agents:
         raise HTTPException(status_code=404, detail="Agent not found")
+    if format == "json":
+        return await get_logs_snapshot(agent_id, since=since)
 
     async def _event_generator() -> AsyncGenerator[str, None]:
         cursor = max(0, since)
@@ -4542,13 +4816,91 @@ async def delete_skill_endpoint(skill_id: str):
 # Per-user Gmail OAuth (production multi-user MCP)
 # ---------------------------------------------------------------------------
 
+@app.post("/api/scrape-docs")
+async def scrape_docs_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid request body."}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "Invalid request body."}, status_code=400)
+    url = body.get("url")
+    if not isinstance(url, str) or not url.strip():
+        return JSONResponse({"error": "Paste a link to scrape."}, status_code=400)
+    output_format = body.get("format", "json")
+    if not isinstance(output_format, str) or output_format not in {"json", "csv"}:
+        return JSONResponse({"error": "Format must be json or csv."}, status_code=400)
+    max_pages = body.get("maxPages", 8)
+    try:
+        max_pages = int(max_pages)
+    except (TypeError, ValueError):
+        max_pages = 8
+    try:
+        result = await scrape_desktop_docs(
+            url.strip(),
+            mode=body.get("mode", "single"),
+            max_pages=max_pages,
+        )
+        if output_format == "csv":
+            return Response(scrape_result_to_csv(result), media_type="text/csv; charset=utf-8")
+        return result
+    except ScrapeError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception:
+        return JSONResponse({"error": "Scrape failed while loading the page."}, status_code=502)
+
+
+@app.post("/api/desktop/migrate-data")
+async def migrate_legacy_data_endpoint(request: Request):
+    if os.environ.get("PRISM_DESKTOP_MODE") != "1":
+        raise HTTPException(status_code=404, detail="Desktop data migration is unavailable")
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid migration request."}, status_code=400)
+    if not isinstance(body, dict) or not isinstance(body.get("sourceDirectory"), str):
+        return JSONResponse({"error": "Select the old PrismSpace backend folder or project folder."}, status_code=400)
+    old_key = body.get("legacyFernetKey")
+    if old_key is not None and not isinstance(old_key, str):
+        return JSONResponse({"error": "The legacy encryption key is invalid."}, status_code=400)
+    try:
+        migrated = await asyncio.to_thread(
+            import_legacy_directory,
+            pathlib.Path(body["sourceDirectory"]),
+            data_dir(),
+            old_key,
+            os.environ.get("FERNET_KEY"),
+        )
+        tools_dir = pathlib.Path(body["sourceDirectory"]).expanduser()
+        if (tools_dir / "backend").is_dir():
+            tools_dir = tools_dir / "backend"
+        migrated_secrets = await asyncio.to_thread(
+            user_secrets.import_env_file,
+            tools_dir / "hive" / "tools" / ".env",
+        )
+        return {"ok": True, "databases": migrated, "secretsImported": migrated_secrets}
+    except MigrationError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception:
+        return JSONResponse({"error": "Legacy data import failed. No source files were changed."}, status_code=500)
+
+def _require_desktop_oauth_storage():
+    if os.environ.get("PRISM_DESKTOP_MODE") == "1" and not os.environ.get("FERNET_KEY", "").strip():
+        raise HTTPException(
+            status_code=503,
+            detail="Secure credential storage is unavailable. Enable Windows Credential Manager or a Linux Secret Service keyring, then restart PrismSpace.",
+        )
+
 @app.get("/api/auth/google/login")
 async def google_login():
     """Return Google consent URL. Frontend redirects user there (1-click Connect)."""
     if not _GMAIL_OAUTH_AVAILABLE:
         raise HTTPException(status_code=503, detail="google_oauth module not available")
+    _require_desktop_oauth_storage()
     try:
-        return {"url": _gmail_oauth.build_login_url(state="prism")}  # type: ignore
+        login_url = _gmail_oauth.build_login_url()  # type: ignore
+        state = parse_qs(urlparse(login_url).query).get("state", [""])[0]
+        return {"url": login_url, "state": state}
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
@@ -4561,9 +4913,26 @@ async def google_callback(code: str = "", state: str = ""):
     if not code:
         raise HTTPException(status_code=400, detail="Missing ?code")
     try:
-        return _gmail_oauth.exchange_code(code)  # type: ignore
+        result = _gmail_oauth.exchange_code(code, state)  # type: ignore
+        if os.environ.get("PRISM_DESKTOP_MODE") == "1":
+            store_result(_gmail_oauth.DB_PATH, "google", state, result)  # type: ignore
+            return HTMLResponse(
+                "<!doctype html><meta charset='utf-8'><title>PrismSpace connected</title>"
+                "<main><h1>Google connected</h1><p>You can return to PrismSpace.</p></main>"
+            )
+        return result
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/auth/google/complete")
+async def google_oauth_complete(state: str = ""):
+    if os.environ.get("PRISM_DESKTOP_MODE") != "1":
+        raise HTTPException(status_code=404, detail="Desktop OAuth completion is unavailable")
+    result = consume_result(data_dir() / "user_tokens.db", "google", state)
+    if result is None:
+        return JSONResponse({"pending": True}, status_code=202)
+    return {"pending": False, **result}
 
 
 @app.get("/api/gmail/status")
@@ -4590,9 +4959,40 @@ async def github_login():
     if not _GITHUB_OAUTH_AVAILABLE:
         raise HTTPException(status_code=503, detail="github_oauth module not available")
     try:
-        return {"url": _github_oauth.build_login_url(state="prism_gh")}  # type: ignore
+        return {"url": _github_oauth.build_login_url()}  # type: ignore
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/auth/github/device/start")
+async def github_device_start():
+    if os.environ.get("PRISM_DESKTOP_MODE") != "1":
+        raise HTTPException(status_code=404, detail="Desktop device flow is unavailable")
+    if not _GITHUB_OAUTH_AVAILABLE:
+        raise HTTPException(status_code=503, detail="github_oauth module not available")
+    _require_desktop_oauth_storage()
+    try:
+        return _github_oauth.begin_device_flow()  # type: ignore
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/auth/github/device/poll")
+async def github_device_poll(body: dict):
+    if os.environ.get("PRISM_DESKTOP_MODE") != "1":
+        raise HTTPException(status_code=404, detail="Desktop device flow is unavailable")
+    if not _GITHUB_OAUTH_AVAILABLE:
+        raise HTTPException(status_code=503, detail="github_oauth module not available")
+    device_code = body.get("device_code", "")
+    if not isinstance(device_code, str) or not device_code:
+        raise HTTPException(status_code=400, detail="Missing device authorization code")
+    try:
+        result = _github_oauth.poll_device_flow(device_code)  # type: ignore
+        if result.get("pending"):
+            return JSONResponse(result, status_code=202)
+        return result
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.get("/api/auth/github/callback")
@@ -4603,7 +5003,7 @@ async def github_callback(code: str = "", state: str = ""):
     if not code:
         raise HTTPException(status_code=400, detail="Missing ?code")
     try:
-        return _github_oauth.exchange_code(code)  # type: ignore
+        return _github_oauth.exchange_code(code, state)  # type: ignore
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -4635,4 +5035,6 @@ if __name__ == "__main__":
     import uvicorn
 
     reload_enabled = os.getenv("PRISM_BACKEND_RELOAD", "false").lower() == "true"
-    uvicorn.run("muliti-agent:app", host="0.0.0.0", port=7433, reload=reload_enabled)
+    bind_host = os.getenv("HIVE_BIND_HOST", "127.0.0.1")
+    bind_port = int(os.getenv("HIVE_PORT", "7433"))
+    uvicorn.run("muliti-agent:app", host=bind_host, port=bind_port, reload=reload_enabled)

@@ -16,7 +16,9 @@ import { useState, useEffect, useRef, useCallback, useMemo, type ReactNode } fro
 import { motion, AnimatePresence } from 'motion/react';
 import { BorderBeam } from 'border-beam';
 import { AgentSwarmIcon } from '@/components/tools/ToolIcons';
+import { DesktopDataMigration } from '@/components/DesktopDataMigration';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { prismFetch } from '@/lib/desktop-api';
 import {
   Activity,
   AlertCircle,
@@ -54,6 +56,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Square,
   TerminalSquare,
   ThumbsDown,
   ThumbsUp,
@@ -347,6 +350,7 @@ import {
   getOrpoStatus,
   listOrpoMistakes,
   replyToAgent,
+  stopAgent,
   submitOrpoFeedback,
   STATUS_COLORS,
   STATUS_LABELS,
@@ -939,6 +943,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   const [loadingCheckpoints, setLoadingCheckpoints] = useState(false);
   const [resumingId, setResumingId] = useState<string | null>(null);
   const [replyingId, setReplyingId] = useState<string | null>(null);
+  const [stoppingId, setStoppingId] = useState<string | null>(null);
   const [orpoFeedbackByRun, setOrpoFeedbackByRun] = useState<Record<string, 'good' | 'bad'>>({});
   const [flaggingRunId, setFlaggingRunId] = useState<string | null>(null);
   const [flagNote, setFlagNote] = useState('');
@@ -970,6 +975,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   const hasLoadedAgentsRef = useRef(false);
 
   const logsEndRef = useRef<HTMLDivElement>(null);
+  const dagLogsEndRef = useRef<HTMLDivElement>(null);
   const cleanupLogStream = useRef<(() => void) | null>(null);
   const prevSelectedStatusRef = useRef<{ id: string; status: SwarmAgent['status'] } | null>(null);
 
@@ -1225,6 +1231,37 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
     [refresh],
   );
 
+  const handleStopRun = useCallback(
+    async (agent: SwarmAgent) => {
+      if (stoppingId === agent.id) return;
+      setStoppingId(agent.id);
+      try {
+        const updated = await stopAgent(agent.id);
+        setAgents((prev) => prev.map((a) => (a.id === agent.id ? updated : a)));
+        const linkedMsgs = await db.agent_chat_messages
+          .where('agentId')
+          .equals(agent.id)
+          .and((entry) => entry.role === 'assistant' && entry.status === 'pending')
+          .toArray();
+        for (const msg of linkedMsgs) {
+          if (msg.id) {
+            await db.agent_chat_messages.update(msg.id, {
+              content: '🛑 Run stopped by user.',
+              status: 'failed',
+            });
+          }
+        }
+        await refresh();
+        toast.success('Run stopped');
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Failed to stop run');
+      } finally {
+        setStoppingId(null);
+      }
+    },
+    [refresh, stoppingId],
+  );
+
   const handleReplyRun = useCallback(
     async (agent: SwarmAgent, message: string, attachments: SwarmAttachment[]) => {
       setReplyingId(agent.id);
@@ -1294,8 +1331,12 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
 
   // Auto-scroll logs
   useEffect(() => {
-    logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [logLines]);
+    if (inspectorTab === 'logs') {
+      logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    } else if (inspectorTab === 'dag') {
+      dagLogsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [logLines, inspectorTab]);
 
   // ── Launch new agent ──────────────────────────────────────────────────────
   const handleLaunch = async (
@@ -1467,7 +1508,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   const handleDisconnectGoogle = () => {
     const uid = getGmailUserId();
     if (uid) {
-      fetch('/api/auth/google/status', {
+      prismFetch('/api/auth/google/status', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ user_id: uid }),
@@ -1492,7 +1533,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   const handleDisconnectGithub = () => {
     const uid = getGithubUserId();
     if (uid) {
-      fetch('/api/auth/github/status', {
+      prismFetch('/api/auth/github/status', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ user_id: uid }),
@@ -2790,6 +2831,18 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                       </div>
 
                       <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+                        {!isTerminal(selectedAgent.status) && (
+                          <button
+                            type="button"
+                            onClick={() => handleStopRun(selectedAgent)}
+                            disabled={stoppingId === selectedAgent.id}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#ff453a]/35 bg-[#ff453a]/15 px-3 text-xs font-semibold text-[#ff6961] transition-all hover:bg-[#ff453a]/25 active:scale-[0.97] disabled:opacity-50 cursor-pointer"
+                            title="Stop running agents"
+                          >
+                            <Square className="size-3 fill-current" />
+                            {stoppingId === selectedAgent.id ? 'Stopping…' : 'Stop'}
+                          </button>
+                        )}
                         {selectedAgent.status === 'awaiting_approval' && (
                           <div className="flex items-center gap-1.5">
                             <button
@@ -2944,7 +2997,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                               <span className="text-xs text-white/60">Running…</span>
                             </div>
                           )}
-                          <div ref={logsEndRef} />
+                          <div ref={dagLogsEndRef} />
                         </div>
                       </motion.div>
 
@@ -2999,6 +3052,8 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           }}
                           onReply={(msg, atts) => handleReplyRun(selectedAgent, msg, atts)}
                           replyBusy={replyingId === selectedAgent.id}
+                          onStopRun={() => handleStopRun(selectedAgent)}
+                          stopBusy={stoppingId === selectedAgent.id}
                         />
                       </motion.div>
 
@@ -3238,6 +3293,8 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           onSend={(msg, atts) => handleReplyRun(selectedAgent, msg, atts)}
                           busy={replyingId === selectedAgent.id}
                           disabled={!isTerminal(selectedAgent.status)}
+                          onStop={() => handleStopRun(selectedAgent)}
+                          stopping={stoppingId === selectedAgent.id}
                           placeholder={
                             !isTerminal(selectedAgent.status)
                               ? 'Agents are working… reply once this step finishes'
@@ -3357,6 +3414,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
           }`}
           style={{ willChange: 'transform, opacity' }}
         >
+          <DesktopDataMigration />
           {/* Top Row: Primary 5 MCP Servers */}
           <div className="flex-shrink-0">
             <div className="mb-2.5 flex items-center justify-between">

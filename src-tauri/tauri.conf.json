@@ -1,0 +1,114 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "PrismSpace",
+  "version": "1.0.0",
+  "identifier": "app.prismspace.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run desktop:frontend",
+    "devUrl": "http://localhost:3000",
+    "frontendDist": "../out"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "PrismSpace",
+        "width": 1440,
+        "height": 960,
+        "minWidth": 900,
+        "minHeight": 640
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' asset: http://asset.localhost; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:* https://*.prismspace.app https://api.github.com https://accounts.google.com https://www.googleapis.com https://oauth2.googleapis.com https://api.openrouter.ai https://api.groq.com https://api.openai.com https://api.anthropic.com https://generativelanguage.googleapis.com https://integrate.api.nvidia.com https://api.deepseek.com https://us.i.posthog.com; img-src 'self' asset: http://asset.localhost data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "deb", "rpm"],
+    "category": "Productivity",
+    "shortDescription": "PrismSpace native desktop app",
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "externalBin": ["binaries/prismspace-backend"],
+    "resources": {
+      "../agent-skills/": "agent-skills/",
+      "../backend/hive/tools/mcp_servers.json": "backend/hive/tools/mcp_servers.json",
+      "../desktop/playwright-browsers/": "playwright-browsers/",
+      "../model/Prismspace_model/model_router/artifacts/": "model/Prismspace_model/model_router/artifacts/",
+      "../model/Prismspace_model/orpo/artifacts/": "model/Prismspace_model/orpo/artifacts/",
+      "../model/Prismspace_model/semantic_model/artifacts/": "model/Prismspace_model/semantic_model/artifacts/"
+    },
+    "windows": {
+      "nsis": {
+        "displayLanguageSelector": false,
+        "installerIcon": "icons/icon.ico",
+        "installMode": "perMachine",
+        "compression": "lzma"
+      },
+      "webviewInstallMode": { "type": "downloadBootstrapper" }
+    },
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libatomic1",
+          "libasound2 | libasound2t64",
+          "libatk1.0-0",
+          "libatk-bridge2.0-0",
+          "libatspi2.0-0",
+          "libcups2 | libcups2t64",
+          "libdrm2",
+          "libgbm1",
+          "libglib2.0-0",
+          "libnspr4",
+          "libnss3",
+          "libxkbcommon0",
+          "libx11-6",
+          "libxcomposite1",
+          "libxdamage1",
+          "libxext6",
+          "libxfixes3",
+          "libxrandr2",
+          "libxcb1",
+          "libxshmfence1",
+          "libpango-1.0-0",
+          "libcairo2",
+          "libfontconfig1",
+          "libfreetype6"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "webkit2gtk4.1",
+          "libatomic",
+          "alsa-lib",
+          "atk",
+          "at-spi2-atk",
+          "cups-libs",
+          "libdrm",
+          "mesa-libgbm",
+          "glib2",
+          "nspr",
+          "nss",
+          "libxkbcommon",
+          "libX11",
+          "libXcomposite",
+          "libXdamage",
+          "libXext",
+          "libXfixes",
+          "libXrandr",
+          "libxcb",
+          "libxshmfence",
+          "pango",
+          "cairo",
+          "fontconfig",
+          "freetype"
+        ]
+      }
+    }
+  }
+}

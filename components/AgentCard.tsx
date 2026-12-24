@@ -5,7 +5,7 @@
 'use client';
 
 import { useState } from 'react';
-import { RotateCcw, X } from 'lucide-react';
+import { RotateCcw, Square, X } from 'lucide-react';
 import {
   SwarmAgent,
   AgentStatus,
@@ -14,6 +14,7 @@ import {
   isTerminal,
   approveAgent,
   resumeAgent,
+  stopAgent,
   deleteAgent,
 } from '@/lib/agent-swarm-client';
 import { getStoredApiKey } from '@/lib/byok-storage';
@@ -76,6 +77,7 @@ function StatusDot({ status }: { status: AgentStatus }) {
 export function AgentCard({ agent, isSelected, onSelect, onRefresh }: AgentCardProps) {
   const [approving, setApproving] = useState(false);
   const [resuming, setResuming] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
   const handleResume = async (e: React.MouseEvent) => {
@@ -104,6 +106,20 @@ export function AgentCard({ agent, isSelected, onSelect, onRefresh }: AgentCardP
       onRefresh();
     } finally {
       setApproving(false);
+    }
+  };
+
+  const handleStop = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setStopping(true);
+    try {
+      await stopAgent(agent.id);
+      onRefresh();
+    } catch (err) {
+      console.error('Failed to stop agent:', err);
+      onRefresh();
+    } finally {
+      setStopping(false);
     }
   };
 
@@ -197,6 +213,19 @@ export function AgentCard({ agent, isSelected, onSelect, onRefresh }: AgentCardP
         </span>
         <span className="text-white/25">·</span>
         <span className="flex-shrink-0 text-white/40">{elapsedStr}</span>
+
+        {!terminal && (
+          <button
+            type="button"
+            onClick={handleStop}
+            disabled={stopping}
+            className="ml-auto inline-flex flex-shrink-0 items-center gap-1 rounded-full bg-[#ff453a]/15 px-2 py-0.5 text-[10.5px] font-medium text-[#ff6961] transition-colors hover:bg-[#ff453a]/25 active:scale-95 disabled:opacity-50 cursor-pointer"
+            title="Stop run"
+          >
+            <Square className="size-2 fill-current" />
+            {stopping ? 'Stopping…' : 'Stop'}
+          </button>
+        )}
 
         {canResume && (
           <button

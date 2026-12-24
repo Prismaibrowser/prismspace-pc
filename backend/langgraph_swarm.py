@@ -26,9 +26,10 @@ from typing import Any, Awaitable, Callable, Optional, TypedDict
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
+from runtime_paths import data_dir
 
-CHECKPOINT_DB_PATH = str(Path(__file__).resolve().parent / ".swarm_checkpoints.db")
-RUN_STORE_DB_PATH = str(Path(__file__).resolve().parent / ".swarm_runs.db")
+CHECKPOINT_DB_PATH = str(data_dir() / ".swarm_checkpoints.db")
+RUN_STORE_DB_PATH = str(data_dir() / ".swarm_runs.db")
 _DB_LOCK = threading.RLock()
 
 

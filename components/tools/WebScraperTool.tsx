@@ -23,6 +23,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { WebScraperIcon } from './ToolIcons';
+import { prismFetch } from '@/lib/desktop-api';
 
 interface WebScraperToolProps {
   onClose: () => void;
@@ -72,7 +73,7 @@ export function WebScraperTool({ onClose }: WebScraperToolProps) {
     setCsvResult('');
 
     try {
-      const response = await fetch('/api/scrape-docs', {
+      const response = await prismFetch('/api/scrape-docs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
