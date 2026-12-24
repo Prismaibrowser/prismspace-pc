@@ -1,0 +1,8 @@
+vulnerabilities:
+  - id: CVE-2026-97044
+    paths:
+      - usr/bin/alloy
+    statement: >-
+      Latest upstream grafana/alloy:v1.23.0 bundles golang.org/x/net v0.63.0 inside
+      usr/bin/alloy while already running Go 1.27.5 stdlib. Remove this entry once a
+      grafana/alloy release upgrades golang.org/x/net to >= 0.64.0.

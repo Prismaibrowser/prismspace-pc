@@ -99,6 +99,7 @@ jobs:
           format: table
           severity: CRITICAL,HIGH
           ignore-unfixed: true
+          trivyignores: monitoring/.trivyignore.yaml
           exit-code: '1'
       - name: Build model image when artifacts are available
         if: ${{ hashFiles('model/Prismspace_model/*/artifacts/**') != '' }}
