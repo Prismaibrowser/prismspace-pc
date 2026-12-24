@@ -16,6 +16,7 @@ jobs:
   windows:
     if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
+    environment: build_oauth
     steps:
       - uses: actions/checkout@v5
         with:
@@ -32,7 +33,7 @@ jobs:
         shell: pwsh
         run: |
           if ([string]::IsNullOrWhiteSpace('${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}') -or [string]::IsNullOrWhiteSpace('${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}')) {
-            throw 'Set repository variables PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in GitHub Settings -> Secrets and variables -> Actions -> Variables.'
+            throw 'Set PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in the build_oauth environment (GitHub Settings -> Environments -> build_oauth) or repository Actions variables.'
           }
       - uses: actions/setup-node@v7
         with:
@@ -82,6 +83,7 @@ jobs:
   deb:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment: build_oauth
     steps:
       - uses: actions/checkout@v5
         with:
@@ -95,7 +97,7 @@ jobs:
       - name: Validate desktop OAuth build variables
         run: |
           if [ -z "${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}" ] || [ -z "${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}" ]; then
-            echo "::error::Set repository variables PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in GitHub Settings -> Secrets and variables -> Actions -> Variables."
+            echo "::error::Set PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in the build_oauth environment (GitHub Settings -> Environments -> build_oauth) or repository Actions variables."
             exit 1
           fi
       - uses: actions/setup-node@v7
@@ -144,6 +146,7 @@ jobs:
   rpm:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment: build_oauth
     steps:
       - uses: actions/checkout@v5
         with:
@@ -157,7 +160,7 @@ jobs:
       - name: Validate desktop OAuth build variables
         run: |
           if [ -z "${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}" ] || [ -z "${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}" ]; then
-            echo "::error::Set repository variables PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in GitHub Settings -> Secrets and variables -> Actions -> Variables."
+            echo "::error::Set PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in the build_oauth environment (GitHub Settings -> Environments -> build_oauth) or repository Actions variables."
             exit 1
           fi
       - name: Build RPM in Fedora
