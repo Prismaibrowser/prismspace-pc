@@ -61,8 +61,11 @@ def main() -> int:
         str(work / "work"),
         "--specpath",
         str(spec),
+        # Keep console subsystem on Windows so Tauri can pipe stdout/stderr
+        # (tauri-plugin-shell applies CREATE_NO_WINDOW) and Playwright inherits
+        # valid standard handles without silent --windowed crashes.
+        "--console",
     ]
-    command.append("--windowed" if on_windows else "--console")
 
     for module in (
         "langgraph_swarm",

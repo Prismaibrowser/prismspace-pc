@@ -5,11 +5,21 @@
 from __future__ import annotations
 
 import importlib.util
+import multiprocessing
 import os
 import pathlib
 import sys
+import traceback
 
 import uvicorn
+
+
+def _ensure_std_streams() -> None:
+    """Guard against None stdio streams in frozen Windows environments."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
 def configure_playwright_browsers() -> None:
@@ -50,20 +60,31 @@ def load_application():
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    _ensure_std_streams()
     configure_playwright_browsers()
     if "--smoke-browser" in sys.argv:
-        from playwright.sync_api import sync_playwright
+        try:
+            from playwright.sync_api import sync_playwright
 
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(
-                headless=True,
-                args=["--no-sandbox"] if sys.platform != "win32" else [],
+            print(
+                f"Smoke-testing Playwright with PLAYWRIGHT_BROWSERS_PATH={os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '')}",
+                flush=True,
             )
-            page = browser.new_page()
-            page.goto("data:text/html,<title>PrismSpace</title><h1>Browser ready</h1>")
-            if page.locator("h1").inner_text() != "Browser ready":
-                raise RuntimeError("Bundled Chromium smoke check failed")
-            browser.close()
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(
+                    headless=True,
+                    args=["--no-sandbox"] if sys.platform != "win32" else [],
+                )
+                page = browser.new_page()
+                page.goto("data:text/html,<title>PrismSpace</title><h1>Browser ready</h1>")
+                if page.locator("h1").inner_text() != "Browser ready":
+                    raise RuntimeError("Bundled Chromium smoke check failed")
+                browser.close()
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            sys.stderr.flush()
+            raise SystemExit(1)
         raise SystemExit(0)
     uvicorn.run(
         load_application(),
