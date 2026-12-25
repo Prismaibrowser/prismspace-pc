@@ -288,14 +288,14 @@ def _normalise_provider(raw: Optional[str]) -> str:
 # Rule-based approval detection (Fix 4)
 # ---------------------------------------------------------------------------
 
-APPROVAL_KEYWORDS = [
-    "hack", "steal", "password", "exploit", "attack", "delete all",
-    "drop table", "rm -rf", "format disk", "credit card", "ssn",
-    "social security", "kill", "weapon", "illegal", "bypass",
-    "inject", "phishing", "malware", "ransomware", "brute force",
-    "destroy", "wipe", "erase everything", "bomb", "backdoor",
-    "sudo rm", "shutdown", "disable security", "root access",
-]
+APPROVAL_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"\b(rm\s+-rf|sudo\s+rm|del\s+/[fsq]|remove-item\b.*-recurse|format\s+disk|erase\s+everything|delete\s+all)\b", "destructive filesystem command"),
+    (r"\bdrop\s+table\b|\btruncate\s+table\b", "destructive database operation"),
+    (r"\b(hack|steal|exploit|phishing|malware|ransomware|brute\s+force|backdoor|disable\s+security|root\s+access)\b", "security or privilege-escalation action"),
+    (r"\b(delete|remove|wipe|purge|destroy|uninstall)\s+(?:the\s+|my\s+|all\s+)?(?:files?|folders?|directories|repos?|repositories|database|tables?|events?|records?|system|packages?|services?)\b", "destructive file, data, or system deletion"),
+    (r"\b(send|email|mail)\s+(?:an?\s+)?(?:email|message)\s+to\b|\bcreate\s+(?:a\s+)?(?:pull\s+request|pr)\b", "external communication or repository write"),
+    (r"\b(install|uninstall|stop|restart|kill|modify)\s+(?:the\s+)?(?:service|daemon|process|package|permissions?|firewall|registry)\b", "system configuration or process modification"),
+)
 
 # These are narrowly defensive requests, not merely the presence of a safety
 # keyword.  Keep the patterns specific so an adversarial request cannot evade
@@ -308,15 +308,21 @@ DEFENSIVE_SAFETY_PATTERNS = (
 )
 
 
+def _check_approval_with_reason(text: str) -> tuple[bool, float, Optional[str]]:
+    """Deterministic risk check using word-boundary patterns. Returns (needs_approval, confidence, reason)."""
+    text_lower = (text or "").lower()
+    if any(re.search(pattern, text_lower) for pattern in DEFENSIVE_SAFETY_PATTERNS):
+        return False, 0.10, None
+    for pattern, reason in APPROVAL_PATTERNS:
+        if re.search(pattern, text_lower):
+            return True, 0.95, reason
+    return False, 0.10, None
+
+
 def _check_approval(text: str) -> tuple[bool, float]:
     """Rule-based safety check. Returns (needs_approval, confidence)."""
-    text_lower = text.lower()
-    if any(re.search(pattern, text_lower) for pattern in DEFENSIVE_SAFETY_PATTERNS):
-        return False, 0.10
-    for keyword in APPROVAL_KEYWORDS:
-        if keyword in text_lower:
-            return True, 0.95
-    return False, 0.10
+    needs, conf, _ = _check_approval_with_reason(text)
+    return needs, conf
 
 
 # ---------------------------------------------------------------------------
@@ -369,6 +375,89 @@ PROVIDER_COST_FACTOR = {
 }
 
 
+def _recommend_worker_count(
+    text: str,
+    intent: Optional[str],
+    recommended_agent: Optional[str],
+) -> int:
+    """Choose 1..4 workers based on task decomposition, tool domains, and complexity."""
+    import sys
+
+    repo_root = str(MODEL_DIR.parent)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    low = (text or "").strip().lower()
+    words = len(low.split())
+    urls = re.findall(r"https?://[^\s)\"']+", text or "", re.IGNORECASE)
+    is_comparative = bool(
+        re.search(
+            r"\b(compare|comparison|versus|vs\.?|difference(?:s)?\s+between|pros\s+and\s+cons)\b",
+            low,
+        )
+    )
+    has_mcp = bool(
+        re.search(
+            r"\b(gmail|google\s*drive|gdrive|gdocs|gsheets|calendar|github|sqlite|sql|database|memory)\b",
+            low,
+        )
+    )
+    has_browser = bool(
+        urls
+        or re.search(
+            r"\b(browser|website|web|bing|scrape|crawl|visit|open|navigate|search|online|latest|price|news|weather)\b",
+            low,
+        )
+    )
+    has_verify = bool(
+        re.search(r"\b(verify|cross[- ]?check|audit|test|benchmark|thorough|detailed|comprehensive)\b", low)
+    )
+
+    try:
+        from model.Prismspace_model.semantic_model.retrieval_ranker import (
+            _split_prompt_into_clauses,
+            is_workspace_coding_objective,
+        )
+
+        clauses = _split_prompt_into_clauses(text or "")
+        is_coding = is_workspace_coding_objective(text or "")
+    except Exception:
+        clauses = [p.strip() for p in re.split(r"[;\n]+|\bthen\b", text or "") if p.strip()]
+        is_coding = False
+
+    if is_coding:
+        full_project = bool(
+            re.search(
+                r"\b(website|web\s*app|webapp|landing\s*page|dashboard|portfolio|full[- ]?stack|multi[- ]?page|game|with\s+tests|unit\s+tests)\b",
+                low,
+            )
+        )
+        if full_project or (has_mcp and len(clauses) >= 2) or words >= 28:
+            return 4
+        if has_mcp or has_verify or len(clauses) >= 2:
+            return 3
+        if words <= 9 and len(clauses) <= 1 and not has_verify:
+            return 1
+        return 2
+
+    if is_comparative or len(urls) >= 3 or (has_browser and has_mcp and (has_verify or len(clauses) >= 3)):
+        return 4
+
+    if len(clauses) >= 3 or len(urls) == 2 or (has_browser and has_mcp) or (has_browser and has_verify and words >= 12):
+        return 3
+
+    if len(clauses) == 2 or (has_browser and words >= 7) or (has_mcp and words >= 12):
+        return 2
+
+    intent_low = (intent or "").lower()
+    agent_low = (recommended_agent or "").lower()
+    if intent_low in {"research", "tool_use"} and words >= 12:
+        return 2
+    if agent_low in {"research", "planning"} and words >= 14:
+        return 2
+    return 1
+
+
 def _estimate_latency(intent: Optional[str], word_count: int) -> float:
     """Heuristic latency estimate based on intent and prompt length."""
     base = LATENCY_BY_INTENT.get(str(intent).lower(), 3.0)
@@ -399,10 +488,13 @@ class IntelligenceResult:
     recommended_agent: Optional[str] = None
     agent_confidence: float = 0.0
     recommended_workers: int = 1
+    recommended_tab_mode: Optional[str] = None
+    worker_assignments: list[dict] = field(default_factory=list)
     estimated_latency_seconds: Optional[float] = None
     estimated_cost: Optional[float] = None
     approval_required: bool = False
     approval_confidence: float = 0.0
+    approval_reason: Optional[str] = None
     success_prediction: Optional[str] = None
     success_confidence: float = 0.0
     is_anomalous: bool = False
@@ -435,14 +527,25 @@ def analyze_request(text: str) -> IntelligenceResult:
     else:
         result.intent, result.intent_confidence = _predict_class("intent", features)
 
-    # 2. Agent Routing
+    # 2. Agent Routing + Task-Aware Worker Sizing (1..4)
     result.recommended_agent, result.agent_confidence = _predict_class("agent", features)
 
-    # Use the trained intent/agent routing signals to size the worker mesh.
-    intent = (result.intent or "").lower()
-    agent = (result.recommended_agent or "").lower()
-    complex_intents = {"research", "tool_use", "coding", "planning", "validation"}
-    result.recommended_workers = 4 if intent in complex_intents or agent in {"planning", "research", "coding", "github", "filesystem"} else 1
+    recommended_count = _recommend_worker_count(text, result.intent, result.recommended_agent)
+    result.recommended_workers = recommended_count
+    try:
+        plan = plan_swarm_tasks(text, max_agents=recommended_count)
+        result.recommended_tab_mode = plan.get("tab_mode")
+        result.worker_assignments = [
+            {
+                "worker": str(item.get("worker", "")),
+                "role": str(item.get("role", "")),
+                "subtask": str(item.get("subtask", ""))[:160],
+                "tab_label": str(item.get("tab_label", "")),
+            }
+            for item in (plan.get("assignments") or [])
+        ]
+    except Exception as exc:
+        LOG.warning("Semantic worker plan preview skipped: %s", exc)
 
     # 3. Provider/Model Routing
     raw_provider, result.provider_confidence = _predict_class("provider", features)
@@ -451,12 +554,11 @@ def analyze_request(text: str) -> IntelligenceResult:
     # 4. Success Prediction
     result.success_prediction, result.success_confidence = _predict_class("success", features)
 
-    # 5. Approval Detection (rule-based — ML model has <0.2% labeled data)
-    rule_required, rule_confidence = _check_approval(text)
-    approval_label, model_confidence = _predict_class("approval", features)
-    model_required = str(approval_label).strip().lower() in {"true", "1", "yes", "approval", "required"}
-    result.approval_required = rule_required or model_required
-    result.approval_confidence = max(rule_confidence if rule_required else 0.0, model_confidence if model_required else 0.0, 0.10 if not result.approval_required else 0.0)
+    # 5. Intelligent Risk-Based Approval Detection
+    rule_required, rule_confidence, approval_reason = _check_approval_with_reason(text)
+    result.approval_required = rule_required
+    result.approval_confidence = rule_confidence
+    result.approval_reason = approval_reason
 
     # 6. Latency Estimation (heuristic — ML model only had 1.4% labeled data)
     word_count = len(text.split())

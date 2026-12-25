@@ -22,29 +22,62 @@ def _ensure_std_streams() -> None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
 
-def configure_playwright_browsers() -> None:
-    """Point Playwright at Tauri-bundled or staged browsers without unpacking them into /tmp."""
-    configured = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
-    if configured and configured != "0" and pathlib.Path(configured).is_dir():
-        return
+def configure_obscura_runtime() -> pathlib.Path:
+    """Ensure PRISM_OBSCURA_BIN resolves to the staged or bundled Obscura binary."""
+    backend_dir = pathlib.Path(__file__).resolve().parent
+    if str(backend_dir) not in sys.path:
+        sys.path.insert(0, str(backend_dir))
 
-    candidates: list[pathlib.Path] = []
-    resource_dir = os.environ.get("PRISM_RESOURCE_DIR", "").strip()
-    if resource_dir:
-        candidates.append(pathlib.Path(resource_dir) / "playwright-browsers")
+    from browser_agent import get_obscura_binary_path
 
-    exe_path = pathlib.Path(sys.executable).resolve()
-    candidates.append(exe_path.parent / "playwright-browsers")
-    if len(exe_path.parents) >= 3:
-        candidates.append(exe_path.parents[2] / "desktop" / "playwright-browsers")
+    obscura_bin = get_obscura_binary_path()
+    os.environ["PRISM_OBSCURA_BIN"] = str(obscura_bin)
+    return obscura_bin
 
-    backend_parent = pathlib.Path(__file__).resolve().parent.parent
-    candidates.append(backend_parent / "desktop" / "playwright-browsers")
 
-    for candidate in candidates:
-        if candidate.is_dir() and any(candidate.iterdir()):
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(candidate)
-            return
+def run_browser_smoke_test() -> None:
+    """Launch the packaged Obscura binary and exercise it via Playwright connectOverCDP."""
+    obscura_bin = configure_obscura_runtime()
+    from browser_agent import (
+        execute_browser_tool,
+        get_browser_state,
+        shutdown_browser_engine,
+    )
+
+    run_id = "smoke-obscura-check"
+    print(f"Smoke-testing Obscura CDP via {obscura_bin}", flush=True)
+    try:
+        nav_result = execute_browser_tool(
+            "browser_navigate",
+            {
+                "url": (
+                    "data:text/html,<title>PrismSpace Obscura</title>"
+                    "<h1>Browser ready</h1><p id='msg'>Smoke OK</p>"
+                )
+            },
+            run_id=run_id,
+            worker="Agent-A",
+        )
+        if "PrismSpace Obscura" not in nav_result:
+            raise RuntimeError(f"Obscura navigation failed: {nav_result}")
+
+        extracted = execute_browser_tool(
+            "browser_extract",
+            {"selector": "#msg"},
+            run_id=run_id,
+            worker="Agent-A",
+        )
+        if "Smoke OK" not in extracted:
+            raise RuntimeError(f"Obscura DOM extraction failed: {extracted}")
+
+        state = get_browser_state(run_id)
+        screenshot = state.get("screenshot") or ""
+        if not str(screenshot).startswith("data:image/jpeg;base64,"):
+            raise RuntimeError("Obscura smoke check did not produce a JPEG frame")
+
+        execute_browser_tool("browser_close", {}, run_id=run_id, worker="Agent-A")
+    finally:
+        shutdown_browser_engine()
 
 
 def load_application():
@@ -62,30 +95,23 @@ def load_application():
 if __name__ == "__main__":
     multiprocessing.freeze_support()
     _ensure_std_streams()
-    configure_playwright_browsers()
     if "--smoke-browser" in sys.argv:
         try:
-            from playwright.sync_api import sync_playwright
-
-            print(
-                f"Smoke-testing Playwright with PLAYWRIGHT_BROWSERS_PATH={os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '')}",
-                flush=True,
-            )
-            with sync_playwright() as playwright:
-                browser = playwright.chromium.launch(
-                    headless=True,
-                    args=["--no-sandbox"] if sys.platform != "win32" else [],
-                )
-                page = browser.new_page()
-                page.goto("data:text/html,<title>PrismSpace</title><h1>Browser ready</h1>")
-                if page.locator("h1").inner_text() != "Browser ready":
-                    raise RuntimeError("Bundled Chromium smoke check failed")
-                browser.close()
+            run_browser_smoke_test()
         except Exception:
             traceback.print_exc(file=sys.stderr)
             sys.stderr.flush()
             raise SystemExit(1)
         raise SystemExit(0)
+
+    try:
+        configure_obscura_runtime()
+    except Exception:
+        # Defer binary lookup errors to browser tool calls so non-browser routes still start,
+        # while printing a clear warning to backend.log.
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+
     uvicorn.run(
         load_application(),
         host=os.environ.get("HIVE_BIND_HOST", "127.0.0.1"),

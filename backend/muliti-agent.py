@@ -35,6 +35,12 @@ from datetime import datetime
 from typing import AsyncGenerator, Optional
 
 from dotenv import load_dotenv
+from execution_plan import (
+    build_initial_execution_plan,
+    finalize_plan_steps,
+    merge_followup_execution_plan,
+    update_plan_step,
+)
 from langgraph_swarm import (
     append_run_log,
     delete_run_record,
@@ -53,11 +59,14 @@ from os_tools import DESTRUCTIVE_OS_TOOLS, execute_os_tool
 from observability import install_metrics
 from browser_agent import (
     BROWSER_TOOLS,
+    delete_browser_session,
     execute_browser_tool,
     get_browser_state,
     init_browser_session,
     mark_browser_run_finished,
     shutdown_browser_engine,
+    subscribe_browser_updates,
+    unsubscribe_browser_updates,
     update_worker_cursor,
 )
 from workspace_agent import (
@@ -215,12 +224,14 @@ _active_operations: dict[str, subprocess.Popen] = {}
 _cancelled_operations: set[str] = set()
 _active_run_tasks: dict[str, asyncio.Task] = {}
 _cancelled_runs: set[str] = set()
+_run_generations: dict[str, int] = {}
 
 
 def _start_agent_task(agent_id: str, coro) -> asyncio.Task:
-    """Schedule an agent run task and track it so operators can stop it cleanly."""
+    """Schedule an agent run task and track it so operators can stop or steer it cleanly."""
     _cancelled_runs.discard(agent_id)
     _cancelled_operations.discard(agent_id)
+    _run_generations[agent_id] = _run_generations.get(agent_id, 0) + 1
     existing = _active_run_tasks.get(agent_id)
     if existing and not existing.done():
         existing.cancel()
@@ -351,7 +362,8 @@ class CreateAgentRequest(BaseModel):
     provider: str = "nvidia"           # nvidia | groq | openai | anthropic | google | openrouter | deepseek
     api_key: Optional[str] = None      # BYOK user key
     max_agents: int = 4
-    human_in_loop: bool = True
+    worker_mode: str = "manual"
+    human_in_loop: bool = False
     chat_history: list[ChatContextMessage] = Field(default_factory=list)
     user_id: Optional[str] = None  # per-user Google Workspace MCP owner (Google sub)
     github_user_id: Optional[str] = None  # per-user GitHub MCP owner (GitHub id)
@@ -497,7 +509,7 @@ DEFAULT_MCP_SERVERS = {
         "transport": "stdio",
         "command": "npx",
         "args": ["-y", "@playwright/mcp"],
-        "description": "Multi-agent headless Chromium browser automation (navigate, click, type, scroll, extract DOM, and capture live cursor/viewport frames).",
+        "description": "Multi-agent headless Obscura browser automation via Playwright CDP (navigate, click, type, scroll, extract DOM, and stream live screencast frames).",
         "env": {},
     },
 }
@@ -682,7 +694,7 @@ def _build_system_prompt(
                     base += "- **memory**: `set_memory(key, value)`, `get_memory(key)`, `list_memory()`, `delete_memory(key)`.\n"
                 elif name == "browser":
                     base += (
-                        "- **browser** (Playwright): `browser_navigate(url)`, `browser_click(selector?, text?, x?, y?)`, "
+                        "- **browser** (Obscura CDP): `browser_navigate(url)`, `browser_click(selector?, text?, x?, y?)`, "
                         "`browser_type(selector, text, submit?)`, `browser_scroll(direction, amount?)`, "
                         "`browser_extract(selector?, include_links?)`, `browser_screenshot(full_page?)`, `browser_close()`. "
                         "Use ONLY Bing search URL `https://www.bing.com/search?q=<query>` (never Google or DuckDuckGo) when web search has no explicit URL. "
@@ -3036,7 +3048,23 @@ def _tool_requires_approval(tool: str, args: dict) -> bool:
     if tool in WORKSPACE_TOOLS:
         # Strictly isolated to backend/.workspaces/<agent_id>/ — never touches host repo
         return False
-    if tool in DESTRUCTIVE_OS_TOOLS or tool in {"delete_file", "move_file", "write_file", "edit_file", "create_directory", "copy_file"}:
+    if (
+        tool in DESTRUCTIVE_OS_TOOLS
+        or tool in {
+            "delete_file",
+            "move_file",
+            "write_file",
+            "edit_file",
+            "create_directory",
+            "copy_file",
+            "send_email",
+            "create_pr",
+            "gcal_delete_event",
+            "set_environment",
+            "remove_environment",
+            "install_package",
+        }
+    ):
         return True
     if tool != "terminal":
         return False
@@ -3165,7 +3193,7 @@ async def _tool_use_loop(
                         "4. DO NOT write anything else\n\n"
                         
                         "Available tools you can call:\n"
-                        "- browser_navigate: Open a URL in headless Chromium (url)\n"
+                        "- browser_navigate: Open a URL in headless Obscura (url)\n"
                         "- browser_click: Click an element (selector, text, or x/y)\n"
                         "- browser_type: Type into an input (selector, text, submit)\n"
                         "- browser_scroll: Scroll page (direction, amount)\n"
@@ -3529,8 +3557,9 @@ def _reconstruct_agent_request(
             provider=saved.get("provider") or agent.get("provider") or "nvidia",
             api_key=None,
             max_agents=int(saved.get("max_agents") or agent.get("max_agents") or 4),
+            worker_mode=str(saved.get("worker_mode") or "manual"),
             human_in_loop=bool(
-                saved["human_in_loop"] if "human_in_loop" in saved else agent.get("human_in_loop", True)
+                saved["human_in_loop"] if "human_in_loop" in saved else agent.get("human_in_loop", False)
             ),
             user_id=saved.get("user_id") or agent.get("user_id"),
             github_user_id=saved.get("github_user_id") or agent.get("github_user_id"),
@@ -3558,6 +3587,7 @@ async def _execute_swarm_graph(
     through LangGraph + AsyncSqliteSaver checkpoints.
     """
     agent = _agents[agent_id]
+    my_gen = _run_generations.get(agent_id, 0)
     started = time.perf_counter()
     _run_requests[agent_id] = request
     _saved_requests[agent_id] = {
@@ -3694,6 +3724,34 @@ async def _execute_swarm_graph(
             a.update(extra)
         save_run_record(a)
 
+    def _on_plan_fn(aid: str, steps: list[dict]) -> None:
+        a = _agents.get(aid)
+        if not a:
+            return
+        a["execution_plan"] = steps
+        a["updated_at"] = datetime.utcnow().isoformat()
+        save_run_record(a)
+
+    def _on_step_fn(
+        aid: str,
+        step_id: Optional[str],
+        worker: Optional[str],
+        status: str,
+        detail: Optional[str] = None,
+    ) -> None:
+        a = _agents.get(aid)
+        if not a:
+            return
+        a["execution_plan"] = update_plan_step(
+            a.get("execution_plan"),
+            step_id=step_id,
+            worker=worker,
+            status=status,
+            detail=detail,
+        )
+        a["updated_at"] = datetime.utcnow().isoformat()
+        save_run_record(a)
+
     def _orpo_reward_fn(
         objective: str,
         response: str,
@@ -3727,6 +3785,8 @@ async def _execute_swarm_graph(
         "model": request.model,
         "max_agents": request.max_agents,
         "human_in_loop": request.human_in_loop,
+        "execution_plan": list(agent.get("execution_plan") or []),
+        "is_followup": bool(getattr(request, "_is_followup", False)),
         "approved": True if is_fresh and getattr(request, "_auto_approve_followup", False) else None,
         "single_result": None,
         "out_a": None,
@@ -3758,10 +3818,14 @@ async def _execute_swarm_graph(
             run_worker_fn=_run_worker_fn,
             log_fn=_log,
             on_status_fn=_on_status_fn,
+            on_plan_fn=_on_plan_fn,
+            on_step_fn=_on_step_fn,
             reward_fn=_orpo_reward_fn,
             avoidance_fn=_orpo_avoidance_fn,
         )
 
+        if _run_generations.get(agent_id) != my_gen:
+            return
         if outcome["status"] == "interrupted":
             agent["status"] = "awaiting_approval"
             agent["graph_node"] = "approval_node"
@@ -3776,6 +3840,10 @@ async def _execute_swarm_graph(
             agent["graph_node"] = "cancelled_end"
             agent["resumable"] = True
             agent["pending_approval"] = None
+            agent["execution_plan"] = finalize_plan_steps(
+                gstate.get("execution_plan") or agent.get("execution_plan"),
+                "cancelled",
+            )
             agent["updated_at"] = datetime.utcnow().isoformat()
             save_run_record(agent)
             mark_browser_run_finished(agent_id)
@@ -3785,6 +3853,10 @@ async def _execute_swarm_graph(
         agent["graph_node"] = gstate.get("last_node") or "validate_node"
         agent["resumable"] = False
         agent["retry_count"] = int(gstate.get("retry_count") or 0)
+        agent["execution_plan"] = finalize_plan_steps(
+            gstate.get("execution_plan") or agent.get("execution_plan"),
+            "completed",
+        )
         if gstate.get("reward_score") is not None:
             agent["reward_score"] = gstate.get("reward_score")
         if gstate.get("reward_mode"):
@@ -3846,10 +3918,13 @@ async def _execute_swarm_graph(
         _record_runtime_event(agent, request, started)
 
     except asyncio.CancelledError:
+        if _run_generations.get(agent_id) != my_gen:
+            return
         agent["status"] = "cancelled"
         agent["graph_node"] = "cancelled_end"
         agent["resumable"] = True
         agent["pending_approval"] = None
+        agent["execution_plan"] = finalize_plan_steps(agent.get("execution_plan"), "cancelled")
         agent["updated_at"] = datetime.utcnow().isoformat()
         if not agent.get("result"):
             agent["result"] = "Stopped by operator. Click Resume to continue from the last LangGraph checkpoint."
@@ -3861,11 +3936,14 @@ async def _execute_swarm_graph(
         return
 
     except Exception as exc:
+        if _run_generations.get(agent_id) != my_gen:
+            return
         if agent_id in _cancelled_runs:
             agent["status"] = "cancelled"
             agent["graph_node"] = "cancelled_end"
             agent["resumable"] = True
             agent["pending_approval"] = None
+            agent["execution_plan"] = finalize_plan_steps(agent.get("execution_plan"), "cancelled")
             agent["updated_at"] = datetime.utcnow().isoformat()
             save_run_record(agent)
             mark_browser_run_finished(agent_id)
@@ -3873,6 +3951,7 @@ async def _execute_swarm_graph(
             return
         agent["status"] = "failed"
         agent["resumable"] = True
+        agent["execution_plan"] = finalize_plan_steps(agent.get("execution_plan"), "failed")
         agent["updated_at"] = datetime.utcnow().isoformat()
         error_msg = str(exc)
         agent["result"] = f"Error: {error_msg}"
@@ -4244,6 +4323,13 @@ async def create_agent(
             if result is not None:
                 intelligence = result.to_dict()
 
+                # When worker_mode is 'auto' (or caller omitted explicit sizing), apply recommended worker count
+                if (request.worker_mode or "").lower() == "auto":
+                    auto_count = max(1, min(4, int(result.recommended_workers or 1)))
+                    request.max_agents = auto_count
+                    if request.worker_models and len(request.worker_models) > auto_count:
+                        request.worker_models = request.worker_models[:auto_count]
+
                 # Preserve explicit user-selected model/worker configuration; only route when no model/workers were chosen
                 if (
                     request.provider == "nvidia"
@@ -4253,7 +4339,7 @@ async def create_agent(
                 ):
                     request.provider = result.recommended_provider
 
-                # Auto-enable human-in-loop if approval model says it's needed
+                # Risk-gated pre-run approval: only enable when safety/risk analysis flags the objective
                 if result.approval_required and not request.human_in_loop:
                     request.human_in_loop = True
         except Exception as exc:
@@ -4263,12 +4349,24 @@ async def create_agent(
     if request.model.startswith("openrouter/"):
         request.provider = "openrouter"
 
+    initial_sem_hint = {
+        "tab_mode": (intelligence or {}).get("recommended_tab_mode") or "separate_tabs",
+        "assignments": (intelligence or {}).get("worker_assignments") or [],
+    }
+    initial_plan = build_initial_execution_plan(
+        request.objective,
+        request.max_agents,
+        initial_sem_hint,
+        plan_completed=False,
+    )
+
     agent = {
         "id": agent_id,
         "objective": request.objective,
         "model": request.model,
         "provider": request.provider,
         "max_agents": request.max_agents,
+        "worker_mode": request.worker_mode,
         "worker_models": request.worker_models,
         "human_in_loop": request.human_in_loop,
         "user_id": request.user_id,
@@ -4283,6 +4381,7 @@ async def create_agent(
         "resumable": False,
         "graph_node": "initialising",
         "intelligence": intelligence,
+        "execution_plan": initial_plan,
     }
 
     _agents[agent_id] = agent
@@ -4293,9 +4392,10 @@ async def create_agent(
     if intelligence and "error" not in intelligence:
         _log(agent_id, f"🧠 ML Intelligence: intent={intelligence.get('intent')} "
              f"provider={intelligence.get('recommended_provider')} "
+             f"workers={intelligence.get('recommended_workers', request.max_agents)} "
              f"latency≈{intelligence.get('estimated_latency_seconds', '?')}s "
              f"cost≈{intelligence.get('estimated_cost', '?')} "
-             f"approval={'required' if intelligence.get('approval_required') else 'not needed'} "
+             f"approval={'required (' + str(intelligence.get('approval_reason')) + ')' if intelligence.get('approval_required') else 'auto-skipped (low risk)'} "
              f"anomaly={'⚠️ YES' if intelligence.get('is_anomalous') else 'no'}")
 
     _start_agent_task(agent_id, _run_hive_agent(agent_id, request))
@@ -4317,6 +4417,70 @@ async def get_agent_browser(agent_id: str):
     if agent_id not in _agents:
         raise HTTPException(status_code=404, detail="Agent not found")
     return get_browser_state(agent_id)
+
+
+@app.get("/api/agents/{agent_id}/browser/stream")
+async def stream_agent_browser(agent_id: str, request: Request):
+    """Stream live Obscura CDP screencast frames and cursor telemetry via SSE."""
+    if agent_id not in _agents:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    def _compact_state(raw_state: dict[str, Any]) -> dict[str, Any]:
+        # Avoid shipping redundant peer JPEG copies in same_tab mode over SSE.
+        if raw_state.get("tab_mode") == "same_tab" and raw_state.get("screenshot"):
+            active_id = raw_state.get("active_worker")
+            workers = raw_state.get("workers") or {}
+            for wid, w in workers.items():
+                if wid != active_id:
+                    w["screenshot"] = None
+            raw_state["cursors"] = list(workers.values())
+        return raw_state
+
+    async def _event_generator() -> AsyncGenerator[str, None]:
+        sub_token = subscribe_browser_updates(agent_id)
+        _, event = sub_token
+        last_seq = -1
+        last_status = ""
+        try:
+            yield ": connected\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+
+                state = _compact_state(get_browser_state(agent_id))
+                seq = int(state.get("state_seq", 0))
+                status = _agents.get(agent_id, {}).get("status", "")
+                if seq != last_seq or status != last_status:
+                    last_seq = seq
+                    last_status = status
+                    yield f"data: {json.dumps({'type': 'state', 'state': state})}\n\n"
+                    await asyncio.sleep(0.12)
+
+                if status in ("completed", "failed", "cancelled"):
+                    yield f"data: {json.dumps({'type': 'done', 'done': True, 'state': state})}\n\n"
+                    break
+
+                event.clear()
+                if int(get_browser_state(agent_id).get("state_seq", 0)) != last_seq:
+                    continue
+
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            unsubscribe_browser_updates(agent_id, sub_token)
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "Content-Encoding": "none",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 class WorkspaceFileSaveRequest(BaseModel):
@@ -4399,17 +4563,27 @@ async def reply_to_agent(
     body: ReplyAgentRequest,
     background_tasks: BackgroundTasks,
 ):
-    """Send a follow-up suggestion/refinement (with optional files/images) to an existing swarm run in place."""
+    """Send a follow-up suggestion/refinement (even while active) to an existing swarm run in place."""
     agent = _agents.get(agent_id)
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
 
-    if agent.get("status") in ("initialising", "planning", "running"):
-        raise HTTPException(status_code=409, detail="Wait for the active step to finish before replying.")
-
+    was_active = agent.get("status") in ("initialising", "planning", "running", "awaiting_approval")
     msg = (body.message or "").strip()
     if not msg and not body.attachments:
         raise HTTPException(status_code=400, detail="Reply message or attachment is required.")
+
+    if was_active:
+        proc = _active_operations.pop(agent_id, None)
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        approval_event = _tool_approval_events.get(agent_id)
+        if approval_event is not None:
+            _tool_approval_decisions[agent_id] = True
+            approval_event.set()
 
     att_context, image_urls = await asyncio.to_thread(
         _materialize_reply_attachments,
@@ -4450,7 +4624,14 @@ async def reply_to_agent(
     req_obj.objective = "\n\n".join(followup_parts)
     req_obj.human_in_loop = False  # Operator just initiated this reply directly
     setattr(req_obj, "_auto_approve_followup", True)
+    setattr(req_obj, "_is_followup", True)
 
+    agent["execution_plan"] = merge_followup_execution_plan(
+        agent.get("execution_plan"),
+        msg or "Apply follow-up updates",
+        req_obj.max_agents,
+        agent.get("semantic_plan"),
+    )
     agent["status"] = "running"
     agent["approved"] = True
     agent["resumable"] = False
@@ -4546,6 +4727,7 @@ async def delete_agent(agent_id: str):
     _run_requests.pop(agent_id, None)
     _saved_requests.pop(agent_id, None)
     delete_workspace_session(agent_id)
+    delete_browser_session(agent_id)
     delete_run_record(agent_id)
     return {"ok": True}
 
@@ -4583,6 +4765,7 @@ async def stop_agent(agent_id: str):
     agent["graph_node"] = "cancelled_end"
     agent["resumable"] = True
     agent["pending_approval"] = None
+    agent["execution_plan"] = finalize_plan_steps(agent.get("execution_plan"), "cancelled")
     agent["updated_at"] = datetime.utcnow().isoformat()
     if not agent.get("result"):
         agent["result"] = "Stopped by operator. Click Resume to continue from the last LangGraph checkpoint."

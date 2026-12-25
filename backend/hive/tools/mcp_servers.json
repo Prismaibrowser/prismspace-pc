@@ -62,7 +62,7 @@
     "transport": "stdio",
     "command": "npx",
     "args": ["-y", "@playwright/mcp"],
-    "description": "Multi-agent headless Chromium browser automation (navigate, click, type, scroll, extract DOM, and capture live cursor/viewport frames).",
+    "description": "Multi-agent headless Obscura browser automation via Playwright CDP (navigate, click, type, scroll, extract DOM, and stream live screencast frames).",
     "env": {}
   }
 }

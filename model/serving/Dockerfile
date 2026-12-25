@@ -6,13 +6,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN groupadd --system app \
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* \
+    && groupadd --system app \
     && useradd --system --gid app --home-dir /nonexistent --shell /usr/sbin/nologin app
 
 # Install only inference dependencies; training corpora and training toolchains
 # are intentionally excluded from the runtime image.
 COPY --chown=app:app model/serving/requirements-api.txt /app/model/requirements-api.txt
-RUN pip install --no-cache-dir -r /app/model/requirements-api.txt
+RUN pip install --no-cache-dir -r /app/model/requirements-api.txt \
+    && python -m pip uninstall -y setuptools wheel pip \
+    && python -c "import fastapi, uvicorn, joblib, numpy, pandas, sklearn, xgboost, lightgbm, catboost, prometheus_fastapi_instrumentator"
 
 COPY --chown=app:app model/serving/model_server.py /app/model_server.py
 COPY --chown=app:app model/__init__.py /app/model/__init__.py

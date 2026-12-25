@@ -1012,12 +1012,12 @@ export function CodeWorkspace({
         <SwarmReplyBar
           onSend={onReply}
           busy={replyBusy}
-          disabled={isLiveRun}
+          disabled={false}
           onStop={onStopRun}
           stopping={stopBusy}
           placeholder={
             isLiveRun
-              ? 'Agents are working… reply once the step finishes'
+              ? 'Send follow-up instructions (updates this workspace run in place)…'
               : 'Suggest UI, layout, or code changes (attach images or files)…'
           }
         />

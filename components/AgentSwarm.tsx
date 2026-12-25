@@ -80,6 +80,7 @@ import {
 } from '@/lib/byok-storage';
 import { ByokModal, getProviderIcon } from '@/components/ByokModal';
 import { SwarmModelSelect } from './SwarmModelSelect';
+import { SwarmExecutionPlan, resolveAgentPlanSteps } from './SwarmExecutionPlan';
 import { cn } from '@/lib/utils';
 import {
   MCP_SERVER_REGISTRY,
@@ -334,6 +335,7 @@ import {
   streamAgentLogs,
   checkSwarmHealth,
   getAgentBrowserState,
+  streamAgentBrowserState,
   getAgentWorkspaceState,
   saveAgentWorkspaceFile,
   listMcpServers,
@@ -583,7 +585,8 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   ]);
   const [autoSizing, setAutoSizing] = useState(false);
   const [autoRecommendation, setAutoRecommendation] = useState<SwarmIntelligence | null>(null);
-  const [hitl, setHitl] = useState(true);
+  const [hitl, setHitl] = useState(false);
+  const autoReqSeqRef = useRef(0);
   const [launching, setLaunching] = useState(false);
   const [runsSubTab, setRunsSubTab] = useState<'agents' | 'chat'>('agents');
 
@@ -740,9 +743,50 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
     setWorkerModels((current) => current.map((item, itemIndex) => itemIndex === index ? modelId : item));
   }, []);
 
+  const applyAutoIntelligence = useCallback(
+    async (promptText: string, { silent = false }: { silent?: boolean } = {}): Promise<SwarmIntelligence | null> => {
+      const trimmed = promptText.trim();
+      if (!trimmed) {
+        setAutoRecommendation(null);
+        return null;
+      }
+      const seq = ++autoReqSeqRef.current;
+      setAutoSizing(true);
+      try {
+        const recommendation = await analyzeSwarmIntelligence(trimmed);
+        if (seq !== autoReqSeqRef.current) return recommendation;
+        const recommendedWorkers = Math.min(4, Math.max(1, recommendation.recommended_workers || 1));
+        setMaxAgents(recommendedWorkers);
+        setAutoRecommendation(recommendation);
+        if (!manualNodeOverridesRef.current.some(Boolean)) {
+          const smartModels = getIntelligentByokWorkerModels(storedKeys, 4);
+          setWorkerModels(smartModels);
+          setModel(smartModels[0]);
+          setProvider(getProviderForModel(smartModels[0]));
+        }
+        return recommendation;
+      } catch {
+        if (!silent && seq === autoReqSeqRef.current) {
+          toast.error('Auto worker sizing needs the Agent Swarm backend online.');
+          setWorkerMode('manual');
+        }
+        return null;
+      } finally {
+        if (seq === autoReqSeqRef.current) {
+          setAutoSizing(false);
+        }
+      }
+    },
+    [storedKeys],
+  );
+
   const handleWorkerModeChange = useCallback(async (mode: 'auto' | 'manual') => {
     setWorkerMode(mode);
-    if (mode !== 'auto') return;
+    if (mode !== 'auto') {
+      autoReqSeqRef.current += 1;
+      setAutoRecommendation(null);
+      return;
+    }
 
     // Re-balance all nodes cleanly from configured BYOK keys
     manualNodeOverridesRef.current = [false, false, false, false];
@@ -751,20 +795,23 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
     setModel(smartModels[0]);
     setProvider(getProviderForModel(smartModels[0]));
 
-    if (!objective.trim() || autoSizing) return;
-    setAutoSizing(true);
-    try {
-      const recommendation = await analyzeSwarmIntelligence(objective.trim());
-      const recommendedWorkers = Math.min(4, Math.max(1, recommendation.recommended_workers || 1));
-      setMaxAgents(recommendedWorkers);
-      setAutoRecommendation(recommendation);
-    } catch {
-      toast.error('Auto worker sizing needs the Agent Swarm backend online.');
-      setWorkerMode('manual');
-    } finally {
-      setAutoSizing(false);
+    if (!objective.trim()) return;
+    await applyAutoIntelligence(objective);
+  }, [applyAutoIntelligence, objective, storedKeys]);
+
+  // Live-update Auto worker count & task assignments while the prompt changes
+  useEffect(() => {
+    if (workerMode !== 'auto') return;
+    const trimmed = objective.trim();
+    if (trimmed.length < 4) {
+      setAutoRecommendation(null);
+      return;
     }
-  }, [autoSizing, objective, storedKeys]);
+    const timer = window.setTimeout(() => {
+      void applyAutoIntelligence(trimmed, { silent: true });
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, [workerMode, objective, applyAutoIntelligence]);
 
   // Load saved model preference (only honor it if user has no conflicting BYOK setup or if its provider has a configured key)
   useEffect(() => {
@@ -937,6 +984,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   // View navigation
   const [activeView, setActiveView] = useState<SwarmView>('launch');
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('dag');
+  const [planDrawerOpen, setPlanDrawerOpen] = useState(false);
   const [browserState, setBrowserState] = useState<AgentBrowserState | null>(null);
   const [workspaceState, setWorkspaceState] = useState<AgentWorkspaceState | null>(null);
   const [checkpoints, setCheckpoints] = useState<SwarmCheckpoint[]>([]);
@@ -1264,8 +1312,31 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
 
   const handleReplyRun = useCallback(
     async (agent: SwarmAgent, message: string, attachments: SwarmAttachment[]) => {
+      const trimmed = message.trim();
+      if (!trimmed && attachments.length === 0) return;
       setReplyingId(agent.id);
       try {
+        const linkedMessage = await db.agent_chat_messages
+          .where('agentId')
+          .equals(agent.id)
+          .first();
+        const targetSessionId =
+          linkedMessage?.sessionId ?? (await ensureActiveSession(agent.objective || trimmed));
+        const now = Date.now();
+        if (trimmed) {
+          await db.agent_chat_messages.add({
+            sessionId: targetSessionId,
+            role: 'user',
+            content: trimmed,
+            createdAt: now,
+          });
+        }
+        await db.agent_chat_sessions.update(targetSessionId, { updatedAt: now });
+        setActiveSessionId(targetSessionId);
+        if (typeof window !== 'undefined') {
+          localStorage.setItem(ACTIVE_SWARM_CHAT_KEY, targetSessionId);
+        }
+
         const apiKey = getStoredApiKey(agent.provider) ?? undefined;
         const workerModelsPayload = agent.worker_models?.map((wm) => ({
           model: wm.model,
@@ -1273,15 +1344,26 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
           api_key: getStoredApiKey(wm.provider) ?? undefined,
         }));
         await replyToAgent(agent.id, {
-          message,
+          message: trimmed,
           attachments,
           api_key: apiKey,
           worker_models: workerModelsPayload,
         });
+
+        await db.agent_chat_messages.add({
+          sessionId: targetSessionId,
+          role: 'assistant',
+          content: 'Applying follow-up instructions...',
+          agentId: agent.id,
+          status: 'pending',
+          createdAt: Date.now(),
+        });
+
         setSelectedId(agent.id);
+        setActiveView('runs');
         setLogReconnectKey((k) => k + 1);
         await refresh();
-        toast.success('Follow-up sent to agents');
+        toast.success('Follow-up sent to the active run');
       } catch (err) {
         toast.error(err instanceof Error ? err.message : 'Could not send follow-up');
         throw err;
@@ -1289,14 +1371,19 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
         setReplyingId(null);
       }
     },
-    [refresh],
+    [ensureActiveSession, refresh],
+  );
+
+  const hasActiveRun = useMemo(
+    () => agents.some((a) => !isTerminal(a.status)),
+    [agents],
   );
 
   useEffect(() => {
     refresh();
-    const interval = setInterval(refresh, 3000);
+    const interval = setInterval(refresh, hasActiveRun ? 1000 : 3000);
     return () => clearInterval(interval);
-  }, [refresh]);
+  }, [refresh, hasActiveRun]);
 
   const [logReconnectKey, setLogReconnectKey] = useState(0);
 
@@ -1407,6 +1494,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
         provider: launchProvider,
         model: launchModel,
         max_agents: launchMaxAgents,
+        worker_mode: workerMode,
         human_in_loop: hitl,
         api_key: byokApiKey || undefined,
         chat_history: priorMessages.slice(-16).map((message) => ({
@@ -1614,15 +1702,17 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
       for (const agent of agents) {
         if (!isTerminal(agent.status)) continue;
 
-        const message = await db.agent_chat_messages
+        const pendingMessages = await db.agent_chat_messages
           .where('agentId')
           .equals(agent.id)
-          .and((entry) => entry.role === 'assistant')
-          .first();
+          .and((entry) => entry.role === 'assistant' && entry.status === 'pending')
+          .toArray();
 
-        if (!message || message.status !== 'pending') continue;
+        if (pendingMessages.length === 0) continue;
+        const latestPending = pendingMessages[pendingMessages.length - 1];
+        if (!latestPending?.id) continue;
 
-        await db.agent_chat_messages.update(message.id as number, {
+        await db.agent_chat_messages.update(latestPending.id, {
           content: agent.result || `Swarm ${STATUS_LABELS[agent.status].toLowerCase()}.`,
           status: agent.status as AgentChatMessage['status'],
           createdAt: Date.now(),
@@ -1766,7 +1856,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
     };
   }, [selectedId, selectedAgent?.status, selectedAgent?.objective, selectedAgent?.semantic_plan?.tab_mode]);
 
-  // Poll live browser viewport & 3-agent cursors for non-coding runs only
+  // Stream live Obscura CDP viewport frames & worker cursors for non-coding runs
   useEffect(() => {
     if (!selectedId || (selectedAgent && isCodeModeForRun(selectedAgent))) {
       setBrowserState(null);
@@ -1776,35 +1866,34 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
     let cancelled = false;
     const isActiveRun = selectedAgent ? !isTerminal(selectedAgent.status) : true;
 
-    const fetchBrowser = async () => {
-      try {
-        const state = await getAgentBrowserState(selectedId);
-        if (cancelled) return;
-        setBrowserState(state);
-        if (
-          state.browser_used &&
-          !isTerminal(selectedAgent?.status ?? 'running') &&
-          autoSwitchedBrowserRef.current !== selectedId
-        ) {
-          autoSwitchedBrowserRef.current = selectedId;
-          setInspectorTab('browser');
-        }
-      } catch {
-        // ignore transient polling errors
+    const applyBrowserState = (state: AgentBrowserState) => {
+      if (cancelled) return;
+      setBrowserState(state);
+      if (
+        state.browser_used &&
+        !isTerminal(selectedAgent?.status ?? 'running') &&
+        autoSwitchedBrowserRef.current !== selectedId
+      ) {
+        autoSwitchedBrowserRef.current = selectedId;
+        setInspectorTab('browser');
       }
     };
 
-    fetchBrowser();
     if (!isActiveRun) {
+      getAgentBrowserState(selectedId)
+        .then(applyBrowserState)
+        .catch(() => {
+          // ignore snapshot error on finished run
+        });
       return () => {
         cancelled = true;
       };
     }
 
-    const timer = setInterval(fetchBrowser, 900);
+    const stopStream = streamAgentBrowserState(selectedId, applyBrowserState);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stopStream();
     };
   }, [selectedId, selectedAgent?.status]);
 
@@ -2069,6 +2158,11 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
                       {workerModels.slice(0, maxAgents).map((workerModel, index) => {
                         const persona = getAgentPersona(index);
+                        const plannedAssignment =
+                          workerMode === 'auto'
+                            ? autoRecommendation?.worker_assignments?.[index]
+                            : undefined;
+                        const roleLabel = plannedAssignment?.role || persona.role;
                         return (
                           <div key={index} className="min-w-0">
                             <div className="mb-1.5 flex items-center gap-1.5">
@@ -2077,7 +2171,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                                 {persona.name}
                               </span>
                               <span className="text-[10.5px] text-white/40 truncate">
-                                · {persona.role}
+                                · {roleLabel}
                               </span>
                             </div>
                             <SwarmModelSelect
@@ -2088,13 +2182,24 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                               className="w-full"
                               align={index === 0 ? 'start' : index === workerModels.slice(0, maxAgents).length - 1 ? 'end' : 'center'}
                             />
+                            {plannedAssignment?.subtask && (
+                              <p
+                                className="mt-1 truncate text-[10px] text-slate-400"
+                                title={plannedAssignment.subtask}
+                              >
+                                {plannedAssignment.subtask}
+                              </p>
+                            )}
                           </div>
                         );
                       })}
                     </div>
                     {workerMode === 'auto' && autoRecommendation && (
                       <p className="mt-2.5 text-[11px] font-mono text-slate-400">
-                        Route: <span className="text-[#00df81]">{autoRecommendation.intent || 'general'}</span> · {autoRecommendation.recommended_provider || 'nvidia'}
+                        Auto: <span className="text-[#00df81]">{maxAgents} agent{maxAgents > 1 ? 's' : ''}</span>
+                        {autoRecommendation.recommended_tab_mode ? ` · ${autoRecommendation.recommended_tab_mode}` : ''}
+                        {' · '}intent={autoRecommendation.intent || 'general'}
+                        {autoRecommendation.approval_required ? ' · risk approval gated' : ''}
                       </p>
                     )}
                   </section>
@@ -2419,8 +2524,10 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                       <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
                         <label className="flex cursor-pointer items-center justify-between">
                           <div>
-                            <span className="block text-xs font-medium text-white/95">Require Approval</span>
-                            <span className="text-[11px] text-white/45">Pause before final output</span>
+                            <span className="block text-xs font-medium text-white/95">Always Require Approval</span>
+                            <span className="text-[11px] text-white/45">
+                              Unchecked: pauses automatically only on risky/destructive tasks
+                            </span>
                           </div>
                           <input
                             type="checkbox"
@@ -2701,6 +2808,9 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           <p className="whitespace-pre-wrap leading-relaxed" style={{ color: 'rgba(255,255,255,0.72)' }}>
                             {message.content}
                           </p>
+                          {message.role === 'assistant' && linkedAgent && (
+                            <SwarmExecutionPlan agent={linkedAgent} compact className="mt-2" />
+                          )}
                           {canResumeMsg && linkedAgent && (
                             <div className="mt-2 pt-2 flex items-center gap-2 border-t border-white/5">
                               <button
@@ -2733,11 +2843,23 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                       onModelChange={handleModelChange}
                       onOpenByok={() => setShowByokModal(true)}
                       placeholder="Message…"
-                      loading={launching}
+                      loading={launching || Boolean(replyingId)}
                       onSubmit={(promptVal, selectedModelId, modelProvider) => {
                         const targetModel = selectedModelId || model;
                         const targetProvider = (modelProvider as ModelProvider) || getProviderForModel(targetModel);
                         handleModelChange(targetModel, targetProvider);
+                        const linkedSessionAgentId = [...(currentSessionMessages ?? [])]
+                          .reverse()
+                          .find((m) => m.agentId)?.agentId;
+                        const activeReplyTarget =
+                          selectedAgent ??
+                          (linkedSessionAgentId
+                            ? agents.find((a) => a.id === linkedSessionAgentId)
+                            : undefined);
+                        if (activeReplyTarget) {
+                          void handleReplyRun(activeReplyTarget, promptVal, []);
+                          return;
+                        }
                         handleLaunch(undefined, promptVal, targetModel, targetProvider);
                       }}
                     />
@@ -2831,6 +2953,34 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                       </div>
 
                       <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+                        {(() => {
+                          const steps = resolveAgentPlanSteps(selectedAgent);
+                          if (steps.length === 0) return null;
+                          const doneCount = steps.filter((s) => s.status === 'done').length;
+                          const hasInProgress = steps.some((s) => s.status === 'in_progress');
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => setPlanDrawerOpen((v) => !v)}
+                              className={cn(
+                                'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors cursor-pointer active:scale-[0.97]',
+                                planDrawerOpen
+                                  ? 'border-white/[0.16] bg-white/[0.1] text-white'
+                                  : 'border-white/[0.08] bg-white/[0.04] text-white/75 hover:bg-white/[0.08] hover:text-white',
+                              )}
+                              title="Toggle execution plan checklist"
+                            >
+                              <ListTree className="size-3.5 text-white/70" />
+                              <span>Plan</span>
+                              <span className="tabular-nums text-[11px] text-white/50">
+                                {doneCount}/{steps.length}
+                              </span>
+                              {hasInProgress && (
+                                <span className="size-1.5 rounded-full bg-white/80 animate-pulse" />
+                              )}
+                            </button>
+                          );
+                        })()}
                         {!isTerminal(selectedAgent.status) && (
                           <button
                             type="button"
@@ -2936,6 +3086,12 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                       </div>
                     </div>
 
+                    {planDrawerOpen && (
+                      <div className="flex-shrink-0 border-b border-white/[0.08] bg-white/[0.015] px-5 py-3">
+                        <SwarmExecutionPlan agent={selectedAgent} />
+                      </div>
+                    )}
+
                     {/* Inspector content (smooth cross-fade while keeping views mounted) */}
                     <div className="relative min-h-0 flex-1 overflow-hidden">
                       {/* Pipeline / DAG */}
@@ -2969,6 +3125,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           </div>
                         </div>
                         <div className="min-h-0 overflow-y-auto p-4 font-mono text-xs">
+                          <SwarmExecutionPlan agent={selectedAgent} className="mb-4 font-sans" />
                           <div className="mb-3 flex items-center justify-between border-b border-white/[0.07] pb-2 font-sans">
                             <span className="text-xs font-medium text-white/50">Logs</span>
                             <span className="text-xs capitalize text-white/70">{selectedAgent.status.replace('_', ' ')}</span>
@@ -3075,6 +3232,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           <span className="text-xs font-medium text-white/60">Execution Logs</span>
                           <span className="text-xs capitalize text-white/75">{selectedAgent.status.replace('_', ' ')}</span>
                         </div>
+                        <SwarmExecutionPlan agent={selectedAgent} className="mb-4 font-sans" />
                         <TransferProgress status={transferStatus} onCancel={() => cancelAgentOperation(selectedAgent.id).catch((err) => toast.error(String(err)))} />
                         {logLines.length === 0 && <p className="font-sans text-xs text-white/35">No logs yet</p>}
                         {logLines.map((line, i) => {
@@ -3292,12 +3450,12 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                         <SwarmReplyBar
                           onSend={(msg, atts) => handleReplyRun(selectedAgent, msg, atts)}
                           busy={replyingId === selectedAgent.id}
-                          disabled={!isTerminal(selectedAgent.status)}
+                          disabled={false}
                           onStop={() => handleStopRun(selectedAgent)}
                           stopping={stoppingId === selectedAgent.id}
                           placeholder={
                             !isTerminal(selectedAgent.status)
-                              ? 'Agents are working… reply once this step finishes'
+                              ? 'Send follow-up instructions to agents (updates this run in place)…'
                               : 'Reply to agents with changes or follow up (attach images or files)…'
                           }
                         />

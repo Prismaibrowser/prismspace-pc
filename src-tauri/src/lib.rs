@@ -262,12 +262,12 @@ fn start_backend(app: &tauri::App) -> Result<BackendState, String> {
     let log_file = Arc::new(Mutex::new(File::create(&log_path).ok()));
     let readiness = Arc::new(BackendReadiness::new(log_path));
 
-    let bundled_browsers = resource_dir.join("playwright-browsers");
-    let playwright_browsers_path = if bundled_browsers.is_dir() {
-        bundled_browsers.to_string_lossy().into_owned()
+    let obscura_bin_name = if cfg!(windows) {
+        "obscura.exe"
     } else {
-        "0".to_string()
+        "obscura"
     };
+    let bundled_obscura = resource_dir.join("obscura").join(obscura_bin_name);
 
     let inherited_safe_env = [
         "PATH",
@@ -297,7 +297,6 @@ fn start_backend(app: &tauri::App) -> Result<BackendState, String> {
         .env("HIVE_PORT", port.to_string())
         .env("HIVE_DESKTOP_TOKEN", &token)
         .env("PRISM_DESKTOP_MODE", "1")
-        .env("PLAYWRIGHT_BROWSERS_PATH", playwright_browsers_path)
         .env(
             "GOOGLE_CLIENT_ID",
             option_env!("PRISM_GOOGLE_DESKTOP_CLIENT_ID").unwrap_or(""),
@@ -329,6 +328,11 @@ fn start_backend(app: &tauri::App) -> Result<BackendState, String> {
             "ALLOWED_ORIGINS",
             "tauri://localhost,http://tauri.localhost",
         );
+    let command = if bundled_obscura.is_file() {
+        command.env("PRISM_OBSCURA_BIN", &bundled_obscura)
+    } else {
+        command
+    };
     let command = if let Some(key) = fernet_key {
         command.env("FERNET_KEY", key)
     } else {

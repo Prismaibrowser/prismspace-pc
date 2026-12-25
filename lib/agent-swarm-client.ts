@@ -30,6 +30,25 @@ export type ModelProvider =
   | 'openrouter'
   | 'deepseek';
 
+export type PlanStepStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'done'
+  | 'failed'
+  | 'skipped'
+  | 'cancelled';
+
+export interface SwarmPlanStep {
+  id: string;
+  title: string;
+  status: PlanStepStatus;
+  phase?: 'plan' | 'execute' | 'verify' | string;
+  worker?: string | null;
+  node?: string | null;
+  detail?: string | null;
+  updated_at?: string;
+}
+
 export interface SwarmAgent {
   id: string;
   objective: string;
@@ -50,6 +69,7 @@ export interface SwarmAgent {
   retry_count?: number;
   tool_errors?: number;
   worker_models?: Array<{ model: string; provider: ModelProvider }>;
+  execution_plan?: SwarmPlanStep[];
   semantic_plan?: {
     tab_mode?: string;
     program_kind?: string;
@@ -114,6 +134,7 @@ export interface CreateAgentPayload {
   provider?: ModelProvider;
   api_key?: string;
   max_agents?: number;
+  worker_mode?: 'auto' | 'manual';
   human_in_loop?: boolean;
   chat_history?: AgentChatContextMessage[];
   user_id?: string;
@@ -122,13 +143,24 @@ export interface CreateAgentPayload {
   selected_skills?: string[];
 }
 
+export interface SwarmWorkerAssignment {
+  worker: string;
+  role: string;
+  subtask: string;
+  tab_label?: string;
+}
+
 export interface SwarmIntelligence {
   intent?: string | null;
   recommended_provider?: ModelProvider;
   recommended_agent?: string | null;
   recommended_workers?: number;
+  recommended_tab_mode?: 'same_tab' | 'separate_tabs' | 'code_workspace' | null;
+  worker_assignments?: SwarmWorkerAssignment[];
   provider_confidence?: number;
   models_loaded?: number;
+  approval_required?: boolean;
+  approval_reason?: string | null;
 }
 
 export interface AgentBrowserCursor {
@@ -144,6 +176,7 @@ export interface AgentBrowserCursor {
   url: string;
   title: string;
   screenshot: string | null;
+  frame_seq?: number;
   active: boolean;
   click_seq: number;
   updated_at: string;
@@ -192,6 +225,11 @@ export interface AgentBrowserState {
   run_id: string;
   active: boolean;
   browser_used: boolean;
+  engine?: string;
+  stream_mode?: string;
+  screencast_active?: boolean;
+  frame_seq?: number;
+  state_seq?: number;
   tab_mode?: 'same_tab' | 'separate_tabs';
   tab_reason?: string;
   semantic_plan?: SemanticPlan | null;
@@ -395,6 +433,158 @@ export async function getAgentBrowserState(id: string): Promise<AgentBrowserStat
   const res = await prismFetch(`${BASE}/agents/${id}/browser`, { cache: 'no-store' });
   if (!res.ok) throw new Error(`Browser state unavailable: ${res.status}`);
   return res.json() as Promise<AgentBrowserState>;
+}
+
+async function readSsePayloadStream(
+  response: Response,
+  isClosed: () => boolean,
+  onPayload: (payload: Record<string, unknown>) => boolean | void,
+): Promise<void> {
+  if (!response.ok || !response.body) {
+    throw new Error(`Stream failed: ${response.status}`);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  while (!isClosed()) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split(/\r?\n\r?\n/);
+    buffer = frames.pop() ?? '';
+    for (const frame of frames) {
+      const data = frame
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart())
+        .join('\n');
+      if (!data) continue;
+      try {
+        const payload = JSON.parse(data) as Record<string, unknown>;
+        if (onPayload(payload) === true) {
+          await reader.cancel().catch(() => {});
+          return;
+        }
+      } catch {
+        // Ignore malformed event data and keep reading the stream.
+      }
+    }
+  }
+}
+
+/**
+ * Loads the initial browser snapshot and streams live Obscura CDP screencast
+ * updates via SSE (with fallback polling only if SSE fails).
+ */
+export function streamAgentBrowserState(
+  agentId: string,
+  onState: (state: AgentBrowserState) => void,
+  onDone?: () => void,
+): () => void {
+  let closed = false;
+  let lastSeq = -1;
+  let es: EventSource | null = null;
+  let streamAbort: AbortController | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+  const emitState = (state: AgentBrowserState | null | undefined) => {
+    if (closed || !state) return;
+    const seq = typeof state.state_seq === 'number' ? state.state_seq : 0;
+    if (seq === lastSeq && lastSeq >= 0) return;
+    lastSeq = seq;
+    onState(state);
+  };
+
+  const stopAll = () => {
+    closed = true;
+    es?.close();
+    es = null;
+    streamAbort?.abort();
+    streamAbort = null;
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const startFallbackPolling = () => {
+    if (closed || pollTimer) return;
+    pollTimer = setInterval(async () => {
+      if (closed) return;
+      try {
+        const state = await getAgentBrowserState(agentId);
+        emitState(state);
+        if (!state.active && state.browser_used && onDone) {
+          stopAll();
+          onDone();
+        }
+      } catch {
+        // Retry on next fallback interval while mounted
+      }
+    }, 2000);
+  };
+
+  const openStream = () => {
+    if (closed) return;
+    if (isTauri()) {
+      const controller = new AbortController();
+      streamAbort = controller;
+      void (async () => {
+        try {
+          const response = await prismFetch(`${BASE}/agents/${agentId}/browser/stream`, {
+            headers: { Accept: 'text/event-stream' },
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          await readSsePayloadStream(response, () => closed, (payload) => {
+            if (payload.state) {
+              emitState(payload.state as AgentBrowserState);
+            }
+            if (payload.done) {
+              stopAll();
+              onDone?.();
+              return true;
+            }
+          });
+          if (!closed) startFallbackPolling();
+        } catch {
+          if (!closed && !controller.signal.aborted) startFallbackPolling();
+        }
+      })();
+      return;
+    }
+
+    es = new EventSource(`${BASE}/agents/${agentId}/browser/stream`);
+    es.onmessage = (evt) => {
+      try {
+        const payload = JSON.parse(evt.data) as { state?: AgentBrowserState; done?: boolean };
+        if (payload.state) emitState(payload.state);
+        if (payload.done) {
+          stopAll();
+          onDone?.();
+        }
+      } catch {
+        // Ignore malformed SSE frames
+      }
+    };
+    es.onerror = () => {
+      es?.close();
+      es = null;
+      startFallbackPolling();
+    };
+  };
+
+  getAgentBrowserState(agentId)
+    .then((state) => {
+      if (closed) return;
+      emitState(state);
+      openStream();
+    })
+    .catch(() => {
+      if (!closed) openStream();
+    });
+
+  return stopAll;
 }
 
 export async function getAgentWorkspaceState(id: string): Promise<AgentWorkspaceState> {

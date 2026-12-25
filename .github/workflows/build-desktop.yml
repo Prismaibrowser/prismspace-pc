@@ -47,12 +47,11 @@ jobs:
       - run: npm ci
       - run: python -m pip install -r backend/requirements-desktop-build.txt
       - run: python scripts/package-desktop-backend.py --target windows-x64
-      - name: Smoke-test packaged Python and Chromium
+      - name: Smoke-test packaged Python and Obscura CDP
         shell: pwsh
         run: |
-          $env:PLAYWRIGHT_BROWSERS_PATH = '0'
           & src-tauri/binaries/prismspace-backend-x86_64-pc-windows-msvc.exe --smoke-browser
-          if ($LASTEXITCODE -ne 0) { throw 'Packaged Chromium smoke test failed.' }
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged Obscura CDP smoke test failed.' }
       - run: npm run desktop:frontend
         env:
           PRISM_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}
@@ -116,10 +115,8 @@ jobs:
       - run: npm ci
       - run: python -m pip install -r backend/requirements-desktop-build.txt
       - run: python scripts/package-desktop-backend.py --target linux-x64
-      - name: Install browser runtime build dependencies
-        run: python -m playwright install-deps chromium
-      - name: Smoke-test packaged Python and Chromium
-        run: PLAYWRIGHT_BROWSERS_PATH=0 src-tauri/binaries/prismspace-backend-x86_64-unknown-linux-gnu --smoke-browser
+      - name: Smoke-test packaged Python and Obscura CDP
+        run: src-tauri/binaries/prismspace-backend-x86_64-unknown-linux-gnu --smoke-browser
       - run: npm run desktop:frontend
         env:
           PRISM_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}
@@ -183,7 +180,7 @@ jobs:
               . .desktop-python/bin/activate
               python -m pip install -r backend/requirements-desktop-build.txt
               python scripts/package-desktop-backend.py --target linux-x64
-              PLAYWRIGHT_BROWSERS_PATH=0 src-tauri/binaries/prismspace-backend-x86_64-unknown-linux-gnu --smoke-browser
+              src-tauri/binaries/prismspace-backend-x86_64-unknown-linux-gnu --smoke-browser
               npm ci
               npm run desktop:frontend
               npm run desktop:build -- --bundles rpm

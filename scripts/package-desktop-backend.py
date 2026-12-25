@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import os
 import pathlib
 import shutil
@@ -14,6 +13,11 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "backend"
 BINARIES = ROOT / "src-tauri" / "binaries"
+
+if str(pathlib.Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+from install_obscura import ensure_obscura
 
 TARGETS = {
     "windows-x64": "x86_64-pc-windows-msvc",
@@ -44,6 +48,10 @@ def main() -> int:
     work.mkdir(parents=True)
     BINARIES.mkdir(parents=True, exist_ok=True)
 
+    # Download, checksum-verify, and stage the pinned Obscura binary for Tauri bundling.
+    obscura_bin = ensure_obscura(target=args.target, dest=ROOT / "desktop" / "obscura")
+    print(f"Staged Obscura runtime binary at {obscura_bin}")
+
     command = [
         sys.executable,
         "-m",
@@ -62,12 +70,13 @@ def main() -> int:
         "--specpath",
         str(spec),
         # Keep console subsystem on Windows so Tauri can pipe stdout/stderr
-        # (tauri-plugin-shell applies CREATE_NO_WINDOW) and Playwright inherits
-        # valid standard handles without silent --windowed crashes.
+        # (tauri-plugin-shell applies CREATE_NO_WINDOW) and Playwright CDP inherits
+        # valid standard handles.
         "--console",
     ]
 
     for module in (
+        "execution_plan",
         "langgraph_swarm",
         "os_tools",
         "observability",
@@ -99,6 +108,7 @@ def main() -> int:
         "runtime_paths",
         "langgraph.checkpoint.sqlite.aio",
         "langgraph.checkpoint.sqlite",
+        "playwright.async_api",
         "playwright.sync_api",
         "sklearn.impute",
         "sklearn.compose",
@@ -168,31 +178,12 @@ def main() -> int:
         "HTTPS_PROXY",
         "NO_PROXY",
     }
-    playwright_browsers_dir = ROOT / "desktop" / "playwright-browsers"
-    playwright_browsers_dir.mkdir(parents=True, exist_ok=True)
     # Windows os.environ uppercases keys on iteration, so match case-insensitively.
     if on_windows:
         env = {key: value for key, value in os.environ.items() if key.upper() in allowed_environment}
         env.setdefault("SYSTEMROOT", os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows")
     else:
         env = {key: value for key, value in os.environ.items() if key in allowed_environment}
-    env["PLAYWRIGHT_BROWSERS_PATH"] = str(playwright_browsers_dir)
-    subprocess.run(
-        [sys.executable, "-m", "playwright", "install", "chromium"],
-        cwd=BACKEND,
-        env=env,
-        check=True,
-    )
-    if not any(playwright_browsers_dir.iterdir()):
-        raise RuntimeError("Playwright Chromium install completed without browser files")
-
-    # Remove any legacy package-local browsers so PyInstaller --onefile stays small
-    # and extracts quickly; Tauri bundles desktop/playwright-browsers as a resource.
-    playwright_spec = importlib.util.find_spec("playwright")
-    if playwright_spec and playwright_spec.origin:
-        legacy_browser_dir = pathlib.Path(playwright_spec.origin).parent / "driver" / "package" / ".local-browsers"
-        if legacy_browser_dir.is_dir():
-            shutil.rmtree(legacy_browser_dir, ignore_errors=True)
 
     subprocess.run(command, cwd=ROOT, env=env, check=True)
 

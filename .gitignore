@@ -22,7 +22,7 @@ monitoring/.env
 /src-tauri/target/
 /.desktop-build/
 /.desktop-python/
-/desktop/playwright-browsers/
+/desktop/
 /src-tauri/binaries/prismspace-backend-*
 
 # misc

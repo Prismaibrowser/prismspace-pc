@@ -1,12 +1,15 @@
 import { spawnSync } from 'node:child_process';
 import { chmod, cp, mkdtemp, mkdir, readdir, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'prismspace-static-'));
+const desktopBuildRoot = path.join(projectRoot, '.desktop-build');
+await mkdir(desktopBuildRoot, { recursive: true });
+// Keep temporary export staging on the same filesystem/drive as projectRoot so
+// Windows Next.js/webpack never computes cross-drive relative paths (C: vs D:).
+const tempRoot = await mkdtemp(path.join(desktopBuildRoot, 'static-export-'));
 const buildRoot = path.join(tempRoot, 'app');
 const require = createRequire(import.meta.url);
 const nextBinary = require.resolve('next/dist/bin/next', { paths: [projectRoot] });
@@ -43,8 +46,7 @@ try {
   for (const name of ['components', 'hooks', 'lib', 'public']) {
     await symlink(path.join(projectRoot, name), path.join(buildRoot, name), linkType);
   }
-  await symlink(path.join(projectRoot, 'quotes.json'), path.join(buildRoot, 'quotes.json'));
-  for (const name of ['next.config.js', 'package.json', 'postcss.config.mjs', 'tailwind.config.ts', 'tsconfig.json']) {
+  for (const name of ['quotes.json', 'next.config.js', 'package.json', 'postcss.config.mjs', 'tailwind.config.ts', 'tsconfig.json']) {
     await cp(path.join(projectRoot, name), path.join(buildRoot, name));
   }
   await symlink(path.join(projectRoot, 'node_modules'), path.join(buildRoot, 'node_modules'), linkType);

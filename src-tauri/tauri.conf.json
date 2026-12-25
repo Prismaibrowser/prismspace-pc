@@ -37,7 +37,7 @@
     "resources": {
       "../agent-skills/": "agent-skills/",
       "../backend/hive/tools/mcp_servers.json": "backend/hive/tools/mcp_servers.json",
-      "../desktop/playwright-browsers/": "playwright-browsers/",
+      "../desktop/obscura/": "obscura/",
       "../model/Prismspace_model/model_router/artifacts/": "model/Prismspace_model/model_router/artifacts/",
       "../model/Prismspace_model/orpo/artifacts/": "model/Prismspace_model/orpo/artifacts/",
       "../model/Prismspace_model/semantic_model/artifacts/": "model/Prismspace_model/semantic_model/artifacts/"
