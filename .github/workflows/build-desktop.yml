@@ -90,7 +90,7 @@ jobs:
           $hash = (Get-FileHash PrismSpace-Setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  PrismSpace-Setup.exe" | Set-Content -Encoding ascii PrismSpace-Setup.exe.sha256
           "Windows installer bytes: $((Get-Item PrismSpace-Setup.exe).Length)" | Set-Content desktop-build-report.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: PrismSpace-Windows-x64
           path: |
@@ -162,7 +162,7 @@ jobs:
           cp "$package" prismspace.deb
           cp "${package}.sig" prismspace.deb.sig
           { echo "DEB bytes: $(stat -c%s prismspace.deb)"; dpkg-deb --info prismspace.deb; } > desktop-build-report.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: PrismSpace-Ubuntu-DEB-x64
           path: |
@@ -232,7 +232,7 @@ jobs:
               cp "${package}.sig" prismspace.rpm.sig
               { echo "RPM bytes: $(stat -c%s prismspace.rpm)"; rpm -qip prismspace.rpm; } > desktop-build-report.txt
             '
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: PrismSpace-Fedora-RPM-x64
           path: |
