@@ -169,7 +169,7 @@ def _allowed_origins() -> list[str]:
 app = FastAPI(
     title="Hive Bridge API",
     description="Multi-Agent Harness for PrismSpace – powered by aden-hive/hive",
-    version="1.0.0",
+    version="0.1.0",
 )
 
 app.add_middleware(
@@ -4007,7 +4007,7 @@ async def health_check():
     """Liveness probe — used by the frontend to verify the backend is running."""
     return {
         "status": "ok",
-        "version": "1.0.0",
+        "version": "0.1.0",
         "agents": len(_agents),
         "ml_models": _ml_status() if _ML_AVAILABLE else {"loaded": False},
     }
@@ -4107,6 +4107,63 @@ async def verify_byok_key(request: Request):
     elif provider_name in {"groq", "openai"}:
         result["details"] = {"models_available": len(data.get("data") or [])}
     return result
+
+
+@app.post("/api/internal/runtime-credentials")
+async def update_runtime_credentials(request: Request):
+    """Apply an in-memory AI provider credential update pushed by the Tauri keyring host."""
+    if os.environ.get("PRISM_DESKTOP_MODE") != "1":
+        raise HTTPException(status_code=404, detail="Not available outside desktop runtime")
+    body = await request.json()
+    env_key = str(body.get("env_key") or "").strip().upper()
+    allowed_keys = {
+        "GROQ_API_KEY",
+        "NVIDIA_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "DEEPSEEK_API_KEY",
+    }
+    if env_key not in allowed_keys:
+        raise HTTPException(status_code=400, detail="Unsupported credential key")
+    if body.get("remove"):
+        os.environ.pop(env_key, None)
+    else:
+        val = str(body.get("value") or "").strip()
+        if not val:
+            raise HTTPException(status_code=400, detail="Credential value cannot be empty")
+        os.environ[env_key] = val
+    return {"ok": True, "env_key": env_key}
+
+
+@app.post("/api/system/prepare-update")
+async def prepare_system_for_update():
+    """Stop active agent runs, close Obscura browser, and flush SQLite WAL files before update."""
+    for aid, agent in list(_agents.items()):
+        if agent.get("status") in ("initialising", "planning", "running"):
+            _cancelled_runs.add(aid)
+            _cancelled_operations.add(aid)
+            task = _active_run_tasks.get(aid)
+            if task is not None and not task.done():
+                task.cancel()
+            agent["status"] = "cancelled"
+            agent["graph_node"] = "cancelled_end"
+            agent["resumable"] = True
+            agent["updated_at"] = datetime.utcnow().isoformat()
+            save_run_record(agent)
+
+    shutdown_browser_engine()
+    for db_name in (".swarm_runs.db", ".swarm_checkpoints.db", "user_tokens.db", "prismspace.db"):
+        db_path = data_dir() / db_name
+        if db_path.is_file():
+            try:
+                conn = sqlite3.connect(str(db_path), timeout=5.0)
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.close()
+            except Exception:
+                pass
+    return {"ok": True}
 
 
 @app.get("/api/mcp")

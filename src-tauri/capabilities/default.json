@@ -6,6 +6,11 @@
   "permissions": [
     "core:default",
     "dialog:allow-open",
+    "autostart:allow-enable",
+    "autostart:allow-disable",
+    "autostart:allow-is-enabled",
+    "process:allow-restart",
+    "updater:default",
     {
       "identifier": "shell:allow-spawn",
       "allow": [{ "name": "binaries/prismspace-backend", "sidecar": true }]

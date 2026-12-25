@@ -69,11 +69,10 @@ import { GradientButton } from '@/components/kokonutui/gradient-button';
 import { AIPrompt, type AIPromptModel } from '@/components/kokonutui/ai-prompt';
 import {
   BYOK_PROVIDERS,
-  getAllStoredApiKeys,
+  getConfiguredProvidersSnapshot,
   getStoredApiKey,
   getAllPromptModels,
   getProviderForModel as getByokProviderForModel,
-  maskApiKey,
   isProviderConfigured,
   getIntelligentByokWorkerModels,
   type ByokProviderId,
@@ -685,9 +684,9 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   }, []);
 
   useEffect(() => {
-    setStoredKeys(getAllStoredApiKeys());
+    setStoredKeys(getConfiguredProvidersSnapshot());
     const handleByokUpdated = () => {
-      setStoredKeys(getAllStoredApiKeys());
+      setStoredKeys(getConfiguredProvidersSnapshot());
     };
     window.addEventListener('prism:byok-updated', handleByokUpdated);
     window.addEventListener('storage', handleByokUpdated);
@@ -2460,13 +2459,13 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                   {launchRightTab === 'byok' && (
                     <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
                       <p className="text-[11px] text-white/45 px-0.5">
-                        Stored locally in your browser.
+                        Secured in OS credential storage.
                       </p>
 
                       <div className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.07] bg-black/25">
                         {BYOK_PROVIDERS.map((prov) => {
-                          const userKey = storedKeys[prov.id];
-                          const hasCustom = Boolean(userKey && userKey.trim().length > 3);
+                          const maskedKey = storedKeys[prov.id];
+                          const hasCustom = Boolean(maskedKey && maskedKey.trim().length > 0);
                           const isDefaultAvailable = prov.id === 'nvidia' || prov.id === 'groq';
 
                           return (
@@ -2485,7 +2484,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                                   </div>
                                   <div className="text-[10px] font-mono text-slate-500 truncate">
                                     {hasCustom ? (
-                                      <span className="text-[#00df81]">{maskApiKey(userKey)}</span>
+                                      <span className="text-[#00df81]">{maskedKey}</span>
                                     ) : isDefaultAvailable ? (
                                       <span>Shared default</span>
                                     ) : (

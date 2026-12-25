@@ -22,7 +22,7 @@ import { motion } from 'motion/react';
 import { AgentOrb } from './AgentOrb';
 import {
   BYOK_PROVIDERS,
-  getAllStoredApiKeys,
+  getConfiguredProvidersSnapshot,
   getAllPromptModels,
   getProviderForModel,
   type ByokProviderId,
@@ -245,7 +245,7 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
     try {
       const savedModel = localStorage.getItem(SWARM_MODEL_KEY);
       if (savedModel) setSwarmModelId(savedModel);
-      setStoredKeys(getAllStoredApiKeys());
+      setStoredKeys(getConfiguredProvidersSnapshot());
     } catch {
       // ignore
     }
@@ -261,7 +261,7 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
     };
 
     const handleByokUpdated = () => {
-      setStoredKeys(getAllStoredApiKeys());
+      setStoredKeys(getConfiguredProvidersSnapshot());
     };
 
     window.addEventListener('prism:model-updated', handleModelUpdated);

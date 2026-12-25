@@ -40,3 +40,7 @@ Before calling the Windows installer production-ready, use a clean Windows VM wi
 ## Frontend
 
 `npm ci && npm run desktop:frontend` exports the static UI into `out/`. `npm run desktop:build` then invokes Tauri and packages the frontend, Rust shell, Python sidecar, and configured model/resource files.
+
+## Signed Updates & Release Automation
+
+See [updater-signing.md](file:///home/nobin/Documents/Project-PRISMSPACE/prismspace-web/docs/updater-signing.md), [application-updates.md](file:///home/nobin/Documents/Project-PRISMSPACE/prismspace-web/docs/application-updates.md), and [github-release-workflow.md](file:///home/nobin/Documents/Project-PRISMSPACE/prismspace-web/docs/github-release-workflow.md) for setting `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, generating signed `.sig` bundles, producing `latest.json`, and publishing GitHub Releases.

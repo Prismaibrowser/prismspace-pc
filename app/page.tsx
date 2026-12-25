@@ -13,7 +13,14 @@ import { DevSpace } from '@/components/DevSpace';
 import { TopLogo } from '@/components/TopLogo';
 import { TopQuote } from '@/components/TopQuote';
 import { QuickActions } from '@/components/QuickActions';
+import { UpdateManagerUI } from '@/components/UpdateManagerUI';
 import { usePanelManager } from '@/components/use-panel-manager';
+import { getAppSettings, type AppSettings } from '@/lib/desktop-settings';
+
+const OnboardingWizard = dynamic(
+  () => import('@/components/OnboardingWizard').then((module) => module.OnboardingWizard),
+  { ssr: false },
+);
 
 const SettingsModal = dynamic(
   () => import('@/components/SettingsModal').then((module) => module.SettingsModal),
@@ -28,7 +35,25 @@ const PanelManager = dynamic(
 export default function Home() {
   const posthog = usePostHog();
   const [showSettings, setShowSettings] = useState(false);
+  const [onboardingSettings, setOnboardingSettings] = useState<AppSettings | null>(null);
+  const [showOnboarding, setShowOnboarding] = useState(false);
   const { activePanel, openPanel, closePanel } = usePanelManager();
+
+  useEffect(() => {
+    let mounted = true;
+    void getAppSettings()
+      .then((settings) => {
+        if (!mounted) return;
+        setOnboardingSettings(settings);
+        if (!settings.onboarding.completed) {
+          setShowOnboarding(true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
   // Handle Google OAuth result (redirected back from /api/auth/google/callback)
   useEffect(() => {
@@ -91,10 +116,21 @@ Timezone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}
         onTodoClick={() => openPanel('todo')}
       />
       <AnimatePresence>
+        {showOnboarding && onboardingSettings && (
+          <OnboardingWizard
+            key="onboarding-wizard"
+            initialSettings={onboardingSettings}
+            onFinished={(next) => {
+              setOnboardingSettings(next);
+              setShowOnboarding(false);
+            }}
+          />
+        )}
         {showSettings && (
           <SettingsModal key="settings-modal" onClose={() => setShowSettings(false)} />
         )}
       </AnimatePresence>
+      <UpdateManagerUI />
       <PanelManager activePanel={activePanel} onClose={closePanel} />
     </>
   );

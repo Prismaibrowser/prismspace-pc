@@ -224,6 +224,23 @@
     --color-4: oklch(80.2% 0.134 225);
     --color-5: oklch(90.7% 0.231 133);
   }
+
+  html.light body {
+    background-color: #eef2f6;
+    color: #0f172a;
+  }
+
+  html.light {
+    --prism-board: #f5f7fa;
+    --prism-card: rgba(15, 23, 42, 0.04);
+    --prism-card-active: rgba(0, 180, 104, 0.12);
+    --prism-white: #0f172a;
+    --prism-code: #1e293b;
+    --prism-muted: #475569;
+    --prism-border-board: rgba(15, 23, 42, 0.12);
+    --prism-border-inner: rgba(15, 23, 42, 0.08);
+    --prism-border-card: rgba(15, 23, 42, 0.09);
+  }
 }
 
 /* ── PrismSpace Component Classes ─────────────────────────────────────── */

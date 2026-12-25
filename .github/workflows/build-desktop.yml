@@ -3,7 +3,18 @@ name: PrismSpace Desktop Production Builds
 on:
   push:
     branches: [main]
+    tags:
+      - 'v*.*.*'
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish GitHub Release with signed installers and latest.json'
+        type: boolean
+        default: false
+      release_notes:
+        description: 'Optional release notes body'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -14,26 +25,31 @@ concurrency:
 
 jobs:
   windows:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     environment: build_oauth
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: main
           fetch-depth: 0
-      - name: Validate production source ref
+      - name: Validate production source ref (reachable from main)
         shell: pwsh
         run: |
-          if ('${{ github.ref }}' -ne 'refs/heads/main') { throw 'Desktop production builds must run from main.' }
+          git fetch origin main --depth=1
+          if ($LASTEXITCODE -ne 0) { throw 'Could not fetch origin/main.' }
           if ((git rev-parse HEAD).Trim() -ne '${{ github.sha }}') { throw 'Checked out SHA does not match the workflow event.' }
           git merge-base --is-ancestor '${{ github.sha }}' origin/main
-          if ($LASTEXITCODE -ne 0) { throw 'Workflow commit is not contained in main.' }
-      - name: Validate desktop OAuth build variables
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop release builds must originate from commits reachable from main.' }
+      - name: Validate desktop OAuth and signing configuration
         shell: pwsh
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           if ([string]::IsNullOrWhiteSpace('${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}') -or [string]::IsNullOrWhiteSpace('${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}')) {
             throw 'Set PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in the build_oauth environment (GitHub Settings -> Environments -> build_oauth) or repository Actions variables.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
+            throw 'Set TAURI_SIGNING_PRIVATE_KEY in the build_oauth environment secrets (or repository Actions secrets) to produce signed updater artifacts.'
           }
       - uses: actions/setup-node@v7
         with:
@@ -60,12 +76,17 @@ jobs:
         env:
           PRISM_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}
           PRISM_GITHUB_OAUTH_CLIENT_ID: ${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}
-      - name: Prepare installer and SHA-256
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - name: Prepare installer, signature, and SHA-256
         shell: pwsh
         run: |
           $installer = Get-ChildItem src-tauri/target/release/bundle/nsis -Filter '*-setup.exe' | Select-Object -First 1
           if (-not $installer) { throw 'NSIS installer was not produced.' }
+          $sig = Get-Item "$($installer.FullName).sig" -ErrorAction SilentlyContinue
+          if (-not $sig) { throw 'Signed NSIS .sig artifact was not produced. Check TAURI_SIGNING_PRIVATE_KEY.' }
           Copy-Item $installer.FullName PrismSpace-Setup.exe
+          Copy-Item $sig.FullName PrismSpace-Setup.exe.sig
           $hash = (Get-FileHash PrismSpace-Setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  PrismSpace-Setup.exe" | Set-Content -Encoding ascii PrismSpace-Setup.exe.sha256
           "Windows installer bytes: $((Get-Item PrismSpace-Setup.exe).Length)" | Set-Content desktop-build-report.txt
@@ -74,29 +95,35 @@ jobs:
           name: PrismSpace-Windows-x64
           path: |
             PrismSpace-Setup.exe
+            PrismSpace-Setup.exe.sig
             PrismSpace-Setup.exe.sha256
             desktop-build-report.txt
           if-no-files-found: error
           retention-days: 14
 
   deb:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: build_oauth
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: main
           fetch-depth: 0
-      - name: Validate production source ref
+      - name: Validate production source ref (reachable from main)
         run: |
-          test "$GITHUB_REF" = refs/heads/main
+          git fetch origin main --depth=1
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-      - name: Validate desktop OAuth build variables
+      - name: Validate desktop OAuth and signing configuration
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           if [ -z "${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}" ] || [ -z "${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}" ]; then
             echo "::error::Set PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in the build_oauth environment (GitHub Settings -> Environments -> build_oauth) or repository Actions variables."
+            exit 1
+          fi
+          if [ -z "${SIGNING_KEY:-}" ]; then
+            echo "::error::Set TAURI_SIGNING_PRIVATE_KEY in the build_oauth environment secrets (or repository Actions secrets) to produce signed updater artifacts."
             exit 1
           fi
       - uses: actions/setup-node@v7
@@ -125,49 +152,63 @@ jobs:
         env:
           PRISM_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}
           PRISM_GITHUB_OAUTH_CLIENT_ID: ${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}
-      - name: Prepare package and report
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - name: Prepare package, signature, and report
         run: |
           package="$(find src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' -print -quit)"
           test -n "$package"
+          test -f "${package}.sig"
           cp "$package" prismspace.deb
+          cp "${package}.sig" prismspace.deb.sig
           { echo "DEB bytes: $(stat -c%s prismspace.deb)"; dpkg-deb --info prismspace.deb; } > desktop-build-report.txt
       - uses: actions/upload-artifact@v4
         with:
           name: PrismSpace-Ubuntu-DEB-x64
           path: |
             prismspace.deb
+            prismspace.deb.sig
             desktop-build-report.txt
           if-no-files-found: error
           retention-days: 14
 
   rpm:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: build_oauth
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: main
           fetch-depth: 0
-      - name: Validate production source ref
+      - name: Validate production source ref (reachable from main)
         run: |
-          test "$GITHUB_REF" = refs/heads/main
+          git fetch origin main --depth=1
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
-      - name: Validate desktop OAuth build variables
+      - name: Validate desktop OAuth and signing configuration
+        env:
+          SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           if [ -z "${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}" ] || [ -z "${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}" ]; then
             echo "::error::Set PRISM_GOOGLE_DESKTOP_CLIENT_ID and PRISM_GITHUB_OAUTH_CLIENT_ID in the build_oauth environment (GitHub Settings -> Environments -> build_oauth) or repository Actions variables."
             exit 1
           fi
-      - name: Build RPM in Fedora
+          if [ -z "${SIGNING_KEY:-}" ]; then
+            echo "::error::Set TAURI_SIGNING_PRIVATE_KEY in the build_oauth environment secrets (or repository Actions secrets) to produce signed updater artifacts."
+            exit 1
+          fi
+      - name: Build RPM and updater signature in Fedora
         env:
           PRISM_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.PRISM_GOOGLE_DESKTOP_CLIENT_ID }}
           PRISM_GITHUB_OAUTH_CLIENT_ID: ${{ vars.PRISM_GITHUB_OAUTH_CLIENT_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           docker run --rm \
             -e PRISM_GOOGLE_DESKTOP_CLIENT_ID \
             -e PRISM_GITHUB_OAUTH_CLIENT_ID \
+            -e TAURI_SIGNING_PRIVATE_KEY \
+            -e TAURI_SIGNING_PRIVATE_KEY_PASSWORD \
             -v "$PWD:/work" -w /work fedora:45 bash -lc '
               set -euo pipefail
               dnf install -y gcc gcc-c++ make curl tar gzip xz git nodejs npm gtk3-devel libayatana-appindicator-gtk3-devel librsvg2-devel webkit2gtk4.1-devel openssl-devel dbus-devel rpm-build patchelf libatomic alsa-lib atk at-spi2-atk cups-libs libdrm libxkbcommon mesa-libgbm glib2 nspr nss libX11 libXcomposite libXdamage libXext libXfixes libXrandr libxcb libxshmfence pango cairo fontconfig freetype
@@ -186,7 +227,9 @@ jobs:
               npm run desktop:build -- --bundles rpm
               package="$(find src-tauri/target/release/bundle/rpm -maxdepth 1 -name "*.rpm" -print -quit)"
               test -n "$package"
+              test -f "${package}.sig"
               cp "$package" prismspace.rpm
+              cp "${package}.sig" prismspace.rpm.sig
               { echo "RPM bytes: $(stat -c%s prismspace.rpm)"; rpm -qip prismspace.rpm; } > desktop-build-report.txt
             '
       - uses: actions/upload-artifact@v4
@@ -194,6 +237,89 @@ jobs:
           name: PrismSpace-Fedora-RPM-x64
           path: |
             prismspace.rpm
+            prismspace.rpm.sig
             desktop-build-report.txt
           if-no-files-found: error
           retention-days: 14
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    needs: [windows, deb, rpm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Verify commit is reachable from main
+        run: |
+          git fetch origin main --depth=1
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Download signed platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate and validate latest.json manifest
+        env:
+          INPUT_NOTES: ${{ github.event.inputs.release_notes }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          TAG="v${VERSION}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            if [[ "${TAG}" != "v${VERSION}" ]]; then
+              echo "::error::Tag ${TAG} does not match src-tauri/tauri.conf.json version v${VERSION}"
+              exit 1
+            fi
+          fi
+          NOTES="${INPUT_NOTES}"
+          if [[ -z "${NOTES}" && -f CHANGELOG.md ]]; then
+            NOTES="$(node -e "import('node:fs').then(async ({readFileSync}) => { const {extractChangelogSection} = await import('./scripts/generate-latest-json.mjs'); process.stdout.write(extractChangelogSection(readFileSync('CHANGELOG.md','utf8'), process.argv[1])); })" "${VERSION}")"
+          fi
+          if [[ -z "${NOTES}" ]]; then
+            PREV_TAG="$(git describe --tags --abbrev=0 --exclude="${TAG}" 2>/dev/null || true)"
+            if [[ -n "${PREV_TAG}" ]]; then
+              NOTES="$(git log --pretty=format:'- %s' "${PREV_TAG}..HEAD" | head -n 30)"
+            else
+              NOTES="PrismSpace ${TAG} desktop release with signed updates for Windows, Ubuntu/Debian, and Fedora."
+            fi
+          fi
+          printf '%s\n' "${NOTES}" > release-notes.md
+          node scripts/generate-latest-json.mjs \
+            --version "${VERSION}" \
+            --tag "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --assets-dir release-assets \
+            --notes-file release-notes.md \
+            --out release-assets/latest.json
+          echo "TAG=${TAG}" >> "$GITHUB_ENV"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          FILES=(
+            release-assets/PrismSpace-Setup.exe
+            release-assets/PrismSpace-Setup.exe.sig
+            release-assets/PrismSpace-Setup.exe.sha256
+            release-assets/prismspace.deb
+            release-assets/prismspace.deb.sig
+            release-assets/prismspace.rpm
+            release-assets/prismspace.rpm.sig
+            release-assets/latest.json
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${FILES[@]}" --clobber
+          else
+            gh release create "${TAG}" "${FILES[@]}" \
+              --title "PrismSpace ${TAG}" \
+              --notes-file release-notes.md \
+              --target "${GITHUB_SHA}"
+          fi

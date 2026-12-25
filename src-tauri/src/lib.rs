@@ -1,3 +1,7 @@
+mod secrets_manager;
+mod settings_store;
+mod updater_service;
+
 use std::{
     collections::VecDeque,
     fs::File,
@@ -9,15 +13,27 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use tauri::{Emitter, Manager, State};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_shell::{
     process::{CommandChild, CommandEvent},
     ShellExt,
 };
 use uuid::Uuid;
+
+use secrets_manager::{
+    loopback_post_json, provider_descriptor, AiProviderCredentialStatus,
+    AiProviderStatusSnapshot, SecretsManager,
+};
+use settings_store::{utc_timestamp_iso, AppSettings, AppSettingsPatch, SettingsStore};
+use updater_service::{
+    current_app_meta, download_pending_update, install_ready_update, run_update_check,
+    shutdown_backend_for_update, AppMetaInfo, UpdateCheckResult, UpdaterState,
+};
 
 const BACKEND_STARTUP_TIMEOUT: Duration = Duration::from_secs(90);
 
@@ -101,10 +117,10 @@ impl BackendReadiness {
     }
 }
 
-struct BackendState {
-    endpoint: String,
-    token: String,
-    child: Mutex<Option<CommandChild>>,
+pub struct BackendState {
+    pub endpoint: String,
+    pub token: String,
+    pub child: Mutex<Option<CommandChild>>,
     readiness: Arc<BackendReadiness>,
 }
 
@@ -135,6 +151,277 @@ fn open_auth_url(url: String) -> Result<(), String> {
         return Err("Authentication URL is outside the allowed provider endpoints".into());
     }
     open::that(parsed.as_str()).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = url::Url::parse(&url).map_err(|_| "Invalid external URL".to_string())?;
+    let host = parsed.host_str().unwrap_or("");
+    let allowed = parsed.scheme() == "https"
+        && (host == "console.groq.com"
+            || host == "build.nvidia.com"
+            || host == "platform.openai.com"
+            || host == "console.anthropic.com"
+            || host == "aistudio.google.com"
+            || host == "openrouter.ai"
+            || host == "platform.deepseek.com"
+            || (host == "github.com" && parsed.path().starts_with("/Prismaibrowser/prismspace-pc")));
+    if !allowed {
+        return Err("URL is outside the allowed PrismSpace external domains".into());
+    }
+    open::that(parsed.as_str()).map_err(|error| error.to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartupStatePayload {
+    enabled: bool,
+    supported: bool,
+    error: Option<String>,
+}
+
+#[tauri::command]
+fn get_app_settings(settings_store: State<'_, SettingsStore>) -> AppSettings {
+    settings_store.get()
+}
+
+#[tauri::command]
+fn update_app_settings(
+    patch: AppSettingsPatch,
+    settings_store: State<'_, SettingsStore>,
+) -> Result<AppSettings, String> {
+    settings_store.apply_patch(patch)
+}
+
+#[tauri::command]
+fn complete_onboarding(
+    skipped: bool,
+    settings_store: State<'_, SettingsStore>,
+    secrets: State<'_, SecretsManager>,
+) -> Result<AppSettings, String> {
+    let configured = secrets.configured_provider_ids();
+    settings_store.update(|s| {
+        s.onboarding.completed = true;
+        s.onboarding.completed_at = Some(utc_timestamp_iso());
+        s.onboarding.skipped = skipped;
+        s.onboarding.current_step = 4;
+        s.providers.configured = configured;
+    })
+}
+
+#[tauri::command]
+fn reset_onboarding(settings_store: State<'_, SettingsStore>) -> Result<AppSettings, String> {
+    settings_store.update(|s| {
+        s.onboarding.completed = false;
+        s.onboarding.completed_at = None;
+        s.onboarding.skipped = false;
+        s.onboarding.current_step = 0;
+    })
+}
+
+#[tauri::command]
+fn ai_provider_list_status(
+    secrets: State<'_, SecretsManager>,
+    settings_store: State<'_, SettingsStore>,
+) -> AiProviderStatusSnapshot {
+    let snapshot = secrets.status_snapshot();
+    let configured: Vec<String> = snapshot
+        .providers
+        .iter()
+        .filter(|p| p.configured)
+        .map(|p| p.provider.clone())
+        .collect();
+    let _ = settings_store.update(|s| {
+        s.providers.configured = configured;
+    });
+    snapshot
+}
+
+fn push_runtime_credential_if_running(
+    backend: &BackendState,
+    env_key: &str,
+    value: Option<&str>,
+) {
+    if backend.endpoint.is_empty() {
+        return;
+    }
+    let payload = serde_json::json!({
+        "env_key": env_key,
+        "value": value.unwrap_or(""),
+        "remove": value.is_none(),
+    });
+    let _ = loopback_post_json(
+        &backend.endpoint,
+        &backend.token,
+        "/api/internal/runtime-credentials",
+        &payload.to_string(),
+        Duration::from_secs(3),
+    );
+}
+
+#[tauri::command]
+fn ai_provider_set_key(
+    provider: String,
+    api_key: String,
+    secrets: State<'_, SecretsManager>,
+    settings_store: State<'_, SettingsStore>,
+    backend: State<'_, BackendState>,
+) -> Result<AiProviderCredentialStatus, String> {
+    let status = secrets.set_key(&provider, &api_key)?;
+    push_runtime_credential_if_running(&backend, &status.env_key, Some(api_key.trim()));
+    let configured = secrets.configured_provider_ids();
+    let _ = settings_store.update(|s| {
+        s.providers.configured = configured;
+    });
+    Ok(status)
+}
+
+#[tauri::command]
+fn ai_provider_remove_key(
+    provider: String,
+    secrets: State<'_, SecretsManager>,
+    settings_store: State<'_, SettingsStore>,
+    backend: State<'_, BackendState>,
+) -> Result<AiProviderCredentialStatus, String> {
+    let status = secrets.remove_key(&provider)?;
+    push_runtime_credential_if_running(&backend, &status.env_key, None);
+    let configured = secrets.configured_provider_ids();
+    let _ = settings_store.update(|s| {
+        s.providers.configured = configured;
+    });
+    Ok(status)
+}
+
+#[tauri::command]
+async fn ai_provider_test_key(
+    provider: String,
+    api_key: Option<String>,
+    secrets: State<'_, SecretsManager>,
+    backend: State<'_, BackendState>,
+) -> Result<serde_json::Value, String> {
+    let desc = provider_descriptor(&provider)
+        .ok_or_else(|| format!("Unsupported AI provider: {provider}"))?;
+    let secret = match api_key {
+        Some(raw) if !raw.trim().is_empty() => raw.trim().to_string(),
+        _ => secrets
+            .read_secret_internal(desc.id)
+            .ok_or_else(|| format!("No API key configured for {}", desc.id))?,
+    };
+    let endpoint = backend.endpoint.clone();
+    let token = backend.token.clone();
+    let provider_id = desc.id.to_string();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let payload = serde_json::json!({
+            "provider": provider_id,
+            "apiKey": secret,
+        });
+        let (_status, body) = loopback_post_json(
+            &endpoint,
+            &token,
+            "/api/byok/verify",
+            &payload.to_string(),
+            Duration::from_secs(20),
+        )?;
+        serde_json::from_str::<serde_json::Value>(&body)
+            .map_err(|_| "Unexpected response while verifying API key.".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_startup_state(
+    app: AppHandle,
+    settings_store: State<'_, SettingsStore>,
+) -> StartupStatePayload {
+    match app.autolaunch().is_enabled() {
+        Ok(enabled) => {
+            let _ = settings_store.update(|s| {
+                s.startup.enabled = enabled;
+            });
+            StartupStatePayload {
+                enabled,
+                supported: true,
+                error: None,
+            }
+        }
+        Err(err) => StartupStatePayload {
+            enabled: settings_store.get().startup.enabled,
+            supported: false,
+            error: Some(format!("Could not inspect system startup registration: {err}")),
+        },
+    }
+}
+
+#[tauri::command]
+fn set_startup_enabled(
+    enabled: bool,
+    app: AppHandle,
+    settings_store: State<'_, SettingsStore>,
+) -> Result<StartupStatePayload, String> {
+    let mgr = app.autolaunch();
+    let action_res = if enabled { mgr.enable() } else { mgr.disable() };
+    if let Err(err) = action_res {
+        let actual = mgr.is_enabled().unwrap_or(false);
+        let _ = settings_store.update(|s| {
+            s.startup.enabled = actual;
+        });
+        return Err(format!("Could not update startup registration: {err}"));
+    }
+
+    let actual = mgr
+        .is_enabled()
+        .map_err(|err| format!("Startup updated, but OS state could not be verified: {err}"))?;
+    let _ = settings_store.update(|s| {
+        s.startup.enabled = actual;
+    });
+    if actual != enabled {
+        return Err(
+            "The operating system did not reflect the requested startup registration state."
+                .to_string(),
+        );
+    }
+
+    Ok(StartupStatePayload {
+        enabled: actual,
+        supported: true,
+        error: None,
+    })
+}
+
+#[tauri::command]
+fn get_app_meta(app: AppHandle, settings_store: State<'_, SettingsStore>) -> AppMetaInfo {
+    let path_str = settings_store.settings_path().display().to_string();
+    current_app_meta(&app, &path_str)
+}
+
+#[tauri::command]
+async fn check_for_app_update(app: AppHandle, manual: bool) -> Result<UpdateCheckResult, String> {
+    run_update_check(&app, manual).await
+}
+
+#[tauri::command]
+async fn download_app_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    download_pending_update(&app).await
+}
+
+#[tauri::command]
+async fn install_downloaded_update(
+    app: AppHandle,
+    force_stop_active_runs: bool,
+) -> Result<(), String> {
+    install_ready_update(&app, force_stop_active_runs).await
+}
+
+#[tauri::command]
+fn dismiss_update_version(
+    version: String,
+    settings_store: State<'_, SettingsStore>,
+) -> Result<AppSettings, String> {
+    settings_store.update(|s| {
+        s.updates.dismissed_version = Some(version);
+    })
 }
 
 #[tauri::command]
@@ -238,7 +525,7 @@ fn append_log_line(log_file: &Mutex<Option<File>>, prefix: &str, bytes: &[u8], r
     }
 }
 
-fn start_backend(app: &tauri::App) -> Result<BackendState, String> {
+fn start_backend(app: &tauri::App, secrets: &SecretsManager) -> Result<BackendState, String> {
     let port = reserve_loopback_port()?;
     let token = Uuid::new_v4().to_string();
     let data_dir: PathBuf = app
@@ -338,6 +625,7 @@ fn start_backend(app: &tauri::App) -> Result<BackendState, String> {
     } else {
         command
     };
+    let command = command.envs(secrets.collect_runtime_env());
     let command = command.set_process_group(true).kill_on_drop(true);
     let (mut events, child) = command.spawn().map_err(|error| error.to_string())?;
 
@@ -426,10 +714,53 @@ fn start_backend(app: &tauri::App) -> Result<BackendState, String> {
     })
 }
 
+fn parse_utc_iso_epoch(ts: &str) -> Option<u64> {
+    let s = ts.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let h: u64 = s.get(11..13)?.parse().ok()?;
+    let min: u64 = s.get(14..16)?.parse().ok()?;
+    let sec: u64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y_adj = y - if m <= 2 { 1 } else { 0 };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) as u64 + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + h * 3_600 + min * 60 + sec)
+}
+
+fn should_run_scheduled_update_check(last_check: Option<&str>) -> bool {
+    let Some(raw) = last_check else {
+        return true;
+    };
+    let Some(prev) = parse_utc_iso_epoch(raw) else {
+        return true;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now.saturating_sub(prev) >= 86_400
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
@@ -440,18 +771,47 @@ pub fn run() {
             backend_config,
             backend_status,
             wait_for_backend_ready,
-            open_auth_url
+            open_auth_url,
+            open_external_url,
+            get_app_meta,
+            get_app_settings,
+            update_app_settings,
+            complete_onboarding,
+            reset_onboarding,
+            ai_provider_list_status,
+            ai_provider_set_key,
+            ai_provider_remove_key,
+            ai_provider_test_key,
+            get_startup_state,
+            set_startup_enabled,
+            check_for_app_update,
+            download_app_update,
+            install_downloaded_update,
+            dismiss_update_version
         ])
         .setup(|app| {
-            let backend = match start_backend(app) {
+            let data_dir = app
+                .path()
+                .app_local_data_dir()
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let settings_store = SettingsStore::load_or_init(&data_dir);
+            let secrets_manager = SecretsManager::new();
+            let updater_state = UpdaterState::new();
+
+            // Synchronize startup state cleanly with actual OS registration without mutating it.
+            if let Ok(actual_startup) = app.autolaunch().is_enabled() {
+                let configured_ids = secrets_manager.configured_provider_ids();
+                let _ = settings_store.update(|s| {
+                    s.startup.enabled = actual_startup;
+                    s.providers.configured = configured_ids;
+                });
+            }
+
+            let backend = match start_backend(app, &secrets_manager) {
                 Ok(state) => state,
                 Err(error) => {
                     eprintln!("PrismSpace backend failed to start: {error}");
-                    let fallback_log = app
-                        .path()
-                        .app_local_data_dir()
-                        .unwrap_or_else(|_| PathBuf::from("."))
-                        .join("backend.log");
+                    let fallback_log = data_dir.join("backend.log");
                     BackendState {
                         endpoint: String::new(),
                         token: String::new(),
@@ -460,7 +820,35 @@ pub fn run() {
                     }
                 }
             };
+            app.manage(settings_store);
+            app.manage(secrets_manager);
+            app.manage(updater_state);
             app.manage(backend);
+
+            // Non-blocking periodic background update checker (24h interval, respects auto_check)
+            let update_handle = app.handle().clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_secs(5));
+                loop {
+                    let should_check = {
+                        let store = update_handle.state::<SettingsStore>();
+                        let s = store.get();
+                        s.updates.auto_check
+                            && should_run_scheduled_update_check(s.updates.last_check.as_deref())
+                    };
+                    if should_check {
+                        let _ = tauri::async_runtime::block_on(run_update_check(
+                            &update_handle,
+                            false,
+                        ));
+                    }
+                    // Sleep in clean 1-hour increments with zero busy looping or Python involvement.
+                    for _ in 0..24 {
+                        thread::sleep(Duration::from_secs(3_600));
+                    }
+                }
+            });
+
             Ok(())
         });
 
@@ -469,13 +857,27 @@ pub fn run() {
         .expect("failed to build PrismSpace desktop runtime")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
-                if let Some(state) = app.try_state::<BackendState>() {
-                    if let Ok(mut child) = state.child.lock() {
-                        if let Some(child) = child.take() {
-                            let _ = child.kill();
-                        }
-                    }
-                }
+                shutdown_backend_for_update(app);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_schedule_respects_24h_cooldown() {
+        assert!(should_run_scheduled_update_check(None));
+        let now_iso = utc_timestamp_iso();
+        assert!(!should_run_scheduled_update_check(Some(&now_iso)));
+        assert!(should_run_scheduled_update_check(Some("2020-01-01T00:00:00Z")));
+    }
+
+    #[test]
+    fn install_detection_returns_expected_arch_and_target() {
+        let (install_type, target, _) = updater_service::detect_install_info();
+        assert!(!install_type.is_empty());
+        assert!(target.is_some());
+    }
 }

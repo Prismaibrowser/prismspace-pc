@@ -8,7 +8,15 @@
  * Bring Your Own Key (BYOK) manager for all AI API providers in PrismSpace.
  * Supports secure browser storage, masking, key validation, and model mappings.
  */
+import { isTauri } from '@tauri-apps/api/core';
 import { prismFetch } from '@/lib/desktop-api';
+import {
+  getAiProviderStatus,
+  removeAiProviderKey,
+  setAiProviderKey,
+  testAiProviderKey,
+  type AiProviderCredentialStatus,
+} from '@/lib/desktop-settings';
 
 export type ByokProviderId =
   | 'groq'
@@ -161,73 +169,210 @@ export const BYOK_PROVIDERS: ByokProviderConfig[] = [
   },
 ];
 
-const BYOK_STORAGE_KEY = 'prism_byok_api_keys';
+const LEGACY_BYOK_STORAGE_KEY = 'prism_byok_api_keys';
+
+// Non-Tauri in-memory session storage (never persisted as plaintext in localStorage/sessionStorage)
+const memoryApiKeys: Record<string, string> = {};
+let desktopStatusCache: Record<string, AiProviderCredentialStatus> = {};
+let desktopKeyringAvailable = true;
+let desktopKeyringError: string | null = null;
+let legacyMigrationDone = false;
 
 /**
- * Retrieve all user-stored BYOK keys from localStorage.
+ * Migrate any legacy plaintext BYOK keys from localStorage into OS credential storage
+ * (on desktop) or in-memory session storage (on web), then wipe localStorage.
+ */
+export async function migrateLegacyPlaintextByokKeys(): Promise<void> {
+  if (typeof window === 'undefined' || legacyMigrationDone) return;
+  legacyMigrationDone = true;
+
+  let legacyRaw: string | null = null;
+  try {
+    legacyRaw = localStorage.getItem(LEGACY_BYOK_STORAGE_KEY);
+  } catch {
+    return;
+  }
+  if (!legacyRaw) return;
+
+  try {
+    const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
+    if (parsed && typeof parsed === 'object') {
+      for (const [rawProvider, rawValue] of Object.entries(parsed)) {
+        if (typeof rawValue !== 'string' || !rawValue.trim()) continue;
+        const prov = rawProvider.toLowerCase();
+        if (isTauri()) {
+          try {
+            const st = await setAiProviderKey(prov, rawValue.trim());
+            desktopStatusCache[prov] = st;
+          } catch {
+            memoryApiKeys[prov] = rawValue.trim();
+          }
+        } else {
+          memoryApiKeys[prov] = rawValue.trim();
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed legacy payload and remove it anyway
+  }
+
+  try {
+    localStorage.removeItem(LEGACY_BYOK_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  window.dispatchEvent(new CustomEvent('prism:byok-updated', { detail: { migrated: true } }));
+}
+
+/**
+ * Refresh masked provider credential statuses from OS credential storage on desktop.
+ */
+export async function syncDesktopProviderStatuses(): Promise<AiProviderCredentialStatus[]> {
+  if (!isTauri()) return [];
+  try {
+    const snapshot = await getAiProviderStatus();
+    desktopKeyringAvailable = snapshot.keyringAvailable;
+    desktopKeyringError = snapshot.keyringError;
+    const nextCache: Record<string, AiProviderCredentialStatus> = {};
+    for (const item of snapshot.providers) {
+      nextCache[item.provider.toLowerCase()] = item;
+    }
+    desktopStatusCache = nextCache;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('prism:byok-updated', { detail: { synced: true } }));
+    }
+    return snapshot.providers;
+  } catch (err) {
+    desktopKeyringAvailable = false;
+    desktopKeyringError = err instanceof Error ? err.message : 'OS credential storage unavailable';
+    return [];
+  }
+}
+
+export function getDesktopKeyringState(): {
+  available: boolean;
+  error: string | null;
+} {
+  return { available: desktopKeyringAvailable, error: desktopKeyringError };
+}
+
+export function getProviderMaskedKey(provider: string): string | null {
+  const normalized = provider.toLowerCase();
+  if (isTauri()) {
+    const status = desktopStatusCache[normalized];
+    return status?.configured ? status.masked || '••••••••' : null;
+  }
+  const raw = memoryApiKeys[normalized];
+  return raw ? maskApiKey(raw) : null;
+}
+
+export function getConfiguredProvidersSnapshot(): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const prov of BYOK_PROVIDERS) {
+    const masked = getProviderMaskedKey(prov.id);
+    if (masked) {
+      result[prov.id] = masked;
+    }
+  }
+  return result;
+}
+
+export function getDesktopStatusCache(): Record<string, AiProviderCredentialStatus> {
+  return { ...desktopStatusCache };
+}
+
+/**
+ * Retrieve raw in-memory API keys (Web session only; empty in Tauri desktop where
+ * OS keyring + Python runtime env holds credentials safely).
  */
 export function getAllStoredApiKeys(): Record<string, string> {
-  if (typeof window === 'undefined') return {};
-  try {
-    const raw = localStorage.getItem(BYOK_STORAGE_KEY);
-    return raw ? JSON.parse(raw) : {};
-  } catch {
-    return {};
-  }
+  if (isTauri()) return {};
+  return { ...memoryApiKeys };
 }
 
 /**
- * Get stored key for a specific provider.
+ * Get raw in-memory key for a specific provider (returns null in Tauri desktop so
+ * private keys are never exposed back to the WebView after saving).
  */
 export function getStoredApiKey(provider: string): string | null {
-  const keys = getAllStoredApiKeys();
+  if (isTauri()) return null;
+  return memoryApiKeys[provider.toLowerCase()] || null;
+}
+
+export async function saveProviderApiKeyAsync(
+  provider: string,
+  key: string,
+): Promise<AiProviderCredentialStatus | null> {
   const normalized = provider.toLowerCase();
-  return keys[normalized] || null;
+  const cleanKey = key.trim();
+  if (!cleanKey) {
+    await removeProviderApiKeyAsync(normalized);
+    return null;
+  }
+
+  if (isTauri()) {
+    const status = await setAiProviderKey(normalized, cleanKey);
+    desktopStatusCache[normalized] = status;
+    await syncDesktopProviderStatuses();
+    return status;
+  }
+
+  memoryApiKeys[normalized] = cleanKey;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('prism:byok-updated', { detail: { provider: normalized } }));
+  }
+  return {
+    provider: normalized,
+    envKey: BYOK_PROVIDERS.find((p) => p.id === normalized)?.envKey || '',
+    configured: true,
+    masked: maskApiKey(cleanKey),
+    source: 'session_memory',
+  };
+}
+
+export async function removeProviderApiKeyAsync(provider: string): Promise<void> {
+  const normalized = provider.toLowerCase();
+  if (isTauri()) {
+    const status = await removeAiProviderKey(normalized);
+    desktopStatusCache[normalized] = status;
+    await syncDesktopProviderStatuses();
+    return;
+  }
+
+  delete memoryApiKeys[normalized];
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('prism:byok-updated', { detail: { provider: normalized } }));
+  }
 }
 
 /**
- * Save or update a BYOK key for a provider.
+ * Save or update a BYOK key (fire-and-forget wrapper for synchronous callers).
  */
 export function setStoredApiKey(provider: string, key: string): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const keys = getAllStoredApiKeys();
-    const normalized = provider.toLowerCase();
-    const cleanKey = key.trim();
-    if (cleanKey) {
-      keys[normalized] = cleanKey;
-    } else {
-      delete keys[normalized];
-    }
-    localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify(keys));
-    window.dispatchEvent(new CustomEvent('prism:byok-updated', { detail: { provider: normalized } }));
-  } catch (err) {
+  void saveProviderApiKeyAsync(provider, key).catch((err) => {
     console.error('Failed to store BYOK key', err);
-  }
+  });
 }
 
 /**
- * Remove a stored BYOK key for a provider.
+ * Remove a stored BYOK key (fire-and-forget wrapper for synchronous callers).
  */
 export function removeStoredApiKey(provider: string): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const keys = getAllStoredApiKeys();
-    const normalized = provider.toLowerCase();
-    delete keys[normalized];
-    localStorage.setItem(BYOK_STORAGE_KEY, JSON.stringify(keys));
-    window.dispatchEvent(new CustomEvent('prism:byok-updated', { detail: { provider: normalized } }));
-  } catch (err) {
+  void removeProviderApiKeyAsync(provider).catch((err) => {
     console.error('Failed to remove BYOK key', err);
-  }
+  });
 }
 
 /**
- * Check if a provider has a configured key.
+ * Check if a provider has a configured key in OS credential storage (desktop)
+ * or current in-memory session (web).
  */
 export function isProviderConfigured(provider: string): boolean {
-  // NVIDIA NIM has a default shared test key on the backend, but user can still BYOK
-  const key = getStoredApiKey(provider);
+  const normalized = provider.toLowerCase();
+  if (isTauri()) {
+    return Boolean(desktopStatusCache[normalized]?.configured);
+  }
+  const key = memoryApiKeys[normalized];
   return Boolean(key && key.trim().length > 3);
 }
 
@@ -354,9 +499,11 @@ export function getIntelligentByokWorkerModels(
   keysMap?: Record<string, string>,
   count = 4,
 ): string[] {
-  const keys = keysMap ?? getAllStoredApiKeys();
+  const keys = keysMap ?? getConfiguredProvidersSnapshot();
   const configured = BYOK_PROVIDERS
-    .filter((p) => Boolean(keys[p.id] && keys[p.id].trim().length > 3))
+    .filter((p) =>
+      keysMap ? Boolean(keys[p.id] && keys[p.id].trim().length > 3) : isProviderConfigured(p.id),
+    )
     .map((p) => p.id);
 
   const fallback = 'nvidia/nemotron-3.5-lightning-30b-a3b';
@@ -407,10 +554,31 @@ export interface KeyVerificationResult {
  */
 export async function verifyApiKey(
   provider: ByokProviderId | string,
-  key: string
+  key?: string | null,
 ): Promise<KeyVerificationResult> {
-  const cleanKey = key.trim();
+  const cleanKey = (key ?? '').trim();
   const normalized = provider.toLowerCase();
+
+  // In Tauri desktop mode, test either the entered key or the saved OS-keyring key
+  // directly through Rust -> loopback Python backend without exposing stored keys to WebView.
+  if (isTauri()) {
+    try {
+      const data = await testAiProviderKey(normalized, cleanKey || undefined);
+      return {
+        valid: Boolean(data?.valid),
+        provider: normalized,
+        message: typeof data?.message === 'string' ? data.message : undefined,
+        error: typeof data?.error === 'string' ? data.error : undefined,
+        details: data?.details,
+      };
+    } catch (err) {
+      return {
+        valid: false,
+        provider: normalized,
+        error: err instanceof Error ? err.message : 'Failed to test API key.',
+      };
+    }
+  }
 
   if (!cleanKey) {
     return {

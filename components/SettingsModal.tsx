@@ -9,16 +9,33 @@ import dynamic from 'next/dynamic';
 import Image from 'next/image';
 import { motion, AnimatePresence } from 'motion/react';
 import {
+  AlertTriangle,
+  CheckCircle2,
   Clock as ClockIcon,
+  Download,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Loader2,
+  Monitor,
+  Moon,
   Palette,
+  RefreshCw,
   SlidersHorizontal,
+  Sun,
+  Trash2,
   User,
   X,
   Upload,
   Check,
   RotateCcw,
   Plus,
+  Zap,
 } from 'lucide-react';
+import toast from 'react-hot-toast';
+import { isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { ClockStyle, clockStyleClasses } from './Clock';
 import { ClockPreview } from './ClockPreview';
 import { AvatarPicker } from './AvatarPicker';
@@ -30,7 +47,35 @@ import {
   generateLanyardTextureAsync,
   generateLanyardBackTexture,
 } from '@/lib/generateLanyardTexture';
-import { BYOK_PROVIDERS, getAllStoredApiKeys } from '@/lib/byok-storage';
+import {
+  BYOK_PROVIDERS,
+  getConfiguredProvidersSnapshot,
+  getDesktopKeyringState,
+  removeProviderApiKeyAsync,
+  saveProviderApiKeyAsync,
+  syncDesktopProviderStatuses,
+  verifyApiKey,
+  type KeyVerificationResult,
+} from '@/lib/byok-storage';
+import { getProviderIcon } from '@/components/ByokModal';
+import {
+  AVAILABLE_ACCENT_COLORS,
+  applyAppearancePreferences,
+  checkForAppUpdate,
+  downloadAppUpdate,
+  getAppMeta,
+  getAppSettings,
+  getStartupState,
+  installDownloadedUpdate,
+  openExternalUrl,
+  setStartupEnabled,
+  updateAppSettings,
+  type AppMetaInfo,
+  type AppSettings,
+  type ThemeMode,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+} from '@/lib/desktop-settings';
 import { getTodoStats } from '@/lib/indexeddb/todo-db';
 
 const Lanyard = dynamic(() => import('@/components/Lanyard'), {
@@ -43,7 +88,7 @@ const Lanyard = dynamic(() => import('@/components/Lanyard'), {
   ),
 });
 
-type SettingsSection = 'general' | 'clock' | 'appearance' | 'profile';
+type SettingsSection = 'general' | 'clock' | 'appearance' | 'providers' | 'updates' | 'profile';
 type BackgroundMediaType = 'image' | 'video';
 
 interface BackgroundChoice {
@@ -110,9 +155,11 @@ const navItems: {
   description: string;
   icon: typeof SlidersHorizontal;
 }[] = [
-  { id: 'general', label: 'General', description: 'Dashboard greeting and local storage', icon: SlidersHorizontal },
+  { id: 'general', label: 'General', description: 'Startup, updates, greetings, and local storage', icon: SlidersHorizontal },
+  { id: 'appearance', label: 'Appearance', description: 'Theme, accent color, wallpaper, and opacity', icon: Palette },
+  { id: 'providers', label: 'AI Providers', description: 'Secure API keys and connection status', icon: KeyRound },
+  { id: 'updates', label: 'Updates', description: 'Signed GitHub Releases and version management', icon: Download },
   { id: 'clock', label: 'Clock', description: 'Time format, color, and display typeface', icon: ClockIcon },
-  { id: 'appearance', label: 'Appearance', description: 'Wallpaper source and surface opacity', icon: Palette },
   { id: 'profile', label: 'Profile', description: 'Workspace identity and 3D badge details', icon: User },
 ];
 
@@ -179,6 +226,34 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
     swarmChats: 0,
     byokConfigured: 0,
   });
+
+  // Desktop App Preferences, Startup, Providers, and Updates
+  const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const [appMeta, setAppMeta] = useState<AppMetaInfo | null>(null);
+  const [themeMode, setThemeMode] = useState<ThemeMode>('dark');
+  const [accentColor, setAccentColor] = useState<string>('#00df81');
+  const [startupEnabled, setStartupEnabledState] = useState<boolean>(false);
+  const [startupSupported, setStartupSupported] = useState<boolean>(true);
+  const [startupError, setStartupError] = useState<string | null>(null);
+  const [startupBusy, setStartupBusy] = useState<boolean>(false);
+
+  const [providerMasked, setProviderMasked] = useState<Record<string, string>>({});
+  const [providerInputs, setProviderInputs] = useState<Record<string, string>>({});
+  const [providerVisible, setProviderVisible] = useState<Record<string, boolean>>({});
+  const [providerBusy, setProviderBusy] = useState<string | null>(null);
+  const [providerTests, setProviderTests] = useState<
+    Record<string, { loading: boolean; result?: KeyVerificationResult }>
+  >({});
+  const [keyringWarning, setKeyringWarning] = useState<string | null>(null);
+
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(true);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState<boolean>(false);
+  const [installingUpdate, setInstallingUpdate] = useState<boolean>(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [activeWorkflowWarning, setActiveWorkflowWarning] = useState<string | null>(null);
 
   // Profile card extra fields
   const [cardHandle, setCardHandle] = useState(() =>
@@ -353,8 +428,12 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
         ]);
         const notesRaw = localStorage.getItem('notepadTabs');
         const notesCount = notesRaw ? (JSON.parse(notesRaw) as unknown[]).length : 1;
-        const storedKeys = getAllStoredApiKeys();
-        const byokConfigured = Object.keys(storedKeys).filter((k) => Boolean(storedKeys[k]?.trim())).length;
+        await syncDesktopProviderStatuses();
+        const configuredMap = getConfiguredProvidersSnapshot();
+        const byokConfigured = Object.keys(configuredMap).length;
+        setProviderMasked(configuredMap);
+        const kr = getDesktopKeyringState();
+        setKeyringWarning(!kr.available ? kr.error : null);
 
         setWorkspaceStats({
           bookmarks,
@@ -369,8 +448,29 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       }
     };
 
+    const loadDesktopState = async () => {
+      try {
+        const [settings, meta, startup] = await Promise.all([
+          getAppSettings(),
+          getAppMeta(),
+          getStartupState(),
+        ]);
+        setAppSettings(settings);
+        setThemeMode(settings.appearance.theme);
+        setAccentColor(settings.appearance.accent_color || '#00df81');
+        setAutoCheckUpdates(settings.updates.auto_check);
+        setAppMeta(meta);
+        setStartupEnabledState(startup.enabled);
+        setStartupSupported(startup.supported);
+        setStartupError(startup.error);
+      } catch {
+        // ignore
+      }
+    };
+
     loadProfile();
     loadStats();
+    void loadDesktopState();
 
     let isMounted = true;
     let previewUrl: string | null = null;
@@ -412,11 +512,232 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
 
     loadBackgroundSetting();
 
+    let unlistenUpdate: (() => void) | undefined;
+    let unlistenProgress: (() => void) | undefined;
+    if (isTauri()) {
+      void listen<UpdateCheckResult>('prismspace-update-status', (evt) => {
+        setUpdateCheck(evt.payload);
+        if (evt.payload.error) setUpdateError(evt.payload.error);
+      }).then((fn) => {
+        unlistenUpdate = fn;
+      });
+      void listen<UpdateProgressEvent>('prismspace-update-progress', (evt) => {
+        setUpdateProgress(evt.payload);
+        if (evt.payload.phase === 'ready') {
+          setDownloadingUpdate(false);
+          setUpdateCheck((prev) => (prev ? { ...prev, downloaded: true } : prev));
+        }
+      }).then((fn) => {
+        unlistenProgress = fn;
+      });
+    }
+
     return () => {
       isMounted = false;
       if (previewUrl) URL.revokeObjectURL(previewUrl);
+      unlistenUpdate?.();
+      unlistenProgress?.();
     };
   }, []);
+
+  const refreshProviderMasked = async () => {
+    await syncDesktopProviderStatuses();
+    const map = getConfiguredProvidersSnapshot();
+    setProviderMasked(map);
+    setWorkspaceStats((prev) => ({ ...prev, byokConfigured: Object.keys(map).length }));
+    const kr = getDesktopKeyringState();
+    setKeyringWarning(!kr.available ? kr.error : null);
+  };
+
+  const updateBusy = checkingUpdate || downloadingUpdate || installingUpdate;
+
+  const handleThemeAndAccent = async (nextTheme: ThemeMode, nextAccent: string) => {
+    setThemeMode(nextTheme);
+    setAccentColor(nextAccent);
+    const appearance = { theme: nextTheme, accent_color: nextAccent };
+    applyAppearancePreferences(appearance);
+    try {
+      const updated = await updateAppSettings({ appearance });
+      setAppSettings(updated);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleStartupToggle = async (checked: boolean) => {
+    if (updateBusy) return;
+    setStartupBusy(true);
+    setStartupError(null);
+    try {
+      const res = await setStartupEnabled(checked);
+      setStartupEnabledState(res.enabled);
+      setStartupSupported(res.supported);
+      setStartupError(res.error);
+      const updated = await updateAppSettings({ startup: { enabled: res.enabled } });
+      setAppSettings(updated);
+      toast.success(res.enabled ? 'Launch at startup enabled' : 'Launch at startup disabled');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed updating startup registration';
+      setStartupError(msg);
+      toast.error(msg);
+      const actual = await getStartupState();
+      setStartupEnabledState(actual.enabled);
+    } finally {
+      setStartupBusy(false);
+    }
+  };
+
+  const handleAutoCheckUpdatesToggle = async (checked: boolean) => {
+    if (updateBusy) {
+      toast.error('Wait for the current update operation to finish first.');
+      return;
+    }
+    setAutoCheckUpdates(checked);
+    try {
+      const curUpdates = appSettings?.updates ?? {
+        auto_check: checked,
+        last_check: null,
+        dismissed_version: null,
+      };
+      const updated = await updateAppSettings({
+        updates: { ...curUpdates, auto_check: checked },
+      });
+      setAppSettings(updated);
+    } catch {
+      toast.error('Could not save automatic update setting');
+    }
+  };
+
+  const handleCheckUpdatesNow = async () => {
+    if (updateBusy) return;
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const res = await checkForAppUpdate(true);
+      setUpdateCheck(res);
+      if (res.error) setUpdateError(res.error);
+      const latestSettings = await getAppSettings().catch(() => null);
+      if (latestSettings) setAppSettings(latestSettings);
+      if (res.available && res.version) {
+        toast.success(`Update v${res.version} is available`);
+      } else if (res.status === 'up_to_date') {
+        toast.success('You are running the latest version');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not check for updates';
+      setUpdateError(msg);
+      toast.error(msg);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    if (downloadingUpdate || installingUpdate) return;
+    setUpdateError(null);
+    setActiveWorkflowWarning(null);
+    setDownloadingUpdate(true);
+    try {
+      const res = await downloadAppUpdate();
+      setUpdateCheck(res);
+      toast.success(`Update v${res.version} downloaded and verified`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Download failed';
+      setUpdateError(msg);
+      toast.error(msg);
+    } finally {
+      setDownloadingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async (forceStop = false) => {
+    setUpdateError(null);
+    setInstallingUpdate(true);
+    try {
+      await installDownloadedUpdate(forceStop);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Update installation failed';
+      if (msg.startsWith('ACTIVE_WORKFLOWS:')) {
+        const parts = msg.split(':');
+        setActiveWorkflowWarning(
+          parts.slice(2).join(':') ||
+            'Active AI workflows are running. Confirm stopping them to restart and install.',
+        );
+      } else {
+        setUpdateError(msg);
+        toast.error(msg);
+      }
+      setInstallingUpdate(false);
+    }
+  };
+
+  const handleSaveProvider = async (providerId: string) => {
+    const val = (providerInputs[providerId] || '').trim();
+    if (!val) {
+      toast.error('Enter an API key first');
+      return;
+    }
+    setProviderBusy(providerId);
+    try {
+      await saveProviderApiKeyAsync(providerId, val);
+      setProviderInputs((prev) => {
+        const next = { ...prev };
+        delete next[providerId];
+        return next;
+      });
+      await refreshProviderMasked();
+      toast.success('API key saved securely');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to store API key');
+    } finally {
+      setProviderBusy(null);
+    }
+  };
+
+  const handleRemoveProvider = async (providerId: string) => {
+    setProviderBusy(providerId);
+    try {
+      await removeProviderApiKeyAsync(providerId);
+      setProviderTests((prev) => {
+        const next = { ...prev };
+        delete next[providerId];
+        return next;
+      });
+      await refreshProviderMasked();
+      toast.success('API key removed');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to remove API key');
+    } finally {
+      setProviderBusy(null);
+    }
+  };
+
+  const handleTestProvider = async (providerId: string) => {
+    const entered = (providerInputs[providerId] || '').trim();
+    if (!entered && !providerMasked[providerId]) {
+      toast.error('Enter or configure an API key first');
+      return;
+    }
+    setProviderTests((prev) => ({ ...prev, [providerId]: { loading: true } }));
+    try {
+      const result = await verifyApiKey(providerId, entered || undefined);
+      setProviderTests((prev) => ({ ...prev, [providerId]: { loading: false, result } }));
+      if (result.valid) toast.success(result.message || 'Connection verified');
+      else toast.error(result.error || 'Connection verification failed');
+    } catch (err) {
+      setProviderTests((prev) => ({
+        ...prev,
+        [providerId]: {
+          loading: false,
+          result: {
+            valid: false,
+            provider: providerId,
+            error: err instanceof Error ? err.message : 'Verification failed',
+          },
+        },
+      }));
+    }
+  };
 
   const handleFormatChange = (format: '12' | '24') => {
     setClockFormat(format);
@@ -685,6 +1006,83 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 {/* ═══════ GENERAL ═══════ */}
                 {activeSection === 'general' && (
                   <div className="max-w-[640px] space-y-7">
+                    {/* Startup & Updates Group */}
+                    <section>
+                      <h3 className="mb-2.5 text-xs font-medium text-slate-400">
+                        Application &amp; Startup
+                      </h3>
+                      <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.015]">
+                        <div className="px-4 py-3.5">
+                          <div className="flex items-center justify-between gap-4">
+                            <div>
+                              <div className="text-[13px] font-medium text-slate-100">
+                                Launch PrismSpace at startup
+                              </div>
+                              <div className="mt-0.5 text-xs text-slate-400">
+                                Automatically start when you sign in to your computer
+                              </div>
+                            </div>
+                            <AppleSwitch
+                              checked={startupEnabled}
+                              disabled={startupBusy || !startupSupported || updateBusy}
+                              onCheckedChange={(checked) => void handleStartupToggle(checked)}
+                              size="sm"
+                              aria-label="Launch PrismSpace at startup"
+                            />
+                          </div>
+                          {startupError && (
+                            <p className="mt-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200">
+                              {startupError}
+                            </p>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                          <div>
+                            <div className="text-[13px] font-medium text-slate-100">
+                              Automatically check for updates
+                            </div>
+                            <div className="mt-0.5 text-xs text-slate-400">
+                              Periodically check GitHub Releases for signed updates
+                            </div>
+                          </div>
+                          <AppleSwitch
+                            checked={autoCheckUpdates}
+                            disabled={updateBusy}
+                            onCheckedChange={(checked) => void handleAutoCheckUpdatesToggle(checked)}
+                            size="sm"
+                            aria-label="Automatically check for updates"
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                          <div className="text-xs text-slate-400">
+                            Version{' '}
+                            <span className="font-mono font-semibold text-slate-100">
+                              {appMeta?.version || '0.1.0'}
+                            </span>
+                            {appMeta?.installType && (
+                              <span className="ml-2 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 font-mono text-[10.5px] uppercase text-slate-300">
+                                {appMeta.installType}
+                              </span>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={updateBusy}
+                            onClick={() => {
+                              setActiveSection('updates');
+                              void handleCheckUpdatesNow();
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-white/[0.09] cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`size-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                            Check for updates now
+                          </button>
+                        </div>
+                      </div>
+                    </section>
+
                     {/* Greetings & Quotes Group */}
                     <section>
                       <h3 className="mb-2.5 text-xs font-medium text-slate-400">
@@ -979,6 +1377,77 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 {/* ═══════ APPEARANCE ═══════ */}
                 {activeSection === 'appearance' && (
                   <div className="max-w-[660px] space-y-7">
+                    {/* Theme & Accent */}
+                    <section>
+                      <h3 className="mb-2.5 text-xs font-medium text-slate-400">
+                        Theme &amp; Accent
+                      </h3>
+                      <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.015]">
+                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                          <div>
+                            <div className="text-[13px] font-medium text-slate-100">Color theme</div>
+                            <div className="mt-0.5 text-xs text-slate-400">
+                              Match your system appearance or choose Dark / Light
+                            </div>
+                          </div>
+                          <div className="inline-flex rounded-lg border border-white/[0.08] bg-black/40 p-0.5">
+                            {(
+                              [
+                                { id: 'system', label: 'System', icon: Monitor },
+                                { id: 'dark', label: 'Dark', icon: Moon },
+                                { id: 'light', label: 'Light', icon: Sun },
+                              ] as const
+                            ).map((opt) => {
+                              const Icon = opt.icon;
+                              const active = themeMode === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() => void handleThemeAndAccent(opt.id, accentColor)}
+                                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                                    active
+                                      ? 'bg-white/[0.12] text-white'
+                                      : 'text-slate-400 hover:text-slate-200'
+                                  }`}
+                                >
+                                  <Icon className="size-3.5" />
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                          <div>
+                            <div className="text-[13px] font-medium text-slate-100">Accent color</div>
+                            <div className="mt-0.5 text-xs text-slate-400">
+                              Highlights active navigation, switches, and focus borders
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {AVAILABLE_ACCENT_COLORS.map((preset) => {
+                              const active = accentColor.toLowerCase() === preset.value.toLowerCase();
+                              return (
+                                <button
+                                  key={preset.value}
+                                  type="button"
+                                  title={preset.name}
+                                  aria-label={`Set accent ${preset.name}`}
+                                  onClick={() => void handleThemeAndAccent(themeMode, preset.value)}
+                                  className={`size-6 rounded-full border transition-transform hover:scale-110 cursor-pointer ${
+                                    active ? 'border-white ring-2 ring-[#00df81]/60' : 'border-white/20'
+                                  }`}
+                                  style={{ backgroundColor: preset.value }}
+                                />
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+                    </section>
+
                     {/* Wallpaper Selection */}
                     <section>
                       <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
@@ -1152,6 +1621,325 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                         </div>
                       </div>
                     </section>
+                  </div>
+                )}
+
+                {/* ═══════ AI PROVIDERS ═══════ */}
+                {activeSection === 'providers' && (
+                  <div className="max-w-[680px] space-y-5">
+                    {keyringWarning && (
+                      <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+                        {keyringWarning}
+                      </div>
+                    )}
+
+                    <div className="rounded-xl border border-white/[0.07] bg-white/[0.015] divide-y divide-white/[0.06]">
+                      {BYOK_PROVIDERS.map((prov) => {
+                        const masked = providerMasked[prov.id];
+                        const configured = Boolean(masked);
+                        const busy = providerBusy === prov.id;
+                        const testState = providerTests[prov.id];
+
+                        return (
+                          <div key={prov.id} className="space-y-3 p-4">
+                            <div className="flex flex-wrap items-start justify-between gap-3">
+                              <div className="flex items-start gap-3">
+                                <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04]">
+                                  {getProviderIcon(prov.id)}
+                                </div>
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-[13px] font-semibold text-white">
+                                      {prov.name}
+                                    </span>
+                                    {configured ? (
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-[#00df81]/15 px-2 py-0.5 font-mono text-[10.5px] text-[#00df81]">
+                                        <CheckCircle2 className="size-3" />
+                                        {masked}
+                                      </span>
+                                    ) : (
+                                      <span className="rounded-md bg-white/[0.06] px-2 py-0.5 font-mono text-[10.5px] text-slate-400">
+                                        Not configured
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="mt-0.5 text-xs text-slate-400">{prov.description}</p>
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => void openExternalUrl(prov.docUrl)}
+                                className="inline-flex items-center gap-1 text-xs text-[#00df81] hover:underline cursor-pointer"
+                              >
+                                API Keys
+                                <ExternalLink className="size-3" />
+                              </button>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              <div className="relative min-w-[220px] flex-1">
+                                <input
+                                  type={providerVisible[prov.id] ? 'text' : 'password'}
+                                  value={providerInputs[prov.id] || ''}
+                                  onChange={(e) =>
+                                    setProviderInputs((prev) => ({
+                                      ...prev,
+                                      [prov.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder={
+                                    configured
+                                      ? `Replace existing key (${masked})`
+                                      : prov.placeholder
+                                  }
+                                  className="h-9 w-full rounded-lg border border-white/[0.1] bg-black/40 px-3 pr-9 font-mono text-xs text-white placeholder:text-slate-500 focus:border-[#00df81] focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setProviderVisible((prev) => ({
+                                      ...prev,
+                                      [prov.id]: !prev[prov.id],
+                                    }))
+                                  }
+                                  aria-label={providerVisible[prov.id] ? 'Hide key' : 'Show key'}
+                                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                                >
+                                  {providerVisible[prov.id] ? (
+                                    <EyeOff className="size-3.5" />
+                                  ) : (
+                                    <Eye className="size-3.5" />
+                                  )}
+                                </button>
+                              </div>
+
+                              <button
+                                type="button"
+                                disabled={testState?.loading || busy}
+                                onClick={() => void handleTestProvider(prov.id)}
+                                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 text-xs font-medium text-slate-200 hover:bg-white/[0.09] cursor-pointer disabled:opacity-50"
+                              >
+                                {testState?.loading ? (
+                                  <Loader2 className="size-3.5 animate-spin text-[#00df81]" />
+                                ) : (
+                                  <Zap className="size-3.5 text-[#38bdf8]" />
+                                )}
+                                Test connection
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleSaveProvider(prov.id)}
+                                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#00df81] px-3.5 text-xs font-semibold text-[#06190e] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                              >
+                                <Check className="size-3.5" />
+                                {configured ? 'Replace' : 'Add'}
+                              </button>
+
+                              {configured && (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => void handleRemoveProvider(prov.id)}
+                                  className="inline-flex h-9 items-center gap-1 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 text-xs text-rose-300 hover:bg-rose-500/20 cursor-pointer disabled:opacity-50"
+                                >
+                                  <Trash2 className="size-3.5" />
+                                  Remove
+                                </button>
+                              )}
+                            </div>
+
+                            {testState?.result && (
+                              <p
+                                className={`text-xs ${
+                                  testState.result.valid ? 'text-[#00df81]' : 'text-rose-300'
+                                }`}
+                              >
+                                {testState.result.valid
+                                  ? testState.result.message
+                                  : testState.result.error}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* ═══════ UPDATES ═══════ */}
+                {activeSection === 'updates' && (
+                  <div className="max-w-[640px] space-y-6">
+                    <section className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.015]">
+                      <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                        <div>
+                          <div className="text-[13px] font-medium text-slate-100">
+                            Automatically check for updates
+                          </div>
+                          <div className="mt-0.5 text-xs text-slate-400">
+                            Checks GitHub Releases every 24 hours without automatically installing
+                          </div>
+                        </div>
+                        <AppleSwitch
+                          checked={autoCheckUpdates}
+                          disabled={updateBusy}
+                          onCheckedChange={(checked) => void handleAutoCheckUpdatesToggle(checked)}
+                          size="sm"
+                          aria-label="Automatically check for updates"
+                        />
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+                        <div className="space-y-0.5">
+                          <div className="text-[13px] font-medium text-slate-100">
+                            Installed Version: <span className="font-mono">{appMeta?.version || '0.1.0'}</span>
+                          </div>
+                          <div className="text-xs text-slate-400">
+                            Package: <span className="font-mono uppercase">{appMeta?.installType || 'web'}</span>
+                            {appSettings?.updates.last_check && (
+                              <span>
+                                {' '}
+                                · Last checked {new Date(appSettings.updates.last_check).toLocaleString()}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={updateBusy}
+                          onClick={() => void handleCheckUpdatesNow()}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-[#00df81] px-3.5 py-2 text-xs font-semibold text-[#06190e] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`size-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
+                          {checkingUpdate ? 'Checking…' : 'Check for Updates Now'}
+                        </button>
+                      </div>
+                    </section>
+
+                    {updateError && (
+                      <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-200 space-y-2">
+                        <p>{updateError}</p>
+                        <button
+                          type="button"
+                          onClick={() => void openExternalUrl(updateCheck?.releaseUrl || appMeta?.releasesUrl || 'https://github.com/Prismaibrowser/prismspace-pc/releases')}
+                          className="inline-flex items-center gap-1 text-[#00df81] hover:underline cursor-pointer"
+                        >
+                          Open GitHub Releases
+                          <ExternalLink className="size-3" />
+                        </button>
+                      </div>
+                    )}
+
+                    {updateCheck?.status === 'up_to_date' && !updateError && (
+                      <div className="flex items-center gap-2.5 rounded-xl border border-[#00df81]/25 bg-[#00df81]/10 px-4 py-3 text-xs text-[#00df81]">
+                        <CheckCircle2 className="size-4 shrink-0" />
+                        <span>PrismSpace {updateCheck.currentVersion} is up to date.</span>
+                      </div>
+                    )}
+
+                    {updateCheck?.available && updateCheck.version && (
+                      <section className="space-y-4 rounded-xl border border-white/[0.1] bg-white/[0.025] p-5">
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div>
+                            <div className="text-sm font-semibold text-white">
+                              PrismSpace {updateCheck.version} Available
+                            </div>
+                            <div className="mt-0.5 text-xs text-slate-400">
+                              {updateCheck.date
+                                ? `Published ${new Date(updateCheck.date).toLocaleDateString()}`
+                                : 'Signed GitHub Release'}
+                              {updateCheck.target ? ` · Target ${updateCheck.target}` : ''}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => void openExternalUrl(updateCheck.releaseUrl)}
+                            className="inline-flex items-center gap-1 text-xs text-[#00df81] hover:underline cursor-pointer"
+                          >
+                            GitHub Release
+                            <ExternalLink className="size-3" />
+                          </button>
+                        </div>
+
+                        <div className="max-h-48 overflow-y-auto rounded-lg border border-white/[0.07] bg-black/35 p-3 text-xs leading-relaxed text-slate-300 whitespace-pre-wrap">
+                          {updateCheck.body?.trim() || 'No release notes provided.'}
+                        </div>
+
+                        {(downloadingUpdate || updateProgress?.phase === 'downloading' || updateProgress?.phase === 'verifying' || updateProgress?.phase === 'installing') && (
+                          <div className="space-y-1.5">
+                            <div className="flex justify-between text-xs text-slate-300">
+                              <span>
+                                {updateProgress?.phase === 'verifying'
+                                  ? 'Verifying signature…'
+                                  : updateProgress?.phase === 'installing'
+                                  ? 'Installing update…'
+                                  : 'Downloading update…'}
+                              </span>
+                              <span className="font-mono tabular-nums">
+                                {updateProgress?.percent != null ? `${updateProgress.percent}%` : ''}
+                              </span>
+                            </div>
+                            <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                              <div
+                                className="h-full rounded-full bg-[#00df81] transition-all duration-150"
+                                style={{ width: `${updateProgress?.percent ?? 15}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {activeWorkflowWarning && (
+                          <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
+                            <div className="flex items-start gap-2">
+                              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+                              <span>{activeWorkflowWarning}</span>
+                            </div>
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setActiveWorkflowWarning(null)}
+                                className="rounded-md bg-white/[0.08] px-2.5 py-1 text-xs text-white cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleInstallUpdate(true)}
+                                className="rounded-md bg-amber-400 px-3 py-1 text-xs font-semibold text-black cursor-pointer"
+                              >
+                                Stop Workflows &amp; Install
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          {!updateCheck.downloaded ? (
+                            <button
+                              type="button"
+                              disabled={downloadingUpdate || installingUpdate}
+                              onClick={() => void handleDownloadUpdate()}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#00df81] px-4 py-2 text-xs font-semibold text-[#06190e] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                            >
+                              <Download className="size-3.5" />
+                              {downloadingUpdate ? 'Downloading…' : 'Download Update'}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={installingUpdate}
+                              onClick={() => void handleInstallUpdate(false)}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#00df81] px-4 py-2 text-xs font-semibold text-[#06190e] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="size-3.5" />
+                              {installingUpdate ? 'Installing & Restarting…' : 'Restart to Update'}
+                            </button>
+                          )}
+                        </div>
+                      </section>
+                    )}
                   </div>
                 )}
 

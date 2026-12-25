@@ -35,13 +35,15 @@ import { cn } from '@/lib/utils';
 import {
   BYOK_PROVIDERS,
   type ByokProviderId,
-  getAllStoredApiKeys,
-  setStoredApiKey,
-  removeStoredApiKey,
-  maskApiKey,
+  getConfiguredProvidersSnapshot,
+  getDesktopKeyringState,
+  syncDesktopProviderStatuses,
+  saveProviderApiKeyAsync,
+  removeProviderApiKeyAsync,
   verifyApiKey,
   type KeyVerificationResult,
 } from '@/lib/byok-storage';
+import { openExternalUrl } from '@/lib/desktop-settings';
 import {
   NVIDIA_ICON,
   GROQ_ICON,
@@ -90,19 +92,18 @@ export function ByokModal({ isOpen, onClose, defaultProvider, initialProvider }:
     Record<string, { loading: boolean; result?: KeyVerificationResult }>
   >({});
 
+  const [keyringWarning, setKeyringWarning] = useState<string | null>(null);
+
   const loadKeys = () => {
-    const stored = getAllStoredApiKeys();
-    setKeys(stored);
-    const initialInputs: Record<string, string> = {};
-    for (const [p, val] of Object.entries(stored)) {
-      initialInputs[p] = val;
-    }
-    setInputs(initialInputs);
+    setKeys(getConfiguredProvidersSnapshot());
+    const kr = getDesktopKeyringState();
+    setKeyringWarning(!kr.available ? kr.error : null);
   };
 
   useEffect(() => {
     if (isOpen) {
       loadKeys();
+      void syncDesktopProviderStatuses().then(loadKeys);
       if (defaultProvider) {
         setActiveTab(defaultProvider);
       }
@@ -124,36 +125,49 @@ export function ByokModal({ isOpen, onClose, defaultProvider, initialProvider }:
   const currentProvider = BYOK_PROVIDERS.find((p) => p.id === activeTab) || BYOK_PROVIDERS[0];
   const configuredCount = Object.keys(keys).filter((k) => Boolean(keys[k]?.trim())).length;
 
-  const handleSaveKey = (providerId: string) => {
+  const handleSaveKey = async (providerId: string) => {
     const val = (inputs[providerId] || '').trim();
     if (!val) {
       toast.error('Please enter an API key');
       return;
     }
-    setStoredApiKey(providerId, val);
-    loadKeys();
-    toast.success(`${currentProvider.name} key saved`);
+    try {
+      await saveProviderApiKeyAsync(providerId, val);
+      setInputs((prev) => {
+        const next = { ...prev };
+        delete next[providerId];
+        return next;
+      });
+      loadKeys();
+      toast.success(`${currentProvider.name} key saved securely`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : `Could not save ${currentProvider.name} key`);
+    }
   };
 
-  const handleRemoveKey = (providerId: string) => {
-    removeStoredApiKey(providerId);
-    setInputs((prev) => {
-      const next = { ...prev };
-      delete next[providerId];
-      return next;
-    });
-    setTestStates((prev) => {
-      const next = { ...prev };
-      delete next[providerId];
-      return next;
-    });
-    loadKeys();
-    toast.success(`${currentProvider.name} key removed`);
+  const handleRemoveKey = async (providerId: string) => {
+    try {
+      await removeProviderApiKeyAsync(providerId);
+      setInputs((prev) => {
+        const next = { ...prev };
+        delete next[providerId];
+        return next;
+      });
+      setTestStates((prev) => {
+        const next = { ...prev };
+        delete next[providerId];
+        return next;
+      });
+      loadKeys();
+      toast.success(`${currentProvider.name} key removed`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : `Could not remove ${currentProvider.name} key`);
+    }
   };
 
   const handleTestKey = async (providerId: string) => {
-    const val = (inputs[providerId] || keys[providerId] || '').trim();
-    if (!val) {
+    const entered = (inputs[providerId] || '').trim();
+    if (!entered && !keys[providerId]) {
       toast.error(`Please enter a ${currentProvider.name} API key to test`);
       return;
     }
@@ -164,7 +178,7 @@ export function ByokModal({ isOpen, onClose, defaultProvider, initialProvider }:
     }));
 
     try {
-      const result = await verifyApiKey(providerId, val);
+      const result = await verifyApiKey(providerId, entered || undefined);
       setTestStates((prev) => ({
         ...prev,
         [providerId]: { loading: false, result },
@@ -256,7 +270,9 @@ export function ByokModal({ isOpen, onClose, defaultProvider, initialProvider }:
             <div className="flex items-center gap-2.5 px-4 sm:px-5 py-2.5 bg-black/40 border-b border-white/[0.06] text-xs text-slate-300">
               <ShieldCheck className="size-3.5 text-[#00df81] flex-shrink-0" />
               <span>
-                Your keys are stored securely in your browser&apos;s local storage and passed directly for autonomous agent runs.
+                {keyringWarning
+                  ? keyringWarning
+                  : 'API keys are stored in OS credential storage and never kept in plaintext in browser storage or SQLite.'}
               </span>
             </div>
 
@@ -315,15 +331,14 @@ export function ByokModal({ isOpen, onClose, defaultProvider, initialProvider }:
                   <p className="mt-1 text-xs text-white/60 leading-relaxed">{currentProvider.description}</p>
                 </div>
 
-                <a
-                  href={currentProvider.docUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-[11px] font-mono text-[#00df81] hover:underline flex-shrink-0"
+                <button
+                  type="button"
+                  onClick={() => void openExternalUrl(currentProvider.docUrl)}
+                  className="inline-flex items-center gap-1 text-[11px] font-mono text-[#00df81] hover:underline flex-shrink-0 cursor-pointer"
                 >
                   <span>Get API Key</span>
                   <ExternalLink className="size-3" />
-                </a>
+                </button>
               </div>
 
               {/* Key Input Section */}
@@ -334,7 +349,7 @@ export function ByokModal({ isOpen, onClose, defaultProvider, initialProvider }:
                   </label>
                   {keys[currentProvider.id] && (
                     <span className="text-[11px] font-mono text-white/40">
-                      Active: {maskApiKey(keys[currentProvider.id])}
+                      Active: {keys[currentProvider.id]}
                     </span>
                   )}
                 </div>
