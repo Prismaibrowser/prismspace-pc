@@ -170,9 +170,9 @@ const navItems: {
 }[] = [
   { id: 'general', label: 'General', description: 'Startup, updates, greetings, and local storage', icon: SlidersHorizontal },
   { id: 'appearance', label: 'Appearance', description: 'Theme, accent color, wallpaper, and opacity', icon: Palette },
-  { id: 'providers', label: 'Cloud AI (BYOK)', description: 'Cloud provider API keys stored in OS credential manager', icon: KeyRound },
-  { id: 'ollama', label: 'Local AI (Ollama)', description: 'Local Ollama endpoint, model discovery & pulls (No API key)', icon: Cpu },
-  { id: 'voice', label: 'Voice & Prism', description: 'Prism wake word, floating overlay, and local sherpa-onnx speech', icon: Mic },
+  { id: 'providers', label: 'Cloud AI (BYOK)', description: 'Connect your AI provider API keys securely', icon: KeyRound },
+  { id: 'ollama', label: 'Local AI (Ollama)', description: 'Connect local models downloaded via Ollama', icon: Cpu },
+  { id: 'voice', label: 'Voice & Prism', description: 'Prism wake word, floating overlay, and local voice', icon: Mic },
   { id: 'decision', label: 'Decision Engine', description: 'Typed pre-execution optimization & optional local LAYA backend', icon: Zap },
   { id: 'updates', label: 'Updates', description: 'Signed GitHub Releases and version management', icon: Download },
   { id: 'clock', label: 'Clock', description: 'Time format, color, and display typeface', icon: ClockIcon },
@@ -1090,7 +1090,7 @@ export function SettingsModal({
                               Run in background (System Tray)
                             </div>
                             <div className="mt-0.5 text-xs text-slate-400">
-                              Keep PrismSpace active in the system tray when closed so “Prism” wake-word and global shortcuts remain ready. Quitting from the tray stops all listeners.
+                              Keep PrismSpace in the tray for wake words and shortcuts.
                             </div>
                           </div>
                           <AppleSwitch
@@ -1127,8 +1127,8 @@ export function SettingsModal({
                               {appMeta?.version || '0.1.0'}
                             </span>
                             {appMeta?.installType && (
-                              <span className="ml-2 rounded-md border border-white/[0.08] bg-white/[0.04] px-2 py-0.5 font-mono text-[10.5px] uppercase text-slate-300">
-                                {appMeta.installType}
+                              <span className="ml-2 font-mono text-[11px] uppercase text-slate-500">
+                                · {appMeta.installType}
                               </span>
                             )}
                           </div>

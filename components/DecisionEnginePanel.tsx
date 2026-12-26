@@ -181,11 +181,11 @@ export function DecisionEngineSettingsPanel({
             <span className="text-[13px] font-semibold text-white">Typed Decision Engine &amp; Optional LAYA</span>
           </div>
           <p className="mt-0.5 text-[11.5px] text-slate-400">
-            Determines task category, worker count, and fast-paths cleanly before launching workers or LLM calls. LAYA is optional and disabled by default.
+            Routes tasks and worker counts before calling an LLM.
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <span className={cn('rounded-md border px-2 py-0.5 font-mono text-[10.5px]', layaMeta.tone)}>
+          <span className="font-mono text-[11px] text-slate-400">
             LAYA: {layaMeta.label}
           </span>
           <button
@@ -205,7 +205,7 @@ export function DecisionEngineSettingsPanel({
           <div>
             <div className="text-[13px] font-medium text-slate-100">Enable typed decision optimization</div>
             <div className="mt-0.5 text-xs text-slate-400">
-              Uses lightweight deterministic rules and optional LAYA before falling back to the standard router.
+              Use fast rules before calling the full router.
             </div>
           </div>
           <AppleSwitch
@@ -221,7 +221,7 @@ export function DecisionEngineSettingsPanel({
           <div>
             <div className="text-[13px] font-medium text-slate-100">Decision result caching</div>
             <div className="mt-0.5 text-xs text-slate-400">
-              Reuse validated decisions for identical prompts when settings match.
+              Reuse decisions for identical prompts.
             </div>
           </div>
           <AppleSwitch
@@ -237,7 +237,7 @@ export function DecisionEngineSettingsPanel({
           <div>
             <div className="text-[13px] font-medium text-slate-100">Enable optional local LAYA backend</div>
             <div className="mt-0.5 text-xs text-slate-400">
-              Requires separate installation of <code className="font-mono text-slate-300">laya==0.6.0</code> and a local checkpoint directory. Never uses cloud LLMs as substitute.
+              Optional local <code className="font-mono text-slate-300">laya==0.6.0</code> checkpoint runtime.
             </div>
           </div>
           <AppleSwitch
@@ -331,7 +331,7 @@ export function DecisionEngineSettingsPanel({
       <div className="flex items-start gap-2 rounded-xl border border-white/[0.06] bg-white/[0.015] px-3.5 py-2.5 text-[11px] text-slate-400">
         <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-[#00df81]" />
         <span>
-          Authoritative safety checks, tool approvals, retry limits, and explicit manual worker counts always remain active regardless of optimization settings.
+          Manual worker counts and approval gates always apply.
         </span>
       </div>
     </div>

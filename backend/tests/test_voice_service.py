@@ -169,7 +169,7 @@ class VoiceServiceTests(unittest.TestCase):
                     return SimpleNamespace(samples=np.full(2205, 0.25, dtype=np.float32), sample_rate=22050)
 
             fake_sherpa = SimpleNamespace(
-                __version__="2.0.4",
+                __version__="1.13.8",
                 OnlineRecognizer=SimpleNamespace(from_transducer=lambda **kw: FakeRecognizer()),
                 OfflineRecognizer=SimpleNamespace(from_whisper=lambda **kw: FakeRecognizer()),
                 OfflineTts=FakeTts,
@@ -207,6 +207,31 @@ class VoiceServiceTests(unittest.TestCase):
             after_files = sorted(str(p) for p in tmp_path.rglob("*"))
             # Confirm zero recordings, transcripts, or generated WAV files were written to disk
             self.assertEqual(before_files, after_files)
+
+    def test_empty_tts_reports_sherpa_v2_phonemizer_removal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _seed_fake_voice_models(pathlib.Path(tmp))
+
+            class EmptyTts:
+                def __init__(self, config) -> None:
+                    self.config = config
+
+                def generate(self, text: str, sid: int = 0, speed: float = 1.0):
+                    return SimpleNamespace(samples=[], sample_rate=22050)
+
+            for version, expected_code in (("2.0.4", "tts_phonemizer_unavailable"), ("1.13.8", "tts_empty")):
+                voice_service._tts_cache.clear()
+                fake_sherpa = SimpleNamespace(
+                    __version__=version,
+                    OfflineTts=EmptyTts,
+                    OfflineTtsConfig=lambda **kw: SimpleNamespace(validate=lambda: True, **kw),
+                    OfflineTtsModelConfig=lambda **kw: SimpleNamespace(**kw),
+                    OfflineTtsVitsModelConfig=lambda **kw: SimpleNamespace(**kw),
+                )
+                with patch.object(voice_service, "_import_sherpa_onnx", return_value=fake_sherpa):
+                    with self.assertRaises(voice_service.VoiceError) as ctx:
+                        voice_service.synthesize_speech_wav("Hello", voice="kristin", custom_dir=tmp)
+                    self.assertEqual(ctx.exception.code, expected_code)
 
 
 if __name__ == "__main__":

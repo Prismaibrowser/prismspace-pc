@@ -20,6 +20,7 @@ import asyncio
 import contextvars
 import glob
 import hmac
+import httpx
 import json
 import os
 import pathlib
@@ -4315,12 +4316,16 @@ async def verify_byok_key(request: Request):
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             response = await client.get(url, headers=headers, params=params)
-        data = response.json() if response.content else {}
-    except Exception:
+    except httpx.HTTPError:
         return JSONResponse(
             {"valid": False, "provider": provider_name, "error": "Network error while verifying the provider key."},
             status_code=502,
         )
+
+    try:
+        data = response.json() if response.content else {}
+    except ValueError:
+        data = {}
 
     if not response.is_success:
         if provider_name == "openrouter" and not (data.get("error") or {}).get("message"):

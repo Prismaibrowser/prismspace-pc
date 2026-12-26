@@ -955,6 +955,13 @@ def _get_or_load_tts(voice: Optional[str], models_dir: Path) -> tuple[Any, TtsVo
     return tts, spec
 
 
+def _version_at_least(version_str: Optional[str], minimum: tuple[int, ...]) -> bool:
+    parts = [int(p) for p in re.findall(r"\d+", str(version_str or ""))[: len(minimum)]]
+    while len(parts) < len(minimum):
+        parts.append(0)
+    return tuple(parts) >= minimum
+
+
 def synthesize_speech_wav(
     text: str,
     *,
@@ -970,7 +977,17 @@ def synthesize_speech_wav(
     models_dir = resolve_voice_models_dir(custom_dir)
     tts, spec = _get_or_load_tts(voice, models_dir)
     audio = tts.generate(spoken, sid=0, speed=clamped_speed)
-    wav_bytes = encode_wav_mono_pcm16(audio.samples, int(audio.sample_rate))
+    samples = getattr(audio, "samples", None)
+    if samples is None or len(samples) == 0:
+        sherpa_onnx = _import_sherpa_onnx()
+        version = getattr(sherpa_onnx, "__version__", "")
+        if _version_at_least(version, (2, 0)):
+            raise VoiceError(
+                f"sherpa-onnx {version} removed built-in espeak-ng phonemization needed by Piper VITS voices ({spec.name}). "
+                "Install sherpa-onnx>=1.12.0,<2.0.0.",
+                code="tts_phonemizer_unavailable",
+            )
+    wav_bytes = encode_wav_mono_pcm16(samples, int(audio.sample_rate))
     return wav_bytes, spec
 
 

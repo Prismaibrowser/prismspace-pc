@@ -4,20 +4,23 @@
  */
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import toast from 'react-hot-toast';
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   FlaskConical,
   GitCompare,
   Play,
   RefreshCw,
   ShieldAlert,
-  ShieldCheck,
   Sparkles,
+  ThumbsUp,
   XCircle,
 } from 'lucide-react';
 import {
@@ -33,25 +36,430 @@ import {
   type OrpoDashboardData,
   type OrpoReplayReport,
   type OrpoRunTraceDetail,
+  type OrpoTracedRunSummary,
 } from '@/lib/agent-swarm-client';
 import {
   deriveDashboardViewStatus,
-  formatOptionalMetric,
   getLifecycleBadgeMeta,
 } from '@/lib/orpo-ui-state';
 import { cn } from '@/lib/utils';
 
-const TONE_CLASSES: Record<string, string> = {
-  neutral: 'border-white/15 bg-white/[0.06] text-white/75',
-  amber: 'border-amber-400/35 bg-amber-400/15 text-amber-200',
-  blue: 'border-sky-400/35 bg-sky-400/15 text-sky-200',
-  red: 'border-red-400/35 bg-red-400/15 text-red-200',
-  emerald: 'border-emerald-400/35 bg-emerald-400/15 text-emerald-200',
-};
-
 interface OrpoLoopPanelProps {
   initialRunId?: string | null;
   backendOnline: boolean | null;
+}
+
+const FRIENDLY_STAGE: Record<
+  string,
+  { title: string; subtitle: string; dot: string }
+> = {
+  insufficient_data: {
+    title: 'Getting Started',
+    subtitle: 'Run a few agent tasks and rate answers with 👍 / 👎 to track quality and learn improvements.',
+    dot: 'bg-slate-400',
+  },
+  collecting_data: {
+    title: 'Collecting Feedback',
+    subtitle: 'Runs are being recorded. Add at least 2 rated examples before testing new improvements.',
+    dot: 'bg-sky-400',
+  },
+  ready_to_evaluate: {
+    title: 'Ready to Test Improvements',
+    subtitle: 'You have enough feedback to safely test improvements on past tasks.',
+    dot: 'bg-[#00df81]',
+  },
+  training: {
+    title: 'Validating Learning Data',
+    subtitle: 'Checking your saved examples and running validation checks.',
+    dot: 'bg-sky-400 animate-pulse',
+  },
+  evaluation_failed: {
+    title: 'Last Test Did Not Improve Scores',
+    subtitle: 'The suggested change did not beat the current behavior, so nothing was changed.',
+    dot: 'bg-amber-400',
+  },
+  candidate_available: {
+    title: 'Improvement Ready for Review',
+    subtitle: 'A tested improvement passed safety checks and is waiting for your approval.',
+    dot: 'bg-[#00df81]',
+  },
+  promoted: {
+    title: 'Improvement Active',
+    subtitle: 'Your approved improvement rules are helping guide new agent runs.',
+    dot: 'bg-[#00df81]',
+  },
+};
+
+const FRIENDLY_TOOL_NAMES: Record<string, string> = {
+  browser_navigate: 'Opened webpage',
+  browser_extract: 'Read page content',
+  browser_click: 'Clicked element',
+  browser_type: 'Typed into page',
+  browser_scroll: 'Scrolled page',
+  browser_screenshot: 'Captured screenshot',
+  write_file: 'Saved file',
+  read_file: 'Read file',
+  run_command: 'Ran command',
+  search_web: 'Searched web',
+};
+
+function formatDurationHuman(ms: number | null | undefined): string {
+  if (typeof ms !== 'number' || Number.isNaN(ms)) return '';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  return `${(ms / 1000).toFixed(ms >= 10_000 ? 0 : 1)}s`;
+}
+
+function formatScorePct(score: number | null | undefined): string {
+  if (typeof score !== 'number' || Number.isNaN(score)) return 'Unscored';
+  return `${Math.round(Math.max(0, Math.min(1, score)) * 100)}%`;
+}
+
+function formatFriendlyEvent(eventType: string, toolName?: string | null): string {
+  if (toolName && FRIENDLY_TOOL_NAMES[toolName]) {
+    return eventType === 'tool_call'
+      ? `${FRIENDLY_TOOL_NAMES[toolName]}…`
+      : FRIENDLY_TOOL_NAMES[toolName];
+  }
+  switch (eventType) {
+    case 'run_start':
+      return 'Started task';
+    case 'run_end':
+      return 'Finished task';
+    case 'tool_call':
+      return toolName ? `Running ${toolName}` : 'Using tool';
+    case 'tool_result':
+      return toolName ? `Finished ${toolName}` : 'Tool finished';
+    case 'error':
+      return 'Hit an issue';
+    case 'retry':
+      return 'Retrying step';
+    default:
+      return eventType.replace(/_/g, ' ');
+  }
+}
+
+function formatStepPreview(
+  errorText?: string | null,
+  outputSummary?: string | null,
+  inputSummary?: string | null,
+): string {
+  const raw = (errorText || outputSummary || inputSummary || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('{') && raw.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (typeof parsed.url === 'string') return parsed.url;
+      if (typeof parsed.selector === 'string') return `Target: ${parsed.selector}`;
+      if (typeof parsed.path === 'string') return parsed.path;
+      const firstVal = Object.values(parsed).find((v) => typeof v === 'string');
+      if (typeof firstVal === 'string') return firstVal;
+    } catch {
+      // fall through to cleaned string
+    }
+  }
+  return raw;
+}
+
+function formatFriendlyBlocker(rawError: string | null | undefined): string | null {
+  if (!rawError) return null;
+  if (/insufficient training pairs/i.test(rawError)) {
+    return 'Need at least 2 rated comparisons (👍 / 👎 on finished runs) before checking training readiness.';
+  }
+  return rawError;
+}
+
+function QualityHistoryChart({
+  runs,
+  selectedRunId,
+  onSelectRun,
+}: {
+  runs: OrpoTracedRunSummary[];
+  selectedRunId: string | null;
+  onSelectRun: (runId: string) => void;
+}) {
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+
+  const ordered = useMemo(() => [...runs].slice(0, 12).reverse(), [runs]);
+  const evaluated = ordered.filter((r) => typeof r.latest_evaluation?.score === 'number');
+
+  const avgScore = useMemo(() => {
+    if (evaluated.length === 0) return null;
+    const total = evaluated.reduce((acc, r) => acc + (r.latest_evaluation?.score ?? 0), 0);
+    return total / evaluated.length;
+  }, [evaluated]);
+
+  const activeHover = ordered.find((r) => r.run_id === hoveredId) || null;
+
+  return (
+    <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-4">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <div className="flex items-center gap-2">
+            <BarChart3 className="size-4 text-[#00df81]" />
+            <h4 className="text-xs font-semibold text-white">Task Quality Over Recent Runs</h4>
+          </div>
+          <p className="mt-0.5 text-[11px] text-slate-400">
+            Score from 0% to 100% for each task run. Click any bar to inspect its steps.
+          </p>
+        </div>
+
+        <div className="text-right">
+          <div className="text-[11px] text-slate-400">Average Score</div>
+          <div className="font-mono text-sm font-semibold text-white tabular-nums">
+            {avgScore !== null ? `${Math.round(avgScore * 100)}%` : 'No scores yet'}
+          </div>
+        </div>
+      </div>
+
+      {ordered.length === 0 ? (
+        <div className="mt-4 flex h-32 items-center justify-center rounded-lg border border-dashed border-white/[0.08] text-xs text-slate-400">
+          Run a task in Agent Swarm to see quality scores here.
+        </div>
+      ) : (
+        <div className="mt-4">
+          <div className="relative flex h-36 items-end gap-2 rounded-lg border border-white/[0.06] bg-[#070a0f]/70 px-3 pt-6 pb-7">
+            {/* Horizontal 50% & 100% guide lines */}
+            <div className="pointer-events-none absolute inset-x-3 top-6 border-t border-dashed border-white/[0.07]">
+              <span className=" -top-3.5 right-0 absolute font-mono text-[9.5px] text-slate-500">
+                100%
+              </span>
+            </div>
+            <div className="pointer-events-none absolute inset-x-3 top-1/2 border-t border-dashed border-white/[0.06]">
+              <span className="-top-3.5 right-0 absolute font-mono text-[9.5px] text-slate-500">
+                50%
+              </span>
+            </div>
+
+            {ordered.map((run, idx) => {
+              const ev = run.latest_evaluation;
+              const hasScore = typeof ev?.score === 'number' && !Number.isNaN(ev.score);
+              const pct = hasScore
+                ? Math.max(8, Math.round((ev!.score as number) * 100))
+                : 14;
+              const isSelected = run.run_id === selectedRunId;
+              const passed = ev?.passed;
+
+              return (
+                <button
+                  key={run.run_id}
+                  type="button"
+                  onClick={() => onSelectRun(run.run_id)}
+                  onMouseEnter={() => setHoveredId(run.run_id)}
+                  onMouseLeave={() => setHoveredId(null)}
+                  className="group relative flex h-full flex-1 flex-col items-center justify-end cursor-pointer focus:outline-none"
+                  aria-label={`${run.objective || `Run ${idx + 1}`}: ${formatScorePct(ev?.score)}`}
+                >
+                  <span className="mb-1 font-mono text-[9.5px] text-slate-300 opacity-0 transition-opacity group-hover:opacity-100 tabular-nums">
+                    {hasScore ? `${Math.round((ev!.score as number) * 100)}%` : '—'}
+                  </span>
+                  <div
+                    className={cn(
+                      'w-full max-w-[36px] rounded-t-md transition-all',
+                      hasScore
+                        ? passed
+                          ? 'bg-[#00df81]/80 group-hover:bg-[#00df81]'
+                          : 'bg-rose-400/80 group-hover:bg-rose-400'
+                        : 'border border-dashed border-slate-500/50 bg-white/[0.04] group-hover:bg-white/[0.08]',
+                      isSelected && 'ring-2 ring-white/70 ring-offset-1 ring-offset-[#070a0f]',
+                    )}
+                    style={{ height: `${pct}%` }}
+                  />
+                  <span className="absolute -bottom-5 font-mono text-[9.5px] text-slate-500">
+                    #{idx + 1}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+            <div className="flex items-center gap-4">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-sm bg-[#00df81]" />
+                Passed
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-sm bg-rose-400" />
+                Needs work
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="size-2 rounded-sm border border-dashed border-slate-400" />
+                Not checked yet
+              </span>
+            </div>
+
+            {activeHover && (
+              <span className="truncate font-medium text-slate-200 max-w-[280px]">
+                {activeHover.objective || activeHover.run_id} ·{' '}
+                {formatScorePct(activeHover.latest_evaluation?.score)}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function LearningReadinessChart({
+  splits,
+}: {
+  splits: OrpoDashboardData['lifecycle']['splits'];
+}) {
+  const validTotal = splits.train + splits.validation + splits.holdout;
+  const totalWithInvalid = validTotal + splits.invalid_excluded;
+  const segments = [
+    { key: 'train', label: 'Learning examples', value: splits.train, color: '#00df81' },
+    { key: 'validation', label: 'Practice check', value: splits.validation, color: '#38bdf8' },
+    { key: 'holdout', label: 'Final test', value: splits.holdout, color: '#fbbf24' },
+    { key: 'invalid', label: 'Skipped', value: splits.invalid_excluded, color: '#64748b' },
+  ];
+
+  const goalPairs = 2;
+  const goalPct = Math.min(100, Math.round((validTotal / goalPairs) * 100));
+
+  return (
+    <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-4 flex flex-col justify-between">
+      <div>
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <ThumbsUp className="size-4 text-[#00df81]" />
+              <h4 className="text-xs font-semibold text-white">Learning Examples Progress</h4>
+            </div>
+            <p className="mt-0.5 text-[11px] text-slate-400">
+              Rate answers 👍 or 👎 in Runs so PrismSpace learns what works best.
+            </p>
+          </div>
+          <span className="font-mono text-xs font-semibold text-white tabular-nums">
+            {validTotal} / {goalPairs}+ pairs
+          </span>
+        </div>
+
+        {/* Readiness Progress Bar */}
+        <div className="mt-4">
+          <div className="mb-1.5 flex items-center justify-between text-[11px] text-slate-400">
+            <span>Ready to test improvements</span>
+            <span className="font-mono text-slate-200 tabular-nums">{goalPct}%</span>
+          </div>
+          <div className="h-2.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+            {totalWithInvalid > 0 ? (
+              <div className="flex h-full w-full">
+                {segments.map((seg) => {
+                  if (seg.value <= 0) return null;
+                  const width = (seg.value / Math.max(goalPairs, totalWithInvalid)) * 100;
+                  return (
+                    <div
+                      key={seg.key}
+                      style={{ width: `${width}%`, backgroundColor: seg.color }}
+                      className="h-full transition-all"
+                      title={`${seg.label}: ${seg.value}`}
+                    />
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="h-full w-0 bg-[#00df81]" />
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Simple Breakdown Grid */}
+      <div className="mt-4 grid grid-cols-2 gap-2 text-[11px]">
+        {segments.map((seg) => (
+          <div
+            key={seg.key}
+            className="flex items-center justify-between rounded-lg border border-white/[0.06] bg-black/25 px-2.5 py-1.5"
+          >
+            <span className="flex items-center gap-1.5 text-slate-300">
+              <span
+                className="size-2 rounded-full shrink-0"
+                style={{ backgroundColor: seg.color }}
+              />
+              {seg.label}
+            </span>
+            <span className="font-mono font-semibold text-white tabular-nums">
+              {seg.value}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function BeforeAfterComparisonBars({
+  baseline,
+  candidate,
+  regressionPass,
+  holdoutWin,
+}: {
+  baseline: number | null | undefined;
+  candidate: number | null | undefined;
+  regressionPass: number | null | undefined;
+  holdoutWin: number | null | undefined;
+}) {
+  const basePct = typeof baseline === 'number' ? Math.round(baseline * 100) : 0;
+  const candPct = typeof candidate === 'number' ? Math.round(candidate * 100) : 0;
+  const improved = candPct >= basePct;
+
+  return (
+    <div className="mt-3 grid grid-cols-1 gap-3 rounded-lg border border-white/[0.06] bg-black/25 p-3 sm:grid-cols-2">
+      <div className="space-y-2">
+        <div className="flex items-center justify-between text-[11px]">
+          <span className="text-slate-400">Before (Current)</span>
+          <span className="font-mono font-semibold text-slate-200 tabular-nums">{basePct}%</span>
+        </div>
+        <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
+          <div
+            className="h-full rounded-full bg-slate-400 transition-all"
+            style={{ width: `${Math.max(4, basePct)}%` }}
+          />
+        </div>
+
+        <div className="flex items-center justify-between text-[11px] pt-1">
+          <span className="text-slate-300">After (Tested Update)</span>
+          <span
+            className={cn(
+              'font-mono font-semibold tabular-nums',
+              improved ? 'text-[#00df81]' : 'text-rose-300',
+            )}
+          >
+            {candPct}%
+          </span>
+        </div>
+        <div className="h-2 w-full overflow-hidden rounded-full bg-white/[0.08]">
+          <div
+            className={cn(
+              'h-full rounded-full transition-all',
+              improved ? 'bg-[#00df81]' : 'bg-rose-400',
+            )}
+            style={{ width: `${Math.max(4, candPct)}%` }}
+          />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 gap-2 text-[11px]">
+        <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2">
+          <div className="text-slate-400">Existing Tasks OK</div>
+          <div className="mt-1 font-mono text-sm font-semibold text-white tabular-nums">
+            {regressionPass !== null && regressionPass !== undefined
+              ? `${Math.round(regressionPass * 100)}%`
+              : 'No data'}
+          </div>
+        </div>
+        <div className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2">
+          <div className="text-slate-400">Test Win Rate</div>
+          <div className="mt-1 font-mono text-sm font-semibold text-white tabular-nums">
+            {holdoutWin !== null && holdoutWin !== undefined
+              ? `${Math.round(holdoutWin * 100)}%`
+              : 'No data'}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPanelProps) {
@@ -66,6 +474,7 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
 
   const [adHocReplay, setAdHocReplay] = useState<OrpoReplayReport | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [showTechDetails, setShowTechDetails] = useState(false);
 
   const refreshDashboard = useCallback(async () => {
     setLoading(true);
@@ -118,12 +527,12 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
     setBusyAction(`eval:${runId}`);
     try {
       await runOrpoEvaluation(runId);
-      toast.success('Deterministic evaluation recorded');
+      toast.success('Quality check updated');
       await refreshDashboard();
       const updatedTrace = await getAgentRunTrace(runId);
       setTraceDetail(updatedTrace);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Evaluation failed');
+      toast.error(err instanceof Error ? err.message : 'Quality check failed');
     } finally {
       setBusyAction(null);
     }
@@ -134,9 +543,9 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
     try {
       const rep = await runOrpoReplaySimulation();
       setAdHocReplay(rep);
-      toast.success(`Isolated replay finished across ${rep.total_cases} case(s)`);
+      toast.success(`Tested ${rep.total_cases} past task(s) safely offline`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Replay simulation failed');
+      toast.error(err instanceof Error ? err.message : 'Offline test failed');
     } finally {
       setBusyAction(null);
     }
@@ -146,16 +555,16 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
     setBusyAction('propose');
     try {
       const res = await proposeOrpoCandidate({
-        title: `Policy & Avoidance Candidate (${new Date().toLocaleTimeString()})`,
+        title: `Suggested Improvement (${new Date().toLocaleTimeString()})`,
       });
       if (res.gate_passed) {
-        toast.success(`Candidate ${res.candidate_id} passed evaluation gates and awaits approval`);
+        toast.success('Improvement passed checks and is ready for your approval');
       } else {
-        toast.error(`Candidate ${res.candidate_id} failed gate: ${res.gate_reasons.join('; ')}`);
+        toast.error(`Improvement did not pass: ${res.gate_reasons.join('; ')}`);
       }
       await refreshDashboard();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to propose candidate');
+      toast.error(err instanceof Error ? err.message : 'Could not test improvement');
     } finally {
       setBusyAction(null);
     }
@@ -166,12 +575,12 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
     try {
       await promoteOrpoCandidate(cand.candidate_id, {
         approved_by: 'operator',
-        note: 'Approved after replay & regression verification in UI.',
+        note: 'Approved after safe replay verification.',
       });
-      toast.success(`Promoted ${cand.candidate_id}`);
+      toast.success('Improvement applied');
       await refreshDashboard();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Promotion blocked');
+      toast.error(err instanceof Error ? err.message : 'Could not apply improvement');
     } finally {
       setBusyAction(null);
     }
@@ -180,11 +589,11 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
   const handleReject = async (cand: OrpoCandidateRecord) => {
     setBusyAction(`reject:${cand.candidate_id}`);
     try {
-      await rejectOrpoCandidate(cand.candidate_id, 'Rejected during operator inspection.');
-      toast.success(`Rejected ${cand.candidate_id}`);
+      await rejectOrpoCandidate(cand.candidate_id, 'Dismissed by user.');
+      toast.success('Improvement dismissed');
       await refreshDashboard();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Rejection failed');
+      toast.error(err instanceof Error ? err.message : 'Could not dismiss improvement');
     } finally {
       setBusyAction(null);
     }
@@ -195,13 +604,13 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
     try {
       const res = await validateOrpoTrainingDryRun(2);
       if (res.ok) {
-        toast.success(`Dry-run manifest verified (${res.job_id})`);
+        toast.success('Feedback data verified and ready');
       } else {
-        toast.error(res.error || 'Dry-run validation failed');
+        toast.error(formatFriendlyBlocker(res.error) || 'Need more rated runs first');
       }
       await refreshDashboard();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Dry-run validation failed');
+      toast.error(err instanceof Error ? err.message : 'Data check failed');
     } finally {
       setBusyAction(null);
     }
@@ -214,10 +623,39 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
     fetchedAtMs,
   });
   const lifecycleMeta = getLifecycleBadgeMeta(data?.lifecycle?.lifecycle_state);
+  const stageMeta = FRIENDLY_STAGE[lifecycleMeta.state] || FRIENDLY_STAGE.insufficient_data;
+  const friendlyBlocker = formatFriendlyBlocker(data?.lifecycle?.last_error);
+
+  const flowSteps = [
+    {
+      num: '1',
+      label: 'Run Tasks',
+      detail: data ? `${data.lifecycle.runs_traced} recorded` : '—',
+      done: (data?.lifecycle.runs_traced ?? 0) > 0,
+    },
+    {
+      num: '2',
+      label: 'Check Quality',
+      detail: data ? `${data.lifecycle.evaluations_recorded} checked` : '—',
+      done: (data?.lifecycle.evaluations_recorded ?? 0) > 0,
+    },
+    {
+      num: '3',
+      label: 'Test Updates',
+      detail: data ? `${data.candidates.length} tested` : '—',
+      done: (data?.candidates.length ?? 0) > 0,
+    },
+    {
+      num: '4',
+      label: 'Apply Winner',
+      detail: data?.lifecycle.active_candidate_id ? 'Active' : 'Manual approval',
+      done: Boolean(data?.lifecycle.active_candidate_id),
+    },
+  ];
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3.5 overflow-y-auto p-4">
-      {/* Top Banner: Lifecycle State, Hardware Truthfulness, Actions */}
+      {/* Header & Simple 4-Step Workflow */}
       <div
         className="rounded-xl p-4"
         style={{ border: '1px solid var(--prism-border-card)', background: 'var(--prism-card)' }}
@@ -225,37 +663,26 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <Sparkles className="size-4 text-[#30d158]" />
+              <Sparkles className="size-4 text-[#00df81]" />
               <h3 className="text-sm font-semibold text-white">
-                Agent Swarm Improvement Loop &amp; ORPO Governance
+                Evaluate
               </h3>
-              <span
-                className={cn(
-                  'inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium',
-                  TONE_CLASSES[lifecycleMeta.tone],
-                )}
-              >
-                {lifecycleMeta.label}
+              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-slate-300">
+                <span className={cn('size-2 rounded-full', stageMeta.dot)} />
+                {stageMeta.title}
               </span>
               {viewStatus === 'stale' && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-400/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                <span className="inline-flex items-center gap-1 text-[11px] text-amber-300">
                   <AlertTriangle className="size-3" />
-                  Stale data
+                  Outdated view
                 </span>
               )}
             </div>
-            <p className="mt-1 text-xs text-white/60">{lifecycleMeta.description}</p>
-            {data?.lifecycle?.state_updated_at && (
-              <p className="mt-0.5 text-[11px] text-white/40">
-                Last state update: {new Date(data.lifecycle.state_updated_at).toLocaleString()}
-                {data.lifecycle.active_candidate_id
-                  ? ` · Active policy: ${data.lifecycle.active_candidate_id}`
-                  : ''}
-              </p>
-            )}
-            {data?.lifecycle?.last_error && (
-              <p className="mt-1.5 rounded-lg border border-red-400/25 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-200">
-                Latest failure / gate block: {data.lifecycle.last_error}
+            <p className="mt-1 text-xs text-slate-400">{stageMeta.subtitle}</p>
+
+            {friendlyBlocker && (
+              <p className="mt-2 rounded-lg border border-white/[0.08] bg-white/[0.03] px-3 py-1.5 text-[11.5px] text-slate-300">
+                {friendlyBlocker}
               </p>
             )}
           </div>
@@ -266,72 +693,79 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
               onClick={() => void handleRunReplay()}
               disabled={busyAction !== null || backendOnline === false}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 text-xs font-medium text-white/85 transition-colors hover:bg-white/[0.1] disabled:opacity-45 cursor-pointer"
+              title="Re-run past tasks in safe offline mode"
             >
               <Play className="size-3.5 text-sky-400" />
-              {busyAction === 'replay' ? 'Replaying...' : 'Run Replay'}
+              {busyAction === 'replay' ? 'Testing...' : 'Test Past Runs'}
             </button>
             <button
               type="button"
               onClick={() => void handleProposeCandidate()}
               disabled={busyAction !== null || backendOnline === false}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-3 text-xs font-medium text-emerald-200 transition-colors hover:bg-emerald-500/25 disabled:opacity-45 cursor-pointer"
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#00df81] px-3 text-xs font-semibold text-[#06190e] transition-opacity hover:opacity-90 disabled:opacity-45 cursor-pointer"
+              title="Test whether an improvement raises scores before applying"
             >
               <GitCompare className="size-3.5" />
-              {busyAction === 'propose' ? 'Evaluating...' : 'Propose & Gate Candidate'}
+              {busyAction === 'propose' ? 'Testing...' : 'Find Improvements'}
             </button>
             <button
               type="button"
               onClick={() => void handleDryRunTrain()}
               disabled={busyAction !== null || backendOnline === false}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 text-xs font-medium text-white/80 transition-colors hover:bg-white/[0.1] disabled:opacity-45 cursor-pointer"
+              title="Verify feedback examples are ready for learning"
             >
               <FlaskConical className="size-3.5 text-amber-300" />
-              {busyAction === 'dry-run' ? 'Validating...' : 'Validate ORPO Split (Dry-Run)'}
+              {busyAction === 'dry-run' ? 'Checking...' : 'Check Feedback Data'}
             </button>
             <button
               type="button"
               onClick={() => void refreshDashboard()}
               disabled={loading}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-2.5 text-xs font-medium text-white/75 transition-colors hover:bg-white/[0.1] cursor-pointer"
-              title="Refresh ORPO dashboard"
+              className="inline-flex h-8 items-center justify-center rounded-lg border border-white/10 bg-white/[0.05] px-2.5 text-xs font-medium text-white/75 transition-colors hover:bg-white/[0.1] cursor-pointer"
+              title="Refresh"
+              aria-label="Refresh performance view"
             >
               <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />
             </button>
           </div>
         </div>
 
-        {/* Truthful Hardware & Adapter Capability Bar */}
-        {data?.capabilities && (
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-black/25 px-3 py-2 text-[11px] text-white/65">
-            <div className="flex flex-wrap items-center gap-2">
-              <Cpu className="size-3.5 text-white/50" />
-              <span>
-                Runtime Scorer: <strong className="text-white/90">{data.capabilities.runtime_scorer_mode}</strong>
-              </span>
-              <span className="text-white/30">|</span>
-              <span>
-                Live LoRA Inference:{' '}
-                <strong className={data.capabilities.live_lora_inference ? 'text-emerald-300' : 'text-amber-300'}>
-                  {data.capabilities.live_lora_inference ? 'Active' : 'Inactive (CPU heuristic + deterministic checks)'}
-                </strong>
-              </span>
-              <span className="text-white/30">|</span>
-              <span>
-                CUDA Training Ready:{' '}
-                <strong className={data.capabilities.live_training_ready ? 'text-emerald-300' : 'text-white/80'}>
-                  {data.capabilities.live_training_ready ? 'Yes (GPU + TRL)' : 'No (CPU-only host)'}
-                </strong>
-              </span>
+        {/* 4-Step Visual Guide */}
+        <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+          {flowSteps.map((step) => (
+            <div
+              key={step.num}
+              className={cn(
+                'rounded-lg border px-3 py-2',
+                step.done
+                  ? 'border-[#00df81]/30 bg-[#00df81]/[0.06]'
+                  : 'border-white/[0.07] bg-white/[0.02]',
+              )}
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  className={cn(
+                    'flex size-4 items-center justify-center rounded-full font-mono text-[10px] font-semibold',
+                    step.done
+                      ? 'bg-[#00df81] text-[#06190e]'
+                      : 'bg-white/[0.08] text-slate-400',
+                  )}
+                >
+                  {step.num}
+                </span>
+                <span className="text-xs font-medium text-white">{step.label}</span>
+              </div>
+              <div className="mt-1 pl-6 text-[11px] text-slate-400">{step.detail}</div>
             </div>
-            <span className="text-white/45">{data.capabilities.limitation_note}</span>
-          </div>
-        )}
+          ))}
+        </div>
       </div>
 
-      {/* Loading / Error / Empty states */}
+      {/* Loading / Error states */}
       {viewStatus === 'loading' && (
-        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-6 text-center text-xs text-white/60">
-          Loading trace telemetry, evaluation splits, and replay candidates...
+        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-6 text-center text-xs text-slate-400">
+          Loading run history and quality charts...
         </div>
       )}
 
@@ -339,7 +773,7 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-400/30 bg-red-500/10 p-4 text-xs text-red-200">
           <div className="flex items-center gap-2">
             <ShieldAlert className="size-4 shrink-0" />
-            <span>Backend ORPO API error: {error}</span>
+            <span>Could not load performance data: {error}</span>
           </div>
           <button
             type="button"
@@ -353,103 +787,70 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
 
       {data && (
         <>
-          {/* Summary Metrics & Leakage-Free Dataset Split Cards */}
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
-            <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-3">
-              <div className="text-[11px] text-white/45">Traced Runs</div>
-              <div className="mt-1 text-lg font-semibold text-white tabular-nums">
-                {data.lifecycle.runs_traced}
-              </div>
+          {/* Visual Graphs Row: Score History + Learning Readiness */}
+          <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
+            <div className="lg:col-span-7">
+              <QualityHistoryChart
+                runs={data.runs}
+                selectedRunId={selectedRunId}
+                onSelectRun={setSelectedRunId}
+              />
             </div>
-            <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-3">
-              <div className="text-[11px] text-white/45">Evaluations</div>
-              <div className="mt-1 text-lg font-semibold text-white tabular-nums">
-                {data.lifecycle.evaluations_recorded}
-              </div>
-            </div>
-            <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-3">
-              <div className="text-[11px] text-white/45">Train Split</div>
-              <div className="mt-1 text-lg font-semibold text-emerald-300 tabular-nums">
-                {data.lifecycle.splits.train}
-              </div>
-            </div>
-            <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-3">
-              <div className="text-[11px] text-white/45">Validation Split</div>
-              <div className="mt-1 text-lg font-semibold text-sky-300 tabular-nums">
-                {data.lifecycle.splits.validation}
-              </div>
-            </div>
-            <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-3">
-              <div className="text-[11px] text-white/45">Holdout Split</div>
-              <div className="mt-1 text-lg font-semibold text-amber-300 tabular-nums">
-                {data.lifecycle.splits.holdout}
-              </div>
-            </div>
-            <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] p-3">
-              <div className="text-[11px] text-white/45">Excluded Invalid</div>
-              <div className="mt-1 text-lg font-semibold text-white/75 tabular-nums">
-                {data.lifecycle.splits.invalid_excluded}
-              </div>
+            <div className="lg:col-span-5">
+              <LearningReadinessChart splits={data.lifecycle.splits} />
             </div>
           </div>
 
-          {viewStatus === 'empty' && (
-            <div className="rounded-xl border border-white/10 bg-white/[0.025] p-6 text-center text-xs text-white/55">
-              No traced runs, preference comparisons, or replay candidates recorded yet. Launch an Agent Swarm task to populate structured traces and evaluations.
-            </div>
-          )}
-
-          {/* Ad-Hoc Isolated Replay Output (if run cleanly before proposing candidate) */}
+          {/* Safe Test Preview Card */}
           {adHocReplay && (
-            <div className="rounded-xl border border-sky-400/25 bg-sky-500/[0.06] p-3.5">
+            <div className="rounded-xl border border-sky-400/25 bg-sky-500/[0.06] p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-sky-200">
-                  <ShieldCheck className="size-4" />
-                  Isolated Replay Preview (Mocked Tools Only · {adHocReplay.total_cases} case(s))
+                <div className="text-xs font-semibold text-sky-200">
+                  Safe Offline Test ({adHocReplay.total_cases} case{adHocReplay.total_cases === 1 ? '' : 's'})
                 </div>
                 <span
                   className={cn(
-                    'rounded-full px-2 py-0.5 text-[10px] font-medium',
-                    adHocReplay.gate_passed
-                      ? 'bg-emerald-500/20 text-emerald-200'
-                      : 'bg-red-500/20 text-red-200',
+                    'font-mono text-xs font-semibold',
+                    adHocReplay.gate_passed ? 'text-[#00df81]' : 'text-rose-300',
                   )}
                 >
-                  {adHocReplay.gate_passed ? 'Gate Passed' : 'Gate Failed'} · Δ{' '}
-                  {adHocReplay.metrics.score_delta >= 0 ? '+' : ''}
-                  {adHocReplay.metrics.score_delta.toFixed(3)}
+                  {adHocReplay.gate_passed ? 'Passed' : 'Did not pass'} ({adHocReplay.metrics.score_delta >= 0 ? '+' : ''}
+                  {Math.round(adHocReplay.metrics.score_delta * 100)}%)
                 </span>
               </div>
-              <p className="mt-1 text-[11px] text-white/65">
-                {adHocReplay.gate_reasons.join(' ')}
-              </p>
+              <BeforeAfterComparisonBars
+                baseline={adHocReplay.metrics.baseline_score}
+                candidate={adHocReplay.metrics.candidate_score}
+                regressionPass={adHocReplay.metrics.regression_pass_candidate}
+                holdoutWin={adHocReplay.metrics.holdout_win_candidate}
+              />
             </div>
           )}
 
-          {/* Two-Column Responsive Grid: Recent Traced Runs + Trace Timeline / Candidates */}
+          {/* Runs & Step-by-Step Activity */}
           <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
-            {/* Left: Recent Traced Runs */}
             <div
               className="lg:col-span-5 rounded-xl p-3.5"
               style={{ border: '1px solid var(--prism-border-card)', background: 'var(--prism-card)' }}
             >
               <div className="mb-2.5 flex items-center justify-between">
                 <div className="flex items-center gap-2">
-                  <Activity className="size-4 text-[#30d158]" />
-                  <h4 className="text-xs font-semibold text-white">Recent Traced Runs</h4>
+                  <Activity className="size-4 text-[#00df81]" />
+                  <h4 className="text-xs font-semibold text-white">Recent Agent Runs</h4>
                 </div>
-                <span className="text-[11px] text-white/40">{data.runs.length} shown</span>
+                <span className="text-[11px] text-slate-400">{data.runs.length} total</span>
               </div>
 
               {data.runs.length === 0 ? (
-                <p className="py-6 text-center text-xs text-white/45">
-                  No runs traced yet.
+                <p className="py-6 text-center text-xs text-slate-400">
+                  No runs recorded yet.
                 </p>
               ) : (
                 <div className="max-h-[340px] space-y-2 overflow-y-auto pr-1">
                   {data.runs.map((run) => {
                     const isSelected = run.run_id === selectedRunId;
                     const ev = run.latest_evaluation;
+                    const duration = formatDurationHuman(run.duration_ms);
                     return (
                       <div
                         key={run.run_id}
@@ -465,7 +866,7 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                         className={cn(
                           'w-full rounded-lg border p-2.5 text-left transition-colors cursor-pointer',
                           isSelected
-                            ? 'border-[#30d158]/45 bg-[#30d158]/[0.08]'
+                            ? 'border-[#00df81]/45 bg-[#00df81]/[0.08]'
                             : 'border-white/[0.07] bg-white/[0.025] hover:bg-white/[0.05]',
                         )}
                       >
@@ -475,47 +876,42 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                           </span>
                           <span
                             className={cn(
-                              'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium',
+                              'shrink-0 text-[11px] font-medium capitalize',
                               run.status === 'completed'
-                                ? 'bg-emerald-500/15 text-emerald-300'
+                                ? 'text-[#00df81]'
                                 : run.status === 'failed'
-                                ? 'bg-red-500/15 text-red-300'
-                                : 'bg-white/10 text-white/70',
+                                ? 'text-rose-300'
+                                : 'text-slate-400',
                             )}
                           >
                             {run.status}
                           </span>
                         </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] text-white/50">
-                          <span>{run.provider}/{run.model}</span>
-                          <span>{run.trace_count} steps</span>
-                          <span>{formatOptionalMetric(run.duration_ms, { decimals: 0, suffix: 'ms' })}</span>
-                          <span>
-                            Tokens: {formatOptionalMetric(
-                              typeof run.tokens_input === 'number' || typeof run.tokens_output === 'number'
-                                ? (run.tokens_input ?? 0) + (run.tokens_output ?? 0)
-                                : null,
-                            )}
-                          </span>
+                        <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[10.5px] text-slate-400">
+                          <span>{run.model}</span>
+                          <span>· {run.trace_count} steps</span>
+                          {duration && <span>· {duration}</span>}
                         </div>
-                        {ev && (
-                          <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px]">
-                            <span className={ev.passed ? 'text-emerald-300' : 'text-red-300'}>
-                              {ev.passed ? 'PASS' : 'FAIL'} · {ev.score?.toFixed(2) ?? 'n/a'} ({ev.provenance_kind})
+                        <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px]">
+                          {ev ? (
+                            <span className={ev.passed ? 'text-[#00df81]' : 'text-rose-300'}>
+                              {ev.passed ? 'Passed' : 'Needs work'} · {formatScorePct(ev.score)}
                             </span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                void handleEvaluateRun(run.run_id);
-                              }}
-                              disabled={busyAction === `eval:${run.run_id}`}
-                              className="rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[10px] text-white/70 hover:bg-white/10 cursor-pointer"
-                            >
-                              Re-eval
-                            </button>
-                          </div>
-                        )}
+                          ) : (
+                            <span className="text-slate-500">Not checked yet</span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleEvaluateRun(run.run_id);
+                            }}
+                            disabled={busyAction === `eval:${run.run_id}`}
+                            className="rounded border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-200 hover:bg-white/10 cursor-pointer"
+                          >
+                            Check Quality
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
@@ -523,27 +919,27 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
               )}
             </div>
 
-            {/* Right: Selected Run Trace Steps + Evaluation Provenance */}
+            {/* Right: Step-by-Step Activity */}
             <div
               className="lg:col-span-7 rounded-xl p-3.5"
               style={{ border: '1px solid var(--prism-border-card)', background: 'var(--prism-card)' }}
             >
               <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
                 <h4 className="text-xs font-semibold text-white">
-                  Ordered Trace &amp; Evaluation Provenance
+                  What the Agent Did (Step by Step)
                 </h4>
-                {selectedRunId && (
-                  <code className="rounded bg-black/30 px-2 py-0.5 text-[10px] text-white/60">
-                    {selectedRunId}
-                  </code>
+                {traceDetail && (
+                  <span className="text-[11px] text-slate-400">
+                    {traceDetail.steps.length} steps
+                  </span>
                 )}
               </div>
 
               {traceLoading ? (
-                <p className="py-6 text-center text-xs text-white/50">Loading ordered trace steps...</p>
+                <p className="py-6 text-center text-xs text-slate-400">Loading steps...</p>
               ) : !traceDetail || traceDetail.steps.length === 0 ? (
-                <p className="py-6 text-center text-xs text-white/45">
-                  Select a traced run on the left to inspect step ordering, redacted tool inputs/outputs, and evaluation signals.
+                <p className="py-6 text-center text-xs text-slate-400">
+                  Pick a run on the left to see each action it took.
                 </p>
               ) : (
                 <div className="space-y-3">
@@ -551,64 +947,71 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                     <div className="rounded-lg border border-white/[0.08] bg-black/25 p-2.5 text-[11px]">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-semibold text-white">
-                          Latest Evaluation: {traceDetail.latest_evaluation.evaluator} v
-                          {traceDetail.latest_evaluation.evaluator_version}
+                          Quality Result
                         </span>
                         <span
                           className={cn(
-                            'rounded px-2 py-0.5 text-[10px] font-medium',
+                            'font-mono font-semibold',
                             traceDetail.latest_evaluation.passed
-                              ? 'bg-emerald-500/20 text-emerald-200'
-                              : 'bg-red-500/20 text-red-200',
+                              ? 'text-[#00df81]'
+                              : 'text-rose-300',
                           )}
                         >
-                          {traceDetail.latest_evaluation.provenance_kind} ·{' '}
-                          {traceDetail.latest_evaluation.passed ? 'PASS' : 'FAIL'} (
-                          {traceDetail.latest_evaluation.score?.toFixed(2) ?? 'n/a'})
+                          {traceDetail.latest_evaluation.passed ? 'Passed' : 'Needs work'} (
+                          {formatScorePct(traceDetail.latest_evaluation.score)})
                         </span>
                       </div>
-                      <p className="mt-1 text-white/65">{traceDetail.latest_evaluation.reason}</p>
+                      <p className="mt-1 text-slate-300">{traceDetail.latest_evaluation.reason}</p>
                     </div>
                   )}
 
                   <div className="max-h-[260px] space-y-1.5 overflow-y-auto pr-1">
-                    {traceDetail.steps.map((step) => (
-                      <div
-                        key={step.seq}
-                        className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2 text-[11px]"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-white/80">
-                              #{step.seq}
-                            </span>
-                            <span className="font-medium text-white">{step.event_type}</span>
-                            {step.tool_name && (
-                              <code className="text-[10px] text-emerald-300">{step.tool_name}</code>
-                            )}
-                            {step.worker && (
-                              <span className="text-[10px] text-white/50">[{step.worker}]</span>
-                            )}
+                    {traceDetail.steps.map((step) => {
+                      const stepDur = formatDurationHuman(step.latency_ms);
+                      const summary = formatStepPreview(
+                        step.error_text,
+                        step.output_summary,
+                        step.input_summary,
+                      );
+                      return (
+                        <div
+                          key={step.seq}
+                          className="rounded-lg border border-white/[0.06] bg-white/[0.02] px-2.5 py-2 text-[11px]"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-[10px] text-slate-500">
+                                {step.seq}.
+                              </span>
+                              <span className="font-medium text-white">
+                                {formatFriendlyEvent(step.event_type, step.tool_name)}
+                              </span>
+                              {step.worker && (
+                                <span className="text-[10px] text-slate-400">
+                                  ({step.worker})
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 text-[10px] text-slate-500">
+                              {stepDur && <span>{stepDur}</span>}
+                              <span>{new Date(step.ts).toLocaleTimeString()}</span>
+                            </div>
                           </div>
-                          <div className="flex items-center gap-2 text-[10px] text-white/45">
-                            <span>{formatOptionalMetric(step.latency_ms, { suffix: 'ms' })}</span>
-                            <span>{new Date(step.ts).toLocaleTimeString()}</span>
-                          </div>
+                          {summary && (
+                            <p className="mt-1 truncate pl-5 text-[10.5px] text-slate-400">
+                              {summary}
+                            </p>
+                          )}
                         </div>
-                        {(step.error_text || step.output_summary || step.input_summary) && (
-                          <p className="mt-1 truncate text-[10.5px] text-white/60">
-                            {step.error_text || step.output_summary || step.input_summary}
-                          </p>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               )}
             </div>
           </div>
 
-          {/* Improvement Candidates & Human Promotion Gate */}
+          {/* Suggested Improvements */}
           <div
             className="rounded-xl p-4"
             style={{ border: '1px solid var(--prism-border-card)', background: 'var(--prism-card)' }}
@@ -616,23 +1019,31 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
             <div className="mb-3 flex items-center justify-between gap-2">
               <div>
                 <h4 className="text-xs font-semibold text-white">
-                  Improvement Candidates &amp; Human Promotion Gate
+                  Suggested Improvements
                 </h4>
-                <p className="text-[11px] text-white/50">
-                  Candidates must pass isolated failure replay, regression checks, and holdout comparisons before human approval.
+                <p className="text-[11px] text-slate-400">
+                  Tested safely offline before you decide to apply them.
                 </p>
               </div>
-              <span className="text-[11px] text-white/40">{data.candidates.length} candidate(s)</span>
+              <span className="text-[11px] text-slate-400">{data.candidates.length} tested</span>
             </div>
 
             {data.candidates.length === 0 ? (
-              <p className="py-4 text-center text-xs text-white/45">
-                No improvement candidates evaluated yet. Use &ldquo;Propose &amp; Gate Candidate&rdquo; to benchmark baseline vs candidate on recent failures and regressions.
+              <p className="py-4 text-center text-xs text-slate-400">
+                No updates tested yet. Click <strong className="text-white">Find Improvements</strong> above once you have enough runs.
               </p>
             ) : (
               <div className="space-y-2.5">
                 {data.candidates.map((cand) => {
                   const m = cand.replay_summary.metrics;
+                  const statusLabel =
+                    cand.status === 'promoted'
+                      ? 'Active'
+                      : cand.status === 'candidate_available'
+                      ? 'Ready to approve'
+                      : cand.status === 'evaluation_failed'
+                      ? 'Did not pass'
+                      : 'Dismissed';
                   return (
                     <div
                       key={cand.candidate_id}
@@ -642,25 +1053,22 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                         <div>
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-xs font-semibold text-white">{cand.title}</span>
-                            <code className="rounded bg-black/35 px-1.5 py-0.5 text-[10px] text-white/60">
-                              {cand.candidate_id}
-                            </code>
                             <span
                               className={cn(
-                                'rounded-full px-2 py-0.5 text-[10px] font-medium',
+                                'font-mono text-[10.5px] font-medium',
                                 cand.status === 'promoted'
-                                  ? 'bg-emerald-500/20 text-emerald-200'
+                                  ? 'text-[#00df81]'
                                   : cand.status === 'candidate_available'
-                                  ? 'bg-amber-500/20 text-amber-200'
+                                  ? 'text-amber-300'
                                   : cand.status === 'evaluation_failed'
-                                  ? 'bg-red-500/20 text-red-200'
-                                  : 'bg-white/10 text-white/65',
+                                  ? 'text-rose-300'
+                                  : 'text-slate-400',
                               )}
                             >
-                              {cand.status}
+                              · {statusLabel}
                             </span>
                           </div>
-                          <p className="mt-1 text-[11px] text-white/55">{cand.description}</p>
+                          <p className="mt-0.5 text-[11px] text-slate-400">{cand.description}</p>
                         </div>
 
                         {cand.status === 'candidate_available' && (
@@ -669,61 +1077,33 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                               type="button"
                               onClick={() => void handlePromote(cand)}
                               disabled={busyAction !== null}
-                              className="inline-flex h-7 items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/30 cursor-pointer"
+                              className="inline-flex h-7 items-center gap-1 rounded-lg bg-[#00df81] px-2.5 text-[11px] font-semibold text-[#06190e] hover:opacity-90 cursor-pointer"
                             >
                               <CheckCircle2 className="size-3.5" />
-                              Approve &amp; Promote
+                              Apply Update
                             </button>
                             <button
                               type="button"
                               onClick={() => void handleReject(cand)}
                               disabled={busyAction !== null}
-                              className="inline-flex h-7 items-center gap-1 rounded-lg bg-red-500/15 px-2.5 text-[11px] font-medium text-red-200 hover:bg-red-500/25 cursor-pointer"
+                              className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2.5 text-[11px] font-medium text-slate-300 hover:bg-white/[0.1] cursor-pointer"
                             >
                               <XCircle className="size-3.5" />
-                              Reject
+                              Dismiss
                             </button>
                           </div>
                         )}
                       </div>
 
-                      <div className="mt-2.5 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4">
-                        <div className="rounded-lg bg-black/25 px-2.5 py-1.5">
-                          <span className="text-white/45">Score Delta</span>
-                          <div className="font-semibold text-white">
-                            {m.baseline_score?.toFixed(2) ?? '0.00'} → {m.candidate_score?.toFixed(2) ?? '0.00'} (
-                            {m.score_delta >= 0 ? '+' : ''}
-                            {m.score_delta?.toFixed(3) ?? '0.000'})
-                          </div>
-                        </div>
-                        <div className="rounded-lg bg-black/25 px-2.5 py-1.5">
-                          <span className="text-white/45">Regression Rate</span>
-                          <div className="font-semibold text-white">
-                            {m.regression_pass_candidate !== null
-                              ? `${Math.round(m.regression_pass_candidate * 100)}%`
-                              : 'N/A'}
-                          </div>
-                        </div>
-                        <div className="rounded-lg bg-black/25 px-2.5 py-1.5">
-                          <span className="text-white/45">Holdout Win Rate</span>
-                          <div className="font-semibold text-white">
-                            {m.holdout_win_candidate !== null
-                              ? `${Math.round(m.holdout_win_candidate * 100)}%`
-                              : 'N/A'}
-                          </div>
-                        </div>
-                        <div className="rounded-lg bg-black/25 px-2.5 py-1.5">
-                          <span className="text-white/45">Replay Isolation</span>
-                          <div className="font-semibold text-emerald-300">
-                            {cand.replay_summary.isolated ? 'Mocked Tools Only' : 'Unverified'}
-                          </div>
-                        </div>
-                      </div>
+                      <BeforeAfterComparisonBars
+                        baseline={m.baseline_score}
+                        candidate={m.candidate_score}
+                        regressionPass={m.regression_pass_candidate}
+                        holdoutWin={m.holdout_win_candidate}
+                      />
 
-                      <p className="mt-2 text-[11px] text-white/60">
-                        Gate verdict: {cand.gate_reasons.join('; ')}
-                        {cand.approved_at ? ` · Approved by ${cand.approved_by} at ${new Date(cand.approved_at).toLocaleString()}` : ''}
-                        {cand.rejected_at ? ` · Rejected at ${new Date(cand.rejected_at).toLocaleString()}` : ''}
+                      <p className="mt-2 text-[11px] text-slate-400">
+                        {cand.gate_reasons.join(' ')}
                       </p>
                     </div>
                   );
@@ -731,6 +1111,45 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
               </div>
             )}
           </div>
+
+          {/* Collapsible System Mode Details (truthful CPU/GPU note without cluttering header) */}
+          {data?.capabilities && (
+            <div className="rounded-xl border border-white/[0.07] bg-white/[0.015] px-3.5 py-2.5 text-[11px] text-slate-400">
+              <button
+                type="button"
+                onClick={() => setShowTechDetails((prev) => !prev)}
+                className="flex w-full items-center justify-between gap-2 text-left cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Cpu className="size-3.5 text-slate-400" />
+                  <span>
+                    {data.capabilities.live_lora_inference
+                      ? 'Custom fine-tuned model active'
+                      : 'Running built-in CPU quality checks'}
+                    {data.capabilities.live_training_ready ? ' · GPU training ready' : ''}
+                  </span>
+                </span>
+                <span className="inline-flex items-center gap-1 text-slate-500">
+                  Details
+                  {showTechDetails ? (
+                    <ChevronUp className="size-3.5" />
+                  ) : (
+                    <ChevronDown className="size-3.5" />
+                  )}
+                </span>
+              </button>
+              {showTechDetails && (
+                <div className="mt-2 border-t border-white/[0.06] pt-2 text-[10.5px] text-slate-400 space-y-1">
+                  <div>
+                    Scorer: <code className="text-slate-200">{data.capabilities.runtime_scorer_mode}</code> · Live LoRA:{' '}
+                    {data.capabilities.live_lora_inference ? 'Yes' : 'No'} · CUDA Training:{' '}
+                    {data.capabilities.live_training_ready ? 'Yes' : 'No'}
+                  </div>
+                  <div>{data.capabilities.limitation_note}</div>
+                </div>
+              )}
+            </div>
+          )}
         </>
       )}
     </div>

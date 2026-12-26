@@ -513,20 +513,21 @@ export function VoiceAssistantPanel({
   const isOllamaActive = selectedProvider.toLowerCase() === 'ollama';
   const isBusy = phase === 'processing_speech' || phase === 'generating';
 
+  const isActivePhase =
+    phase === 'listening' ||
+    phase === 'processing_speech' ||
+    phase === 'generating' ||
+    phase === 'speaking' ||
+    phase === 'error' ||
+    phase === 'permission_denied';
+
   return (
     <div className="rounded-2xl border border-white/[0.1] bg-[#0a0f17]/95 p-4 text-white shadow-2xl backdrop-blur-xl">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] pb-3">
         <div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-semibold text-white">
-              Turn-Based Local Voice Assistant
-            </span>
-            <span className="rounded-md bg-[#00df81]/15 px-1.5 py-0.5 font-mono text-[10px] text-[#00df81]">
-              sherpa-onnx
-            </span>
-          </div>
+          <span className="text-xs font-semibold text-white">Local Voice</span>
           <p className="mt-0.5 text-[11px] text-slate-400">
-            Audio is captured and spoken locally in memory — never saved by default.
+            Audio is processed locally and not saved.
           </p>
         </div>
         <div className="flex items-center gap-1.5">
@@ -565,31 +566,27 @@ export function VoiceAssistantPanel({
           />
         </div>
 
-        <div className="flex flex-wrap items-center justify-center gap-2">
-          <span
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono text-[11px]',
-              meta.toneClass,
+        {(isActivePhase || isOllamaActive) && (
+          <div className="flex flex-wrap items-center justify-center gap-2 text-[11px]">
+            {isActivePhase && (
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-mono',
+                  meta.toneClass,
+                )}
+              >
+                {phase === 'speaking' ? <Volume2 className="size-3" /> : <Mic className="size-3" />}
+                {meta.label}
+              </span>
             )}
-          >
-            {phase === 'speaking' ? <Volume2 className="size-3" /> : <Mic className="size-3" />}
-            {meta.label}
-          </span>
-
-          <span
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[10.5px]',
-              isOllamaActive
-                ? 'border-emerald-400/35 bg-emerald-400/10 text-emerald-300'
-                : 'border-amber-400/30 bg-amber-400/10 text-amber-200',
+            {isOllamaActive && (
+              <span className="inline-flex items-center gap-1.5 text-emerald-300 font-mono">
+                <Cpu className="size-3" />
+                Offline · {selectedModel}
+              </span>
             )}
-          >
-            {isOllamaActive ? <Cpu className="size-3" /> : <ShieldCheck className="size-3" />}
-            {isOllamaActive
-              ? `Offline · Ollama (${selectedModel})`
-              : `${selectedProvider}/${selectedModel} · Transcript sent to selected provider`}
-          </span>
-        </div>
+          </div>
+        )}
 
         {!statusLoading && !readinessIssues.ready && (
           <div className="w-full rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2">
@@ -694,13 +691,6 @@ export function VoiceAssistantPanel({
             </button>
           )}
         </div>
-
-        <p className="text-center text-[10.5px] text-slate-500">
-          Turn-based interaction (not full-duplex/interruptible). Voice models:{' '}
-          <span className="font-mono text-slate-400">{voiceSettings.asr_model}</span> →{' '}
-          <span className="font-mono text-slate-400">{voiceSettings.voice}</span> ({voiceSettings.language.toUpperCase()}).
-          {lastTurnAgentId ? ` Active turn: ${lastTurnAgentId.slice(0, 8)}.` : ''}
-        </p>
       </div>
     </div>
   );

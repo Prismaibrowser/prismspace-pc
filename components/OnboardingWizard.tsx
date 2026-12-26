@@ -70,7 +70,7 @@ const CLOCK_STYLE_PREVIEW_OPTIONS: { name: string; value: ClockStyle }[] = [
 ];
 
 const STEPS = [
-  { id: 'overview', index: '01', label: 'Overview' },
+  { id: 'overview', index: '01', label: 'Welcome' },
   { id: 'appearance', index: '02', label: 'Appearance' },
   { id: 'providers', index: '03', label: 'Cloud Keys' },
   { id: 'local', index: '04', label: 'Local AI & Voice' },
@@ -336,7 +336,7 @@ export function OnboardingWizard({ initialSettings, onFinished }: OnboardingWiza
   const stepStatusNote = (id: (typeof STEPS)[number]['id']) => {
     switch (id) {
       case 'overview':
-        return 'Workspace ready';
+        return 'Introduction';
       case 'appearance':
         return `${theme[0].toUpperCase()}${theme.slice(1)} · ${clockFormat}h`;
       case 'providers':
@@ -367,7 +367,7 @@ export function OnboardingWizard({ initialSettings, onFinished }: OnboardingWiza
       <motion.div
         role="dialog"
         aria-modal="true"
-        aria-label="PrismSpace First-Run Setup"
+        aria-label="PrismSpace Setup"
         initial={{ opacity: 0, y: 8 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
@@ -376,22 +376,17 @@ export function OnboardingWizard({ initialSettings, onFinished }: OnboardingWiza
         {/* ── Left Workstation Navigation Rail ──────────────────────────── */}
         <aside className="flex shrink-0 flex-col justify-between border-b border-white/[0.08] bg-[#07090e] md:w-[244px] md:border-b-0 md:border-r">
           <div className="p-4 md:p-5">
-            <div className="flex items-center justify-between gap-2 md:mb-6">
-              <div className="flex items-center gap-2.5">
-                <Image
-                  src="/Logo/new_logo.png"
-                  alt="PrismSpace"
-                  width={22}
-                  height={22}
-                  priority
-                  className="size-[22px] object-contain"
-                />
-                <span className="text-[13px] font-semibold tracking-[-0.015em] text-white">
-                  PrismSpace
-                </span>
-              </div>
-              <span className="rounded border border-white/[0.1] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-400">
-                FIRST RUN
+            <div className="flex items-center gap-2.5 md:mb-6">
+              <Image
+                src="/Logo/new_logo.png"
+                alt="PrismSpace"
+                width={22}
+                height={22}
+                priority
+                className="size-[22px] object-contain"
+              />
+              <span className="text-[13px] font-semibold tracking-[-0.015em] text-white">
+                PrismSpace
               </span>
             </div>
 
@@ -452,8 +447,8 @@ export function OnboardingWizard({ initialSettings, onFinished }: OnboardingWiza
 
           <div className="hidden border-t border-white/[0.07] px-5 py-3.5 md:block">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-mono text-[10.5px] text-slate-500">
-                OS Keyring · SQLite
+              <span className="text-[11px] text-slate-500">
+                Local-first · Private
               </span>
               {step < STEPS.length - 1 && (
                 <button
@@ -484,61 +479,41 @@ export function OnboardingWizard({ initialSettings, onFinished }: OnboardingWiza
                   className="mx-auto flex h-full max-w-2xl flex-col justify-between gap-6"
                 >
                   <div>
-                    <p className="font-mono text-[11px] uppercase tracking-[0.08em] text-[#00df81]">
-                      Workspace Initialization
-                    </p>
-                    <h1 className="mt-2 text-2xl font-semibold tracking-[-0.025em] text-white sm:text-[26px]">
-                      Configure your local workspace
+                    <h1 className="text-2xl font-semibold tracking-[-0.025em] text-white sm:text-[26px]">
+                      Welcome to PrismSpace
                     </h1>
-                    <p className="mt-2 max-w-[58ch] text-[13.5px] leading-relaxed text-slate-400">
-                      Set appearance defaults, connect any cloud or local model providers you want to use, and verify startup preferences. Every step is optional and stored locally on this machine.
+                    <p className="mt-2 max-w-[54ch] text-[13.5px] leading-relaxed text-slate-400">
+                      Multi-agent workflows, workspace tools, and local voice in one app.
                     </p>
 
-                    {/* Architectural System Spec Sheet — no filler marketing cards */}
                     <div className="mt-7 divide-y divide-white/[0.07] border-y border-white/[0.08]">
                       {[
                         {
-                          label: 'Execution Engine',
-                          detail: 'Multi-agent LangGraph runtime & Obscura CDP browser',
-                          badge: 'Local sidecar',
+                          label: 'Multi-Agent Workflows',
+                          detail: 'Split research, coding, and planning across agents.',
                         },
                         {
-                          label: 'Credential Storage',
-                          detail: 'Provider keys saved in Windows Credential Manager or Linux Secret Service',
-                          badge: 'OS Keyring',
+                          label: 'Live Workspace',
+                          detail: 'Watch browser runs and edit files side by side.',
                         },
                         {
-                          label: 'Offline Models & Speech',
-                          detail: 'Ollama model discovery + turn-based sherpa-onnx speech pipeline',
-                          badge: 'No API key',
+                          label: 'Cloud or Local AI',
+                          detail: 'Use cloud API keys or offline Ollama models.',
                         },
                         {
-                          label: 'State & Traces',
-                          detail: 'Run history, checkpoints, and ORPO feedback persisted in local SQLite',
-                          badge: 'Local disk',
+                          label: 'Private Storage',
+                          detail: 'Keys and workspace data stay on your machine.',
                         },
                       ].map((row) => (
-                        <div
-                          key={row.label}
-                          className="flex flex-col justify-between gap-1.5 py-3.5 sm:flex-row sm:items-center sm:gap-4"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-[13px] font-medium text-slate-100">
-                              {row.label}
-                            </div>
-                            <div className="text-[12px] text-slate-400">{row.detail}</div>
+                        <div key={row.label} className="py-3.5">
+                          <div className="text-[13px] font-medium text-slate-100">
+                            {row.label}
                           </div>
-                          <span className="w-fit shrink-0 rounded border border-white/[0.08] bg-white/[0.03] px-2 py-0.5 font-mono text-[10.5px] text-slate-300">
-                            {row.badge}
-                          </span>
+                          <div className="mt-0.5 text-[12px] text-slate-400">{row.detail}</div>
                         </div>
                       ))}
                     </div>
                   </div>
-
-                  <p className="text-[11.5px] text-slate-500">
-                    Takes about 1 minute · Preferences can be changed anytime in Settings.
-                  </p>
                 </motion.div>
               )}
 
@@ -980,7 +955,7 @@ export function OnboardingWizard({ initialSettings, onFinished }: OnboardingWiza
 
                       <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                         <span className="font-mono text-[10.5px] text-slate-500">
-                          Encrypted at rest via OS credential store
+                          Saved securely on this device
                         </span>
                         <div className="flex items-center gap-2">
                           {configuredMasked[activeProvider.id] && (
@@ -1051,7 +1026,7 @@ export function OnboardingWizard({ initialSettings, onFinished }: OnboardingWiza
                         Local AI &amp; Voice
                       </h2>
                       <p className="mt-1 text-[12.5px] text-slate-400">
-                        Optional — connect local Ollama models or turn-based sherpa-onnx speech.
+                        Optional — connect local AI models or turn-based voice.
                       </p>
                     </div>
                     <div className="inline-flex rounded-md border border-white/[0.08] bg-[#07090e] p-0.5">
@@ -1120,7 +1095,7 @@ export function OnboardingWizard({ initialSettings, onFinished }: OnboardingWiza
                           Automatically check for updates
                         </div>
                         <p className="mt-1 max-w-[54ch] text-[12px] leading-relaxed text-slate-400">
-                          Periodically checks GitHub Releases for newer signed builds and prompts before installing.
+                          Notify when new signed updates are available.
                         </p>
                       </div>
                       <AppleSwitch
@@ -1137,7 +1112,7 @@ export function OnboardingWizard({ initialSettings, onFinished }: OnboardingWiza
                           Run PrismSpace in the background (System Tray)
                         </div>
                         <p className="mt-1 max-w-[54ch] text-[12px] leading-relaxed text-slate-400">
-                          Keeps PrismSpace in the system tray when the window is closed so wake-word activation (“Prism”) and shortcuts stay available. Fully quitting from the tray stops everything.
+                          Keep PrismSpace in the tray for wake words and shortcuts.
                         </p>
                       </div>
                       <AppleSwitch
@@ -1164,7 +1139,7 @@ export function OnboardingWizard({ initialSettings, onFinished }: OnboardingWiza
                             Start PrismSpace when my computer starts
                           </div>
                           <p className="mt-1 max-w-[54ch] text-[12px] leading-relaxed text-slate-400">
-                            Registers a native desktop login item (without background daemons when closed).
+                            Start automatically when you sign in.
                           </p>
                         </div>
                         <AppleSwitch
@@ -1200,7 +1175,7 @@ export function OnboardingWizard({ initialSettings, onFinished }: OnboardingWiza
                       Review Configuration
                     </h2>
                     <p className="mt-1 text-[12.5px] text-slate-400">
-                      Your workspace is ready. Jump back to adjust any section, or launch PrismSpace now.
+                      Review your choices or jump back to edit.
                     </p>
                   </div>
 

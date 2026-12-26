@@ -306,22 +306,24 @@ export function OllamaSettingsPanel({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[13px] font-semibold text-white">
-                  Enable Local Ollama Provider
+                  Local Ollama Models
                 </span>
-                <span className="rounded-md bg-emerald-400/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
-                  Local · No API Key
-                </span>
-                <span
-                  className={cn(
-                    'rounded-md border px-2 py-0.5 font-mono text-[10px]',
-                    statusBadge.cls,
-                  )}
-                >
+                <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] text-slate-400">
+                  <span
+                    className={cn(
+                      'size-1.5 rounded-full',
+                      statusState === 'connected'
+                        ? 'bg-[#00df81]'
+                        : statusState === 'error'
+                        ? 'bg-rose-400'
+                        : 'bg-slate-500',
+                    )}
+                  />
                   {statusBadge.text}
                 </span>
               </div>
               <p className="mt-1 text-xs text-slate-400">
-                Run PrismSpace agents against models hosted locally on your computer through Ollama without BYOK credentials.
+                Run local models without an API key.
               </p>
             </div>
           </div>
@@ -416,10 +418,10 @@ export function OllamaSettingsPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-xs font-medium text-slate-200">
-                Installed Ollama Models ({snapshot?.models.length ?? 0})
+                Installed Models ({snapshot?.models.length ?? 0})
               </div>
               <div className="text-[11px] text-slate-400">
-                Discovered dynamically from Ollama — select a default local model when using Ollama.
+                Choose a default local model.
               </div>
             </div>
           </div>
@@ -461,17 +463,11 @@ export function OllamaSettingsPanel({
                         .join(' · ') || 'Local Ollama model'}
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {m.is_embedding ? (
-                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
-                        Embedding Only
-                      </span>
-                    ) : (
-                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
-                        Local
-                      </span>
-                    )}
-                  </div>
+                  {m.is_embedding && (
+                    <span className="font-mono text-[10px] text-amber-300/80 shrink-0">
+                      Embedding
+                    </span>
+                  )}
                 </div>
               ))}
             </div>
@@ -535,13 +531,9 @@ export function OllamaSettingsPanel({
         </div>
       </div>
 
-      <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] px-4 py-3 text-[11.5px] leading-relaxed text-slate-300 flex items-start gap-2.5">
-        <ShieldCheck className="mt-0.5 size-4 shrink-0 text-[#00df81]" />
-        <div>
-          <span className="font-semibold text-white">Offline capability:</span>{' '}
-          Ollama inference runs completely offline when your Ollama daemon and selected model are installed. Features that rely on remote APIs — such as web search, hosted cloud AI providers, and external OAuth services — still require an active internet connection.
-        </div>
-      </div>
+      <p className="px-1 text-[11px] text-slate-400">
+        Ollama inference runs offline. Web search and cloud providers require internet.
+      </p>
     </div>
   );
 }
@@ -933,28 +925,16 @@ export function VoiceSettingsPanel({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-[13px] font-semibold text-white">
-                  Enable Turn-Based Local Voice Assistant
+                  Local Voice Assistant
                 </span>
-                <span className="rounded-md bg-[#00df81]/15 px-2 py-0.5 font-mono text-[10px] text-[#00df81]">
-                  sherpa-onnx · Apache-2.0
-                </span>
-                {status && (
-                  <span
-                    className={cn(
-                      'rounded-md px-2 py-0.5 font-mono text-[10px]',
-                      status.runtime.available
-                        ? 'bg-emerald-500/15 text-emerald-300'
-                        : 'bg-rose-500/15 text-rose-200',
-                    )}
-                  >
-                    {status.runtime.available
-                      ? `Runtime v${status.runtime.version}`
-                      : 'Runtime Unavailable'}
+                {status && !status.runtime.available && (
+                  <span className="font-mono text-[10.5px] text-rose-300">
+                    Runtime unavailable
                   </span>
                 )}
               </div>
               <p className="mt-1 text-xs text-slate-400">
-                Turn-based local speech-to-text and text-to-speech with push-to-talk (not full-duplex/interruptible). No API key needed for voice processing.
+                Push-to-talk speech input and voice replies on this device.
               </p>
             </div>
           </div>
@@ -1060,20 +1040,17 @@ export function VoiceSettingsPanel({
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[13px] font-semibold text-white">
-                    Wake-Word Activation (“{wakePhrase || 'Prism'}”)
-                  </span>
-                  <span className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                    Opt-in · Local KWS
+                    Wake Word (“{wakePhrase || 'Prism'}”)
                   </span>
                   {status?.wake_word?.state === 'listening' && (
-                    <span className="inline-flex items-center gap-1 rounded bg-[#00df81]/15 px-1.5 py-0.5 font-mono text-[10px] text-[#00df81]">
+                    <span className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[#00df81]">
                       <span className="size-1.5 animate-pulse rounded-full bg-[#00df81]" />
                       Listening
                     </span>
                   )}
                 </div>
                 <p className="mt-1 text-xs text-slate-400">
-                  Listens locally in temporary memory only while PrismSpace is open or running in the system tray. Audio is never recorded, saved, or uploaded.
+                  Listens in memory while open. Nothing is recorded or saved.
                 </p>
               </div>
             </div>
@@ -1277,7 +1254,7 @@ export function VoiceSettingsPanel({
             {[
               {
                 label: 'Show simple answers in floating Prism',
-                desc: 'Answer quick questions directly in the compact floating orb overlay.',
+                desc: 'Answer quick questions in the floating overlay.',
                 checked: answerSimpleInFloating,
                 onChange: (v: boolean) => {
                   setAnswerSimpleInFloating(v);
@@ -1286,7 +1263,7 @@ export function VoiceSettingsPanel({
               },
               {
                 label: 'Open complex requests in Agent Swarm',
-                desc: 'Automatically launch and focus the full PrismSpace Agent Swarm for coding, research, tools, and multi-step tasks.',
+                desc: 'Route multi-step tasks directly to Agent Swarm.',
                 checked: openComplexInSwarm,
                 onChange: (v: boolean) => {
                   setOpenComplexInSwarm(v);
@@ -1295,7 +1272,7 @@ export function VoiceSettingsPanel({
               },
               {
                 label: 'Enable spoken responses',
-                desc: 'Allow Prism to synthesize voice replies locally via sherpa-onnx.',
+                desc: 'Speak assistant replies aloud.',
                 checked: speakResponses,
                 onChange: (v: boolean) => {
                   setSpeakResponses(v);
@@ -1304,7 +1281,7 @@ export function VoiceSettingsPanel({
               },
               {
                 label: 'Automatically speak assistant responses',
-                desc: 'Read floating Prism answers aloud as soon as they finish generating.',
+                desc: 'Play replies automatically when ready.',
                 checked: autoSpeak,
                 onChange: (v: boolean) => {
                   setAutoSpeak(v);
@@ -1312,8 +1289,8 @@ export function VoiceSettingsPanel({
                 },
               },
               {
-                label: 'Keep conversation active for follow-up questions',
-                desc: 'Allow consecutive voice turns without repeating the wake phrase.',
+                label: 'Keep conversation active for follow-ups',
+                desc: 'Continue voice turns without repeating the wake phrase.',
                 checked: keepConversationActive,
                 onChange: (v: boolean) => {
                   setKeepConversationActive(v);
@@ -1321,8 +1298,8 @@ export function VoiceSettingsPanel({
                 },
               },
               {
-                label: 'Automatically return to idle after inactivity',
-                desc: 'Dismiss and unload idle voice session after the configured timeout.',
+                label: 'Return to idle after inactivity',
+                desc: 'Hide the overlay after the idle timeout.',
                 checked: autoIdleReturn,
                 onChange: (v: boolean) => {
                   setAutoIdleReturn(v);
@@ -1331,7 +1308,7 @@ export function VoiceSettingsPanel({
               },
               {
                 label: 'Show assistant launch indicator',
-                desc: 'Display the quick Ask Prism / active microphone indicator pill on the dashboard.',
+                desc: 'Show the quick microphone button on the dashboard.',
                 checked: showLaunchIndicator,
                 onChange: (v: boolean) => {
                   setShowLaunchIndicator(v);
@@ -1372,9 +1349,9 @@ export function VoiceSettingsPanel({
               />
             </div>
             <div>
-              <div className="text-xs font-medium text-white">Voice Preview &amp; Playback Test</div>
+              <div className="text-xs font-medium text-white">Voice Preview</div>
               <p className="mt-0.5 text-[11px] text-slate-400">
-                Synthesizes a sample phrase locally using sherpa-onnx ({selectedVoice}).
+                Sample voice: {selectedVoice}
               </p>
               {testError && <p className="mt-1 text-[11px] text-rose-300">{testError}</p>}
             </div>
@@ -1409,10 +1386,10 @@ export function VoiceSettingsPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <div className="text-xs font-medium text-slate-200">
-                Local Speech Models (User-Downloaded Only · Not Bundled)
+                Speech Models
               </div>
               <p className="text-[11px] text-slate-400">
-                Models are stored in your local app data folder and verified on install. Downloads only start when you click Download.
+                Downloaded on demand to local app data.
               </p>
             </div>
             <button
@@ -1465,25 +1442,11 @@ export function VoiceSettingsPanel({
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-black/25 px-3 py-2 text-xs"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-medium text-white">{k.name}</span>
-                    <span className="rounded bg-[#38bdf8]/15 px-1.5 py-0.5 font-mono text-[10px] text-[#38bdf8]">
-                      Wake Word · {k.license}
-                    </span>
-                    {k.installed ? (
-                      <span className="inline-flex items-center gap-1 rounded bg-[#00df81]/15 px-1.5 py-0.5 font-mono text-[10px] text-[#00df81]">
-                        <CheckCircle2 className="size-2.5" />
-                        Installed
-                      </span>
-                    ) : (
-                      <span className="rounded bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
-                        Missing · {k.size_mb} MB
-                      </span>
-                    )}
+                  <div className="font-medium text-white truncate">{k.name}</div>
+                  <div className="mt-0.5 font-mono text-[10.5px] text-slate-400">
+                    Wake word · {k.license} · {k.size_mb} MB
+                    {k.installed && <span className="text-[#00df81]"> · Installed</span>}
                   </div>
-                  {!compact && (
-                    <div className="mt-0.5 text-[10.5px] text-slate-400">{k.attribution}</div>
-                  )}
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -1517,25 +1480,11 @@ export function VoiceSettingsPanel({
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-black/25 px-3 py-2 text-xs"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-medium text-white">{m.name}</span>
-                    <span className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                      ASR · {m.license}
-                    </span>
-                    {m.installed ? (
-                      <span className="inline-flex items-center gap-1 rounded bg-[#00df81]/15 px-1.5 py-0.5 font-mono text-[10px] text-[#00df81]">
-                        <CheckCircle2 className="size-2.5" />
-                        Installed
-                      </span>
-                    ) : (
-                      <span className="rounded bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
-                        Missing · {m.size_mb} MB
-                      </span>
-                    )}
+                  <div className="font-medium text-white truncate">{m.name}</div>
+                  <div className="mt-0.5 font-mono text-[10.5px] text-slate-400">
+                    Speech-to-text · {m.license} · {m.size_mb} MB
+                    {m.installed && <span className="text-[#00df81]"> · Installed</span>}
                   </div>
-                  {!compact && (
-                    <div className="mt-0.5 text-[10.5px] text-slate-400">{m.attribution}</div>
-                  )}
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -1569,25 +1518,11 @@ export function VoiceSettingsPanel({
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-black/25 px-3 py-2 text-xs"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-medium text-white">{v.name}</span>
-                    <span className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                      TTS · {v.license}
-                    </span>
-                    {v.installed ? (
-                      <span className="inline-flex items-center gap-1 rounded bg-[#00df81]/15 px-1.5 py-0.5 font-mono text-[10px] text-[#00df81]">
-                        <CheckCircle2 className="size-2.5" />
-                        Installed
-                      </span>
-                    ) : (
-                      <span className="rounded bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
-                        Missing · {v.size_mb} MB
-                      </span>
-                    )}
+                  <div className="font-medium text-white truncate">{v.name}</div>
+                  <div className="mt-0.5 font-mono text-[10.5px] text-slate-400">
+                    Voice · {v.license} · {v.size_mb} MB
+                    {v.installed && <span className="text-[#00df81]"> · Installed</span>}
                   </div>
-                  {!compact && (
-                    <div className="mt-0.5 text-[10.5px] text-slate-400">{v.attribution}</div>
-                  )}
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -1618,15 +1553,9 @@ export function VoiceSettingsPanel({
         </div>
       </div>
 
-      <div className="rounded-xl border border-white/[0.07] bg-white/[0.02] px-4 py-3 text-[11.5px] leading-relaxed text-slate-300 space-y-1.5">
-        <div>
-          <span className="font-semibold text-white">Local privacy guarantee:</span>{' '}
-          Speech recognition and speech output run locally via sherpa-onnx, and recordings or transcripts are never persisted by default. Recognized transcripts are sent only to the currently selected PrismSpace agent provider (and stay offline only when using local Ollama).
-        </div>
-        {status?.excluded_voice_notice && (
-          <div className="text-[11px] text-slate-400">{status.excluded_voice_notice}</div>
-        )}
-      </div>
+      <p className="px-1 text-[11px] text-slate-400">
+        Audio runs locally in memory. Transcripts are sent only to your active AI provider.
+      </p>
     </div>
   );
 }
