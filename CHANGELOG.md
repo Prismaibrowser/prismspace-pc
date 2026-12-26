@@ -2,6 +2,14 @@
 
 All notable changes to the PrismSpace desktop application are documented in this file.
 
+## [0.1.1] - 2026-12-27
+
+### Highlights
+- **Local Voice Assistant & Ollama Provider**: Added turn-based local speech-to-text, wake-word detection (`"Prism"`), and Piper VITS text-to-speech via `sherpa-onnx` (`1.13.8` with built-in `espeak-ng` phonemization), plus first-class local Ollama model discovery, pulls, and agent routing without API keys.
+- **Evaluate & ORPO Improvement Loop**: Added structured run tracing, deterministic evaluation checks, isolated offline replay simulation, human approval gates, and a redesigned beginner-friendly **Evaluate** view with task quality charts, feedback readiness progress, and before/after comparison bars.
+- **Typed Decision Engine & Slim Desktop Builds**: Added a pre-execution typed decision layer with bundled distilled weights (`distilled_decision_weights.npz`) and lightweight default installers that exclude heavyweight ML training libraries.
+- **Provider Key Verification & UI Polish**: Fixed `/api/byok/verify` desktop sidecar verification (`httpx` import and safe error handling), simplified Onboarding and Settings copy, removed cluttered status badges and legacy migration prompts, and updated CI/packaging scripts.
+
 ## [0.1.0] - 2026-12-25
 
 ### Highlights

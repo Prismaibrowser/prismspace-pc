@@ -224,7 +224,7 @@ def _allowed_origins() -> list[str]:
 app = FastAPI(
     title="Hive Bridge API",
     description="Multi-Agent Harness for PrismSpace – powered by aden-hive/hive",
-    version="0.1.0",
+    version="0.1.1",
 )
 
 app.add_middleware(
@@ -4273,7 +4273,7 @@ async def health_check():
     """Liveness probe — used by the frontend to verify the backend is running."""
     return {
         "status": "ok",
-        "version": "0.1.0",
+        "version": "0.1.1",
         "agents": len(_agents),
         "ml_models": _ml_status() if _ML_AVAILABLE else {"loaded": False},
     }
