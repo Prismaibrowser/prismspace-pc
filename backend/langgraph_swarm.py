@@ -287,6 +287,7 @@ class SwarmGraphState(TypedDict, total=False):
     tab_mode: str
     tab_reason: str
     semantic_plan: dict[str, Any]
+    typed_decision: Optional[dict[str, Any]]
     execution_plan: list[dict[str, Any]]
     is_followup: bool
     approved: Optional[bool]
@@ -418,6 +419,15 @@ def build_swarm_graph(
 
         existing_plan = state.get("semantic_plan")
         existing_exec_plan = list(state.get("execution_plan") or [])
+        typed_decision = state.get("typed_decision") or {}
+        fast_single = bool(
+            typed_decision.get("skip_planning_overhead")
+            and max_agents == 1
+            and not _needs_browser_fetch(objective)
+            and not _is_coding_task(objective)
+            and not typed_decision.get("needs_browser")
+            and not typed_decision.get("needs_tools")
+        )
         if existing_plan and existing_plan.get("assignments"):
             plan = existing_plan
             execution_plan = (
@@ -427,6 +437,38 @@ def build_swarm_graph(
             )
             execution_plan = update_plan_step(execution_plan, step_id="step-plan", status="done", detail=f"{max_agents} worker{'s' if max_agents > 1 else ''}")
             log_fn(agent_id, "[LANGGRAPH] Restored semantic plan from checkpoint")
+        elif fast_single:
+            plan = {
+                "tab_mode": "same_tab",
+                "reason": "Typed decision fast-path: single direct worker without browser or multi-agent decomposition.",
+                "urls": [],
+                "clauses": [objective],
+                "assignments": [
+                    {
+                        "worker": "Agent-A",
+                        "role": "Direct Responder",
+                        "subtask": objective,
+                        "target_url": None,
+                        "tab_id": "shared-tab",
+                        "tab_label": "Direct",
+                    }
+                ],
+                "semantic_model": {"backend": f"decision:{typed_decision.get('decision_path', 'deterministic')}", "index_vectors": 0},
+            }
+            execution_plan = build_initial_execution_plan(objective, 1, plan, plan_completed=True)
+            execution_plan = update_plan_step(execution_plan, step_id="step-plan", status="done", detail="Fast-path · 1 worker")
+            if on_plan_fn is not None:
+                on_plan_fn(agent_id, execution_plan)
+            log_fn(agent_id, f"⚡ Typed decision ({typed_decision.get('task_category', 'simple_question')}): direct 1-worker execution; browser & multi-agent planner skipped")
+            return {
+                "semantic_plan": plan,
+                "execution_plan": execution_plan,
+                "tab_mode": "same_tab",
+                "tab_reason": plan["reason"],
+                "avoidance_guidance": "",
+                "last_node": "plan_node",
+                "error": None,
+            }
         else:
             log_fn(agent_id, f"Compiling LangGraph execution DAG for: <<{objective}>>")
             if not existing_exec_plan:

@@ -1,0 +1,6 @@
+# Optional dependencies for LAYA typed-decision backend (NOT bundled in default desktop installers)
+# Install separately on a desktop/server environment if opting into local LAYA inference:
+#   pip install -r backend/requirements-typed-decision.txt
+laya==0.6.0
+# Local checkpoints (e.g. convaiinnovations/laya or convaiinnovations/laya-typed-decisions)
+# must be downloaded explicitly by the operator and pointed to via `laya_checkpoint_path`.

@@ -46,6 +46,7 @@ import {
   ListTree,
   Lock,
   MessageSquare,
+  Mic,
   Plus,
   Radio,
   RefreshCw,
@@ -375,7 +376,21 @@ import { SwarmReplyBar } from './SwarmReplyBar';
 import GridLoader from '@/components/ui/smoothui/grid-loader';
 import { SwarmDagGraph } from './SwarmDagGraph';
 import { SwarmBrowserWindow } from './SwarmBrowserWindow';
+import { VoiceAssistantPanel } from './VoiceAssistantPanel';
+import { OrpoLoopPanel } from './OrpoLoopPanel';
+import { AgentDecisionTelemetryCard } from './DecisionEnginePanel';
 import { db, type AgentChatMessage } from '@/lib/db';
+import {
+  DEFAULT_VOICE_SETTINGS,
+  getAppSettings,
+  type AppSettings,
+  type VoiceSettings,
+} from '@/lib/desktop-settings';
+import {
+  getCachedOllamaBaseUrl,
+  getCachedOllamaModels,
+  type OllamaModelInfo,
+} from '@/lib/ollama-client';
 
 interface AgentSwarmProps {
   onClose: () => void;
@@ -403,10 +418,11 @@ const MODELS: Record<ModelProvider, string[]> = {
     'qwen/qwen-2.5-72b-instruct',
   ],
   deepseek: ['deepseek-chat', 'deepseek-reasoner'],
+  ollama: [],
 };
 
-function getProviderForModel(modelId: string): ModelProvider {
-  return getByokProviderForModel(modelId) as ModelProvider;
+function getProviderForModel(modelId: string, explicitProvider?: string): ModelProvider {
+  return getByokProviderForModel(modelId, explicitProvider) as ModelProvider;
 }
 
 const SWARM_MODEL_KEY = 'prism.agentSwarm.selectedModel';
@@ -529,12 +545,13 @@ function TransferProgress({ status, onCancel }: { status: TransferStatus | null;
 }
 
 // ── View types ──────────────────────────────────────────────────────────────
-type SwarmView = 'launch' | 'runs' | 'settings';
+type SwarmView = 'launch' | 'runs' | 'improvements' | 'settings';
 type InspectorTab = 'dag' | 'browser' | 'workspace' | 'logs' | 'checkpoints' | 'output';
 
 const VIEW_TABS: { id: SwarmView; label: string; icon: typeof Send }[] = [
   { id: 'launch', label: 'Mission', icon: Send },
   { id: 'runs', label: 'Runs', icon: Radio },
+  { id: 'improvements', label: 'Eval & ORPO', icon: Sparkles },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -593,6 +610,10 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   const [showByokModal, setShowByokModal] = useState(false);
   const manualNodeOverridesRef = useRef<boolean[]>([false, false, false, false]);
   const [storedKeys, setStoredKeys] = useState<Record<string, string>>({});
+  const [ollamaModels, setOllamaModels] = useState<OllamaModelInfo[]>([]);
+  const [appSettingsState, setAppSettingsState] = useState<AppSettings | null>(null);
+  const [showVoiceDrawer, setShowVoiceDrawer] = useState(false);
+  const [voiceTurnAgentId, setVoiceTurnAgentId] = useState<string | null>(null);
   const [chatSearchQuery, setChatSearchQuery] = useState('');
   const [launchRightTab, setLaunchRightTab] = useState<'history' | 'byok' | 'config'>('history');
 
@@ -685,24 +706,46 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
 
   useEffect(() => {
     setStoredKeys(getConfiguredProvidersSnapshot());
+    setOllamaModels(getCachedOllamaModels());
+    void getAppSettings()
+      .then((s) => setAppSettingsState(s))
+      .catch(() => undefined);
+
     const handleByokUpdated = () => {
       setStoredKeys(getConfiguredProvidersSnapshot());
     };
+    const handleOllamaUpdated = () => {
+      setOllamaModels(getCachedOllamaModels());
+    };
+    const handleSettingsUpdated = (evt: Event) => {
+      const next = (evt as CustomEvent<AppSettings>).detail;
+      if (next) setAppSettingsState(next);
+    };
+
     window.addEventListener('prism:byok-updated', handleByokUpdated);
+    window.addEventListener('prism:ollama-updated', handleOllamaUpdated);
+    window.addEventListener('prism:settings-updated', handleSettingsUpdated);
     window.addEventListener('storage', handleByokUpdated);
     return () => {
       window.removeEventListener('prism:byok-updated', handleByokUpdated);
+      window.removeEventListener('prism:ollama-updated', handleOllamaUpdated);
+      window.removeEventListener('prism:settings-updated', handleSettingsUpdated);
       window.removeEventListener('storage', handleByokUpdated);
     };
   }, []);
 
   const availablePromptModels = useMemo(() => {
-    return getAllPromptModels(storedKeys);
-  }, [storedKeys]);
+    return getAllPromptModels(storedKeys, ollamaModels);
+  }, [storedKeys, ollamaModels]);
 
   const configuredProviderCount = useMemo(() => {
     return BYOK_PROVIDERS.filter((p) => Boolean(storedKeys[p.id]?.trim())).length;
   }, [storedKeys]);
+
+  const ollamaBaseUrl =
+    appSettingsState?.ollama?.base_url || getCachedOllamaBaseUrl() || 'http://localhost:11434';
+
+  const voiceSettings: VoiceSettings = appSettingsState?.voice || DEFAULT_VOICE_SETTINGS;
 
   useEffect(() => {
     if (!availablePromptModels.length) return;
@@ -714,23 +757,27 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
     setWorkerModels((current) =>
       Array.from({ length: 4 }, (_, index) => {
         const cur = current[index];
+        const curProvider = cur ? getProviderForModel(cur) : 'nvidia';
+        if (curProvider === 'ollama' && ollamaModels.some((om) => om.id === cur)) {
+          return cur;
+        }
         const exists = Boolean(cur && availablePromptModels.some((item) => item.id === cur));
         if (!exists) return smartModels[index];
 
         // If BYOK keys exist and this node wasn't manually locked (or points at an unconfigured provider), adjust intelligently
-        const curProvider = getProviderForModel(cur);
-        if (configuredSet.size > 0 && (!manualNodeOverridesRef.current[index] || !configuredSet.has(curProvider))) {
+        if (configuredSet.size > 0 && (!manualNodeOverridesRef.current[index] || !configuredSet.has(curProvider as any))) {
           return smartModels[index];
         }
         return cur;
       }),
     );
 
-    if (configuredSet.size > 0 && !manualNodeOverridesRef.current[0]) {
+    const activeProv = getProviderForModel(workerModels[0] || model);
+    if (configuredSet.size > 0 && !manualNodeOverridesRef.current[0] && activeProv !== 'ollama') {
       setModel(smartModels[0]);
       setProvider(getProviderForModel(smartModels[0]));
     }
-  }, [availablePromptModels, storedKeys]);
+  }, [availablePromptModels, ollamaModels, storedKeys]);
 
   const workerModelOptions = useMemo(() => availablePromptModels.map((item) => ({
     value: item.id,
@@ -812,12 +859,17 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
     return () => window.clearTimeout(timer);
   }, [workerMode, objective, applyAutoIntelligence]);
 
-  // Load saved model preference (only honor it if user has no conflicting BYOK setup or if its provider has a configured key)
+  // Load saved model preference (only honor it if user has no conflicting BYOK setup or if its provider has a configured key / local Ollama)
   useEffect(() => {
     try {
       const saved = localStorage.getItem(SWARM_MODEL_KEY);
       if (saved && availablePromptModels.some((m) => m.id === saved)) {
         const savedProv = getProviderForModel(saved);
+        if (savedProv === 'ollama') {
+          setModel(saved);
+          setProvider('ollama');
+          return;
+        }
         const hasAnyByok = BYOK_PROVIDERS.some((p) => Boolean(storedKeys[p.id]?.trim()));
         const savedHasByok = Boolean(storedKeys[savedProv]?.trim());
         if (!hasAnyByok || savedHasByok) {
@@ -867,7 +919,10 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
         setObjective(q);
       }
       if (customEvent.detail?.model) {
-        handleModelChange(customEvent.detail.model, customEvent.detail.provider);
+        const pickedModel = customEvent.detail.model;
+        const pickedProv = customEvent.detail.provider || getProviderForModel(pickedModel);
+        handleModelChange(pickedModel, pickedProv);
+        setWorkerModels((current) => [pickedModel, ...current.slice(1)]);
       }
       if (isPdfPrompt) {
         setActiveView('runs');
@@ -884,9 +939,12 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
       const customEvent = e as CustomEvent<{ model?: string; provider?: string }>;
       if (customEvent.detail?.model && customEvent.detail.model !== model) {
         const targetModel = customEvent.detail.model;
-        const targetProv = (customEvent.detail.provider as ModelProvider) || getProviderForModel(targetModel);
+        const targetProv = (customEvent.detail.provider as ModelProvider) || getProviderForModel(targetModel, customEvent.detail.provider);
         setModel(targetModel);
         setProvider(targetProv);
+        if (!manualNodeOverridesRef.current[0]) {
+          setWorkerModels((current) => [targetModel, ...current.slice(1)]);
+        }
       }
     };
 
@@ -1226,6 +1284,115 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
     }
   }, []);
 
+  const handledPrismHandoffsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const applyPrismHandoff = async (payload: {
+      agentId?: string;
+      transcript?: string;
+      agent?: SwarmAgent;
+      chatHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    }) => {
+      if (!payload) return;
+      const agentId = (payload.agentId || '').trim();
+      const transcriptText = (payload.transcript || '').trim();
+      const handoffKey = agentId || `chat:${transcriptText}:${payload.chatHistory?.length || 0}`;
+      if (handledPrismHandoffsRef.current.has(handoffKey)) return;
+      handledPrismHandoffsRef.current.add(handoffKey);
+
+      try {
+        sessionStorage.removeItem('prism_pending_agent_handoff');
+      } catch {
+        // ignore
+      }
+
+      if (agentId) {
+        if (payload.agent) {
+          setAgents((prev) =>
+            prev.some((a) => a.id === agentId) ? prev : [payload.agent!, ...prev],
+          );
+        }
+        const sessionId = await createNewChat(transcriptText || 'Prism Voice Task');
+        const baseTs = Date.now();
+        for (let i = 0; i < (payload.chatHistory || []).length; i++) {
+          const item = payload.chatHistory![i];
+          await db.agent_chat_messages.add({
+            sessionId,
+            role: item.role,
+            content: item.content,
+            createdAt: baseTs + i,
+          });
+        }
+        if (transcriptText) {
+          await db.agent_chat_messages.add({
+            sessionId,
+            role: 'user',
+            content: transcriptText,
+            createdAt: baseTs + 100,
+          });
+        }
+        await db.agent_chat_messages.add({
+          sessionId,
+          role: 'assistant',
+          content: 'Swarm is running...',
+          agentId,
+          status: 'pending',
+          createdAt: baseTs + 101,
+        });
+        setSelectedId(agentId);
+        setActiveView('runs');
+        setRunsSubTab('agents');
+        void refresh();
+        return;
+      }
+
+      // Floating Q&A conversation promoted to PrismSpace without launching a duplicate task
+      if (payload.chatHistory && payload.chatHistory.length > 0) {
+        const seed =
+          payload.chatHistory.find((m) => m.role === 'user')?.content ||
+          transcriptText ||
+          'Prism Conversation';
+        const sessionId = await createNewChat(seed);
+        const baseTs = Date.now();
+        for (let i = 0; i < payload.chatHistory.length; i++) {
+          const item = payload.chatHistory[i];
+          await db.agent_chat_messages.add({
+            sessionId,
+            role: item.role,
+            content: item.content,
+            status: item.role === 'assistant' ? 'completed' : undefined,
+            createdAt: baseTs + i,
+          });
+        }
+        setActiveView('runs');
+        setRunsSubTab('chat');
+      } else if (transcriptText) {
+        setObjective(transcriptText);
+        setActiveView('launch');
+      }
+    };
+
+    try {
+      const pendingRaw = sessionStorage.getItem('prism_pending_agent_handoff');
+      if (pendingRaw) {
+        const parsed = JSON.parse(pendingRaw);
+        void applyPrismHandoff(parsed);
+      }
+    } catch {
+      // ignore
+    }
+
+    const onNavigateAgent = (e: Event) => {
+      const detail = (e as CustomEvent).detail;
+      if (detail) {
+        void applyPrismHandoff(detail);
+      }
+    };
+    window.addEventListener('prism:navigate-agent', onNavigateAgent);
+    return () => {
+      window.removeEventListener('prism:navigate-agent', onNavigateAgent);
+    };
+  }, [createNewChat, refresh]);
+
   const handleResumeRun = useCallback(
     async (agent: SwarmAgent, checkpointId?: string) => {
       setResumingId(agent.id);
@@ -1430,15 +1597,15 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
     customPrompt?: string,
     customModel?: string,
     customProvider?: ModelProvider,
-  ) => {
+  ): Promise<string | null> => {
     e?.preventDefault();
     const textToLaunch = customPrompt !== undefined ? customPrompt : objective;
     const trimmedObjective = textToLaunch.trim();
-    if (!trimmedObjective || launching) return;
+    if (!trimmedObjective || launching) return null;
 
     if (backendOnline === false) {
       toast.error('Agent Swarm backend is offline. Start it with: .\\backend\\start.ps1');
-      return;
+      return null;
     }
 
     setLaunching(true);
@@ -1477,16 +1644,17 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
 
       const launchWorkerModels = workerModels.slice(0, launchMaxAgents).map((workerModel, index) => {
         const wModel = index === 0 && customModel ? customModel : workerModel;
-        const wProvider = (index === 0 && customProvider ? customProvider : getProviderForModel(workerModel)) as ModelProvider;
+        const wProvider = (index === 0 && customProvider ? customProvider : getProviderForModel(wModel)) as ModelProvider;
         return {
           model: wModel,
           provider: wProvider,
-          api_key: getStoredApiKey(wProvider) || undefined,
+          api_key: wProvider === 'ollama' ? undefined : getStoredApiKey(wProvider) || undefined,
         };
       });
       const launchModel = launchWorkerModels[0]?.model || customModel || model;
       const launchProvider = launchWorkerModels[0]?.provider || customProvider || provider || getProviderForModel(launchModel);
-      const byokApiKey = getStoredApiKey(launchProvider);
+      const byokApiKey = launchProvider === 'ollama' ? undefined : getStoredApiKey(launchProvider);
+      const usesOllama = launchProvider === 'ollama' || launchWorkerModels.some((wm) => wm.provider === 'ollama');
 
       const payload: CreateAgentPayload = {
         objective: trimmedObjective,
@@ -1496,12 +1664,14 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
         worker_mode: workerMode,
         human_in_loop: hitl,
         api_key: byokApiKey || undefined,
+        ollama_base_url: usesOllama ? ollamaBaseUrl : undefined,
         chat_history: priorMessages.slice(-16).map((message) => ({
           role: message.role,
           content: message.content,
         })),
         worker_models: launchWorkerModels,
         selected_skills: selectedSkills.length > 0 ? selectedSkills : undefined,
+        decision_config: appSettingsState?.decision_engine,
       };
       const agent = await createAgent(payload);
       await db.agent_chat_messages.add({
@@ -1519,6 +1689,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
         setInspectorTab('logs');
       }
       await refresh();
+      return agent.id;
     } catch (error) {
       console.error('Failed to launch swarm:', error);
       toast.error(error instanceof Error ? error.message : 'Failed to launch swarm');
@@ -1534,6 +1705,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
           createdAt: Date.now(),
         });
       }
+      return null;
     } finally {
       setLaunching(false);
     }
@@ -2028,6 +2200,20 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
         <div className="flex items-center gap-2">
           <button
             type="button"
+            onClick={() => setShowVoiceDrawer((prev) => !prev)}
+            className={cn(
+              'inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-all active:scale-[0.97] cursor-pointer',
+              showVoiceDrawer
+                ? 'border-[#00df81]/40 bg-[#00df81]/20 text-[#00df81]'
+                : 'border-white/[0.08] bg-white/[0.04] text-white/85 hover:bg-white/[0.08]',
+            )}
+            title="Turn-based local voice assistant (sherpa-onnx)"
+          >
+            <Mic className="size-3.5 text-[#00df81]" />
+            Voice
+          </button>
+          <button
+            type="button"
             onClick={() => createNewChat()}
             className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-white/85 transition-all hover:bg-white/[0.08] active:scale-[0.97] cursor-pointer"
           >
@@ -2175,7 +2361,12 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                             </div>
                             <SwarmModelSelect
                               value={workerModel}
-                              onChange={(value) => handleWorkerModelChange(index, value)}
+                              onChange={(value, prov) => {
+                                handleWorkerModelChange(index, value);
+                                if (index === 0) {
+                                  handleModelChange(value, prov || getProviderForModel(value));
+                                }
+                              }}
                               models={availablePromptModels}
                               onOpenByok={() => setShowByokModal(true)}
                               className="w-full"
@@ -2459,8 +2650,35 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                   {launchRightTab === 'byok' && (
                     <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
                       <p className="text-[11px] text-white/45 px-0.5">
-                        Secured in OS credential storage.
+                        Cloud keys stored in OS credential storage. Local Ollama requires no API key.
                       </p>
+
+                      <div className="flex items-center justify-between rounded-lg border border-emerald-400/25 bg-emerald-400/10 px-3 py-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="font-medium text-emerald-200 flex items-center gap-1.5">
+                            <Cpu className="size-3.5 text-[#00df81]" />
+                            Ollama (Local · No BYOK)
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-300 truncate">
+                            {ollamaModels.length > 0
+                              ? `${ollamaModels.length} local model${ollamaModels.length === 1 ? '' : 's'} ready`
+                              : appSettingsState?.ollama?.enabled
+                              ? 'Enabled — no local models detected yet'
+                              : 'Optional local AI — open Settings -> Local AI'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            window.dispatchEvent(
+                              new CustomEvent('prism:open-settings', { detail: { section: 'ollama' } }),
+                            )
+                          }
+                          className="rounded-md bg-white/[0.08] px-2.5 py-1 text-[11px] text-white hover:bg-white/[0.14] cursor-pointer"
+                        >
+                          Configure
+                        </button>
+                      </div>
 
                       <div className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.07] bg-black/25">
                         {BYOK_PROVIDERS.map((prov) => {
@@ -3124,6 +3342,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           </div>
                         </div>
                         <div className="min-h-0 overflow-y-auto p-4 font-mono text-xs">
+                          <AgentDecisionTelemetryCard agent={selectedAgent} />
                           <SwarmExecutionPlan agent={selectedAgent} className="mb-4 font-sans" />
                           <div className="mb-3 flex items-center justify-between border-b border-white/[0.07] pb-2 font-sans">
                             <span className="text-xs font-medium text-white/50">Logs</span>
@@ -3556,6 +3775,26 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
               </div>
         </motion.div>
 
+        {/* ═══════ IMPROVEMENTS VIEW: TRACE -> EVAL -> REPLAY -> GATE ═══════ */}
+        <motion.div
+          aria-hidden={activeView !== 'improvements'}
+          initial={false}
+          animate={{
+            opacity: activeView === 'improvements' ? 1 : 0,
+            y: activeView === 'improvements' ? 0 : 8,
+            scale: activeView === 'improvements' ? 1 : 0.994,
+          }}
+          transition={{ duration: 0.24, ease: [0.32, 0.72, 0, 1] }}
+          className={`absolute inset-0 flex h-full min-h-0 flex-col overflow-hidden ${
+            activeView === 'improvements' ? 'pointer-events-auto z-10' : 'pointer-events-none z-0'
+          }`}
+          style={{ willChange: 'transform, opacity' }}
+        >
+          {activeView === 'improvements' && (
+            <OrpoLoopPanel initialRunId={selectedId} backendOnline={backendOnline} />
+          )}
+        </motion.div>
+
         {/* ═══════ SETTINGS VIEW: EXTENSIVE MCP HUB ═══════ */}
         <motion.div
           aria-hidden={activeView !== 'settings'}
@@ -3830,15 +4069,25 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                     <ShieldCheck className="size-4 text-[#30d158]" />
                     <h3 className="text-sm font-semibold text-white">Run Memory</h3>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void refreshRunMemory()}
-                    disabled={loadingMemory}
-                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 text-[11px] font-medium text-white/65 transition-colors hover:bg-white/[0.08] hover:text-white cursor-pointer"
-                  >
-                    <RefreshCw className={cn('size-3', loadingMemory && 'animate-spin')} />
-                    Refresh
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setActiveView('improvements')}
+                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2 text-[11px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 cursor-pointer"
+                    >
+                      <Sparkles className="size-3" />
+                      Open Loop
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void refreshRunMemory()}
+                      disabled={loadingMemory}
+                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2 text-[11px] font-medium text-white/65 transition-colors hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                    >
+                      <RefreshCw className={cn('size-3', loadingMemory && 'animate-spin')} />
+                      Refresh
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-3 gap-2">
@@ -4629,6 +4878,44 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
         onClose={() => setShowByokModal(false)}
         initialProvider={getProviderForModel(model)}
       />
+
+      {/* ── Floating Turn-Based Local Voice Assistant Drawer ── */}
+      {showVoiceDrawer && (
+        <div className="fixed bottom-5 right-5 z-[1200] w-[420px] max-w-[calc(100vw-24px)]">
+          <VoiceAssistantPanel
+            voiceSettings={voiceSettings}
+            selectedModel={workerModels[0] || model}
+            selectedProvider={getProviderForModel(workerModels[0] || model, provider)}
+            activeAgentId={voiceTurnAgentId || selectedAgent?.id || null}
+            activeAgentStatus={
+              (agents.find((a) => a.id === voiceTurnAgentId) || selectedAgent)?.status || null
+            }
+            activeAgentResult={
+              (agents.find((a) => a.id === voiceTurnAgentId) || selectedAgent)?.result || null
+            }
+            onLaunchVoicePrompt={async (transcript) => {
+              const targetModel = workerModels[0] || model;
+              const targetProvider = getProviderForModel(targetModel, provider);
+              const id = await handleLaunch(undefined, transcript, targetModel, targetProvider);
+              if (id) setVoiceTurnAgentId(id);
+              return id;
+            }}
+            onCancelActiveAgent={async () => {
+              const target =
+                agents.find((a) => a.id === voiceTurnAgentId) || selectedAgent;
+              if (target) {
+                await handleStopRun(target);
+              }
+            }}
+            onOpenVoiceSettings={() => {
+              window.dispatchEvent(
+                new CustomEvent('prism:open-settings', { detail: { section: 'voice' } }),
+              );
+            }}
+            onClose={() => setShowVoiceDrawer(false)}
+          />
+        </div>
+      )}
     </div>
   );
 }

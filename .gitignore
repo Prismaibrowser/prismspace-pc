@@ -83,4 +83,8 @@ backend/.swarm_runs.db*
 backend/hive_runs.db*
 backend/.orpo_memory.db*
 backend/.workspaces/
+backend/.typed_decision_calibration.json
+.typed-decision-venv/
+.typed-decision-checkpoints/
+backend/benchmarks/latest_*.json
 

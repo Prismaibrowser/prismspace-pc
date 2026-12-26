@@ -74,6 +74,8 @@ def main() -> int:
         # valid standard handles.
         "--console",
     ]
+    if on_linux and shutil.which("strip"):
+        command.append("--strip")
 
     for module in (
         "execution_plan",
@@ -88,6 +90,12 @@ def main() -> int:
         "desktop_mcp_config",
         "legacy_data_migration",
         "user_secrets",
+        "ollama_provider",
+        "voice_service",
+        "sherpa_onnx",
+        "decision_engine",
+        "distilled_decision_model",
+        "typed_decision_adapter",
         "fastapi",
         "fastapi.middleware.cors",
         "fastapi.responses",
@@ -110,10 +118,6 @@ def main() -> int:
         "langgraph.checkpoint.sqlite",
         "playwright.async_api",
         "playwright.sync_api",
-        "sklearn.impute",
-        "sklearn.compose",
-        "sklearn.pipeline",
-        "sklearn.feature_extraction.text",
     ):
         command.extend(("--hidden-import", module))
 
@@ -122,15 +126,35 @@ def main() -> int:
         "uvicorn",
         "cryptography",
         "prometheus_fastapi_instrumentator",
-        "faiss",
         "langgraph",
         "playwright",
         "groq",
         "openai",
         "google.genai",
         "anthropic",
+        "sherpa_onnx",
     ):
         command.extend(("--collect-all", package))
+
+    # Never bundle optional heavyweight LAYA/ML checkpoints or libraries into default desktop installers.
+    # Runtime uses deterministic decision engine + ORPO hybrid_local SQLite scoring when models aren't bundled.
+    for excluded in (
+        "laya",
+        "torch",
+        "transformers",
+        "huggingface_hub",
+        "vegaml",
+        "trl",
+        "peft",
+        "faiss",
+        "pandas",
+        "scipy",
+        "sklearn",
+        "xgboost",
+        "joblib",
+        "matplotlib",
+    ):
+        command.extend(("--exclude-module", excluded))
 
     # Include only non-secret runtime templates. Never bundle backend/.env,
     # local SQLite files, virtual environments, or user data.
@@ -138,6 +162,9 @@ def main() -> int:
     command.extend(
         ("--add-data", f"{BACKEND / 'muliti-agent.py'}{separator}.")
     )
+    distilled_weights = BACKEND / "distilled_decision_weights.npz"
+    if distilled_weights.is_file():
+        command.extend(("--add-data", f"{distilled_weights}{separator}."))
     template = BACKEND / "hive" / "tools" / "mcp_servers.json"
     if template.is_file():
         command.extend(("--add-data", f"{template}{separator}backend/hive/tools"))

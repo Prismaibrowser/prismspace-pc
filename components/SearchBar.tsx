@@ -22,11 +22,13 @@ import { motion } from 'motion/react';
 import { AgentOrb } from './AgentOrb';
 import {
   BYOK_PROVIDERS,
+  OLLAMA_LOCAL_PROVIDER,
   getConfiguredProvidersSnapshot,
   getAllPromptModels,
   getProviderForModel,
-  type ByokProviderId,
+  type AiProviderId,
 } from '@/lib/byok-storage';
+import { getCachedOllamaModels, type OllamaModelInfo } from '@/lib/ollama-client';
 import { ByokModal, getProviderIcon } from './ByokModal';
 import { getModelIcon } from '@/components/kokonutui/ai-prompt';
 import { Check, Search as SearchIconLucide, KeyRound, X } from 'lucide-react';
@@ -222,8 +224,9 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
   const [modelDropdownOpen, setModelDropdownOpen] = useState(false);
   const [swarmModelId, setSwarmModelId] = useState<string>(DEFAULT_SWARM_MODEL);
   const [storedKeys, setStoredKeys] = useState<Record<string, string>>({});
+  const [ollamaModels, setOllamaModels] = useState<OllamaModelInfo[]>([]);
   const [modelSearchQuery, setModelSearchQuery] = useState('');
-  const [providerFilter, setProviderFilter] = useState<'all' | ByokProviderId>('all');
+  const [providerFilter, setProviderFilter] = useState<'all' | AiProviderId>('all');
   const [showByokModal, setShowByokModal] = useState(false);
   const [modelDropdownPlacement, setModelDropdownPlacement] = useState<'top' | 'bottom'>('top');
   const [engineDropdownPlacement, setEngineDropdownPlacement] = useState<'top' | 'bottom'>('top');
@@ -246,6 +249,7 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
       const savedModel = localStorage.getItem(SWARM_MODEL_KEY);
       if (savedModel) setSwarmModelId(savedModel);
       setStoredKeys(getConfiguredProvidersSnapshot());
+      setOllamaModels(getCachedOllamaModels());
     } catch {
       // ignore
     }
@@ -264,12 +268,18 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
       setStoredKeys(getConfiguredProvidersSnapshot());
     };
 
+    const handleOllamaUpdated = () => {
+      setOllamaModels(getCachedOllamaModels());
+    };
+
     window.addEventListener('prism:model-updated', handleModelUpdated);
     window.addEventListener('prism:byok-updated', handleByokUpdated);
+    window.addEventListener('prism:ollama-updated', handleOllamaUpdated);
     window.addEventListener('storage', handleByokUpdated);
     return () => {
       window.removeEventListener('prism:model-updated', handleModelUpdated);
       window.removeEventListener('prism:byok-updated', handleByokUpdated);
+      window.removeEventListener('prism:ollama-updated', handleOllamaUpdated);
       window.removeEventListener('storage', handleByokUpdated);
     };
   }, []);
@@ -307,8 +317,8 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
   }, []);
 
   const availablePromptModels = useMemo(() => {
-    return getAllPromptModels(storedKeys);
-  }, [storedKeys]);
+    return getAllPromptModels(storedKeys, ollamaModels);
+  }, [storedKeys, ollamaModels]);
 
   const activeModelSpec = useMemo(() => {
     return (
@@ -316,14 +326,16 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
       availablePromptModels[0] || {
         id: DEFAULT_SWARM_MODEL,
         name: 'Nemotron 3.5 30B',
-        provider: 'nvidia' as ByokProviderId,
+        provider: 'nvidia' as AiProviderId,
         badge: 'Thinking',
         hasCustomKey: false,
+        isLocal: false,
       }
     );
   }, [availablePromptModels, swarmModelId]);
 
   const activeProviderConfig = useMemo(() => {
+    if (activeModelSpec.provider === 'ollama') return OLLAMA_LOCAL_PROVIDER;
     return (
       BYOK_PROVIDERS.find((p) => p.id === activeModelSpec.provider) ||
       BYOK_PROVIDERS[0]
@@ -897,6 +909,7 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
                     >
                       {[
                         { id: 'all', label: 'All' },
+                        { id: 'ollama', label: 'Ollama (Local)' },
                         ...BYOK_PROVIDERS.map((p) => ({
                           id: p.id,
                           label: p.name.replace(' Claude', '').replace(' Cloud', ''),
@@ -930,10 +943,13 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
                       ) : (
                         filteredModels.map((m) => {
                           const isSelected = m.id === swarmModelId;
-                          const provConfig = BYOK_PROVIDERS.find((p) => p.id === m.provider);
+                          const provConfig =
+                            m.provider === 'ollama'
+                              ? OLLAMA_LOCAL_PROVIDER
+                              : BYOK_PROVIDERS.find((p) => p.id === m.provider);
                           return (
                             <button
-                              key={m.id}
+                              key={`${m.provider}:${m.id}`}
                               type="button"
                               onClick={() => handleModelSelect(m.id)}
                               className="w-full flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-[7px] text-left transition-all group cursor-pointer"
@@ -960,7 +976,14 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
                                     >
                                       {m.name}
                                     </span>
-                                    {m.hasCustomKey && (
+                                    {m.isLocal || m.provider === 'ollama' ? (
+                                      <span
+                                        title="Local Ollama model — no API key needed"
+                                        className="inline-flex items-center gap-0.5 px-1 py-[0.5px] rounded text-[7px] font-mono font-[700] bg-emerald-400/15 text-emerald-300 border border-emerald-400/35 leading-none flex-shrink-0"
+                                      >
+                                        LOCAL
+                                      </span>
+                                    ) : m.hasCustomKey && (
                                       <span
                                         title="Key configured"
                                         className="inline-flex items-center gap-0.5 px-1 py-[0.5px] rounded text-[7px] font-mono font-[700] bg-[#00df81]/15 text-[#00df81] border border-[#00df81]/30 leading-none flex-shrink-0"

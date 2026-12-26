@@ -20,6 +20,7 @@ No GPU or base-model download is required.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -27,25 +28,55 @@ import os
 import re
 import sqlite3
 import threading
+import uuid
 from collections import Counter
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from .loop_engine import (
+    MAX_TRACE_RUNS,
+    compute_pair_hash,
+    deterministic_split_for_prompt_hash,
+    evaluate_policy_candidate_replay,
+    normalize_prompt_key,
+    probe_training_capabilities,
+    redact_payload,
+    redact_sensitive_text,
+    validate_orpo_dataset_splits,
+    validate_preference_record,
+)
+
 LOG = logging.getLogger("orpo_reward_service")
 
 ORPO_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ORPO_DIR.parent.parent.parent
 ARTIFACTS_DIR = ORPO_DIR / "artifacts"
-DEFAULT_DB_PATH = Path(
-    os.environ.get("PRISM_ORPO_DB_PATH")
-    or str(REPO_ROOT / "backend" / ".orpo_memory.db")
-)
-DEFAULT_PREF_JSONL = Path(
-    os.environ.get("PRISM_ORPO_PREF_JSONL")
-    or str(ORPO_DIR / "datasets" / "runtime_preferences.jsonl")
-)
+
+
+def _resolve_default_db_path() -> Path:
+    explicit = os.environ.get("PRISM_ORPO_DB_PATH")
+    if explicit:
+        return Path(explicit)
+    data_dir = os.environ.get("PRISM_DATA_DIR")
+    if data_dir:
+        return Path(data_dir) / ".orpo_memory.db"
+    return REPO_ROOT / "backend" / ".orpo_memory.db"
+
+
+def _resolve_default_pref_jsonl() -> Path:
+    explicit = os.environ.get("PRISM_ORPO_PREF_JSONL")
+    if explicit:
+        return Path(explicit)
+    data_dir = os.environ.get("PRISM_DATA_DIR")
+    if data_dir:
+        return Path(data_dir) / "orpo_runtime_preferences.jsonl"
+    return ORPO_DIR / "datasets" / "runtime_preferences.jsonl"
+
+
+DEFAULT_DB_PATH = _resolve_default_db_path()
+DEFAULT_PREF_JSONL = _resolve_default_pref_jsonl()
 
 _STOPWORDS = {
     "a", "an", "the", "to", "of", "for", "and", "or", "in", "on", "with",
@@ -206,8 +237,8 @@ class ORPORewardService:
         pref_jsonl_path: Optional[Path] = None,
         artifacts_dir: Optional[Path] = None,
     ) -> None:
-        self.db_path = Path(db_path) if db_path else DEFAULT_DB_PATH
-        self.pref_jsonl_path = Path(pref_jsonl_path) if pref_jsonl_path else DEFAULT_PREF_JSONL
+        self.db_path = Path(db_path) if db_path else _resolve_default_db_path()
+        self.pref_jsonl_path = Path(pref_jsonl_path) if pref_jsonl_path else _resolve_default_pref_jsonl()
         self.artifacts_dir = Path(artifacts_dir) if artifacts_dir else ARTIFACTS_DIR
         self._lock = threading.RLock()
         self._meta = _load_artifact_metadata(self.artifacts_dir)
@@ -276,9 +307,32 @@ class ORPORewardService:
                         reward_chosen REAL,
                         reward_rejected REAL,
                         run_id TEXT NOT NULL DEFAULT '',
+                        content_hash TEXT NOT NULL DEFAULT '',
+                        prompt_group_hash TEXT NOT NULL DEFAULT '',
+                        split TEXT NOT NULL DEFAULT 'train',
+                        comparison_basis TEXT NOT NULL DEFAULT 'curated_import',
+                        validated INTEGER NOT NULL DEFAULT 1,
                         created_at TEXT NOT NULL
                     )
                     """
+                )
+                existing_cols = {
+                    row[1] for row in conn.execute("PRAGMA table_info(preference_pairs)").fetchall()
+                }
+                for col_name, col_def in (
+                    ("content_hash", "TEXT NOT NULL DEFAULT ''"),
+                    ("prompt_group_hash", "TEXT NOT NULL DEFAULT ''"),
+                    ("split", "TEXT NOT NULL DEFAULT 'train'"),
+                    ("comparison_basis", "TEXT NOT NULL DEFAULT 'curated_import'"),
+                    ("validated", "INTEGER NOT NULL DEFAULT 1"),
+                ):
+                    if col_name not in existing_cols:
+                        conn.execute(f"ALTER TABLE preference_pairs ADD COLUMN {col_name} {col_def}")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_pref_content_hash ON preference_pairs(content_hash)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_pref_prompt_split ON preference_pairs(prompt_group_hash, split)"
                 )
                 conn.execute(
                     """
@@ -298,6 +352,152 @@ class ORPORewardService:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_run_rewards_run_id ON run_rewards(run_id)"
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS run_summaries (
+                        run_id TEXT PRIMARY KEY,
+                        objective TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT 'running',
+                        provider TEXT NOT NULL DEFAULT '',
+                        model TEXT NOT NULL DEFAULT '',
+                        task_mode TEXT NOT NULL DEFAULT 'general',
+                        started_at TEXT NOT NULL,
+                        ended_at TEXT,
+                        duration_ms REAL,
+                        tokens_input INTEGER,
+                        tokens_output INTEGER,
+                        cost_usd REAL,
+                        tool_calls INTEGER NOT NULL DEFAULT 0,
+                        tool_errors INTEGER NOT NULL DEFAULT 0,
+                        retries INTEGER NOT NULL DEFAULT 0,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS run_traces (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        run_id TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        ts TEXT NOT NULL,
+                        event_type TEXT NOT NULL,
+                        worker TEXT NOT NULL DEFAULT '',
+                        provider TEXT NOT NULL DEFAULT '',
+                        model TEXT NOT NULL DEFAULT '',
+                        tool_name TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL DEFAULT '',
+                        input_summary TEXT NOT NULL DEFAULT '',
+                        output_summary TEXT NOT NULL DEFAULT '',
+                        error_text TEXT NOT NULL DEFAULT '',
+                        latency_ms REAL,
+                        tokens_input INTEGER,
+                        tokens_output INTEGER,
+                        cost_usd REAL,
+                        metadata_json TEXT NOT NULL DEFAULT '{}'
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_run_traces_run_seq ON run_traces(run_id, seq)"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS run_evaluations (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        run_id TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        score REAL,
+                        passed INTEGER NOT NULL,
+                        reason TEXT NOT NULL DEFAULT '',
+                        evaluator TEXT NOT NULL,
+                        evaluator_version TEXT NOT NULL DEFAULT '1.0.0',
+                        provenance_kind TEXT NOT NULL,
+                        signals_json TEXT NOT NULL DEFAULT '{}'
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_run_evals_run_id ON run_evaluations(run_id, id DESC)"
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS improvement_candidates (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        candidate_id TEXT NOT NULL UNIQUE,
+                        title TEXT NOT NULL,
+                        description TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL,
+                        base_model TEXT NOT NULL DEFAULT '',
+                        adapter_dir TEXT NOT NULL DEFAULT '',
+                        split_manifest_json TEXT NOT NULL DEFAULT '{}',
+                        candidate_config_json TEXT NOT NULL DEFAULT '{}',
+                        replay_report_json TEXT NOT NULL DEFAULT '{}',
+                        baseline_score REAL,
+                        candidate_score REAL,
+                        regression_passed INTEGER NOT NULL DEFAULT 0,
+                        gate_passed INTEGER NOT NULL DEFAULT 0,
+                        gate_reasons_json TEXT NOT NULL DEFAULT '[]',
+                        approved_by TEXT,
+                        approval_note TEXT,
+                        approved_at TEXT,
+                        rejected_reason TEXT,
+                        rejected_at TEXT,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS training_jobs (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id TEXT NOT NULL UNIQUE,
+                        mode TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        base_model TEXT NOT NULL DEFAULT '',
+                        output_dir TEXT NOT NULL DEFAULT '',
+                        manifest_json TEXT NOT NULL DEFAULT '{}',
+                        evaluation_report_json TEXT NOT NULL DEFAULT '{}',
+                        error_text TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        completed_at TEXT
+                    )
+                    """
+                )
+                # Backfill hashes & deterministic leakage-free splits for any legacy preference rows
+                legacy_rows = conn.execute(
+                    "SELECT id, prompt, chosen, rejected, source, content_hash, prompt_group_hash FROM preference_pairs"
+                ).fetchall()
+                seen_hashes: set[str] = set()
+                group_splits: dict[str, str] = {}
+                for row in legacy_rows:
+                    p_txt = redact_sensitive_text(row["prompt"], max_chars=2000)
+                    c_txt = redact_sensitive_text(row["chosen"], max_chars=6000)
+                    r_txt = redact_sensitive_text(row["rejected"], max_chars=6000)
+                    p_group = row["prompt_group_hash"] or normalize_prompt_key(p_txt)
+                    c_hash = row["content_hash"] or compute_pair_hash(p_txt, c_txt, r_txt)
+                    assigned_split = group_splits.get(p_group) or deterministic_split_for_prompt_hash(p_group)
+                    group_splits[p_group] = assigned_split
+                    is_valid = 1 if (
+                        len(p_txt.strip()) >= 8
+                        and len(c_txt.strip()) >= 12
+                        and len(r_txt.strip()) >= 12
+                        and c_txt.strip() != r_txt.strip()
+                        and c_hash not in seen_hashes
+                        and not (r_txt.strip().lower().startswith("previous failed attempt") and len(r_txt.strip()) < 120)
+                    ) else 0
+                    seen_hashes.add(c_hash)
+                    if not row["content_hash"] or not row["prompt_group_hash"]:
+                        conn.execute(
+                            """
+                            UPDATE preference_pairs
+                            SET prompt = ?, chosen = ?, rejected = ?, content_hash = ?,
+                                prompt_group_hash = ?, split = ?, validated = ?
+                            WHERE id = ?
+                            """,
+                            (p_txt, c_txt, r_txt, c_hash, p_group, assigned_split, is_valid, int(row["id"])),
+                        )
                 conn.commit()
             finally:
                 conn.close()
@@ -357,12 +557,14 @@ class ORPORewardService:
         fix_hint: str = "",
         reward_score: float = 0.2,
     ) -> int:
-        prompt_clean = (prompt or "").strip()
-        err_clean = _compact(error_summary, 400)
+        prompt_clean = redact_sensitive_text((prompt or "").strip(), max_chars=1200)
+        err_clean = redact_sensitive_text(_compact(error_summary, 400), max_chars=400)
+        failed_clean = redact_sensitive_text(_compact(failed_path, 260), max_chars=260)
+        hint_clean = redact_sensitive_text((fix_hint or "").strip(), max_chars=300)
         if not prompt_clean or not err_clean:
             return -1
         prompt_norm = _normalize_text(prompt_clean)[:500]
-        err_sig = extract_error_signature(err_clean, failed_path=failed_path)
+        err_sig = extract_error_signature(err_clean, failed_path=failed_clean)
         now = _utc_now()
 
         with self._lock:
@@ -379,7 +581,7 @@ class ORPORewardService:
                 ).fetchone()
                 if existing:
                     new_hits = int(existing["hits"]) + 1
-                    new_hint = fix_hint.strip() or existing["fix_hint"]
+                    new_hint = hint_clean or existing["fix_hint"]
                     new_err = err_clean if len(err_clean) >= len(existing["error_summary"]) else existing["error_summary"]
                     new_score = min(float(existing["reward_score"]), float(reward_score))
                     conn.execute(
@@ -393,7 +595,7 @@ class ORPORewardService:
                             new_hits,
                             new_hint,
                             new_err,
-                            _compact(failed_path, 260),
+                            failed_clean,
                             new_score,
                             now,
                             worker,
@@ -644,28 +846,87 @@ class ORPORewardService:
         reward_chosen: Optional[float] = None,
         reward_rejected: Optional[float] = None,
         run_id: str = "",
+        comparison_basis: Optional[str] = None,
     ) -> int:
-        p = (prompt or "").strip()
-        c = (chosen or "").strip()
-        r = (rejected or "").strip()
-        if not p or not c or not r or c == r:
-            return -1
+        res = self.insert_validated_preference_pair(
+            prompt=prompt,
+            chosen=chosen,
+            rejected=rejected,
+            source=source,
+            comparison_basis=comparison_basis or source,
+            worker=worker,
+            provider=provider,
+            model=model,
+            reward_chosen=reward_chosen,
+            reward_rejected=reward_rejected,
+            run_id=run_id,
+        )
+        return int(res.get("pair_id") or -1)
 
+    def insert_validated_preference_pair(
+        self,
+        *,
+        prompt: str,
+        chosen: str,
+        rejected: str,
+        source: str = "runtime",
+        comparison_basis: str = "user_correction",
+        worker: str = "",
+        provider: str = "",
+        model: str = "",
+        reward_chosen: Optional[float] = None,
+        reward_rejected: Optional[float] = None,
+        run_id: str = "",
+    ) -> dict[str, Any]:
+        ok, err_reason, cleaned = validate_preference_record(
+            prompt,
+            chosen,
+            rejected,
+            comparison_basis=comparison_basis,
+        )
+        if not ok:
+            return {"inserted": False, "duplicate": False, "pair_id": -1, "error": err_reason}
+
+        p = cleaned["prompt"][:2000]
+        c = cleaned["chosen"][:8000]
+        r = cleaned["rejected"][:8000]
+        c_hash = cleaned["content_hash"]
+        p_group = cleaned["prompt_group_hash"]
         now = _utc_now()
+
         with self._lock:
             conn = self._connect()
             try:
+                dup = conn.execute(
+                    "SELECT id, split FROM preference_pairs WHERE content_hash = ? LIMIT 1",
+                    (c_hash,),
+                ).fetchone()
+                if dup:
+                    return {
+                        "inserted": False,
+                        "duplicate": True,
+                        "pair_id": int(dup["id"]),
+                        "split": dup["split"],
+                    }
+
+                existing_group = conn.execute(
+                    "SELECT split FROM preference_pairs WHERE prompt_group_hash = ? LIMIT 1",
+                    (p_group,),
+                ).fetchone()
+                split = existing_group["split"] if existing_group else deterministic_split_for_prompt_hash(p_group)
+
                 cur = conn.execute(
                     """
                     INSERT INTO preference_pairs (
                         prompt, chosen, rejected, source, worker, provider, model,
-                        reward_chosen, reward_rejected, run_id, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        reward_chosen, reward_rejected, run_id, content_hash,
+                        prompt_group_hash, split, comparison_basis, validated, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                     """,
                     (
-                        p[:2000],
-                        c[:8000],
-                        r[:8000],
+                        p,
+                        c,
+                        r,
                         source,
                         worker,
                         provider,
@@ -673,6 +934,10 @@ class ORPORewardService:
                         reward_chosen,
                         reward_rejected,
                         run_id,
+                        c_hash,
+                        p_group,
+                        split,
+                        cleaned["comparison_basis"],
                         now,
                     ),
                 )
@@ -681,12 +946,16 @@ class ORPORewardService:
             finally:
                 conn.close()
 
-        # Append JSONL compatible with model/Prismspace_model/orpo/train_reward_orpo.py
+        # Append redacted JSONL compatible with model/Prismspace_model/orpo/train_reward_orpo.py
         record = {
-            "prompt": p[:2000],
-            "chosen": c[:8000],
-            "rejected": r[:8000],
+            "prompt": p,
+            "chosen": c,
+            "rejected": r,
             "source": source,
+            "comparison_basis": cleaned["comparison_basis"],
+            "split": split,
+            "content_hash": c_hash,
+            "prompt_group_hash": p_group,
             "worker": worker,
             "provider": provider,
             "model": model,
@@ -703,7 +972,13 @@ class ORPORewardService:
         except OSError as exc:
             LOG.warning("Could not append ORPO preference JSONL: %s", exc)
 
-        return pair_id
+        return {
+            "inserted": True,
+            "duplicate": False,
+            "pair_id": pair_id,
+            "split": split,
+            "content_hash": c_hash,
+        }
 
     # ------------------------------------------------------------------
     # Reward scoring
@@ -865,12 +1140,40 @@ class ORPORewardService:
         reward_score: Optional[float] = None,
         failed_attempts: Optional[list[dict[str, str]]] = None,
         worker: str = "Agent-D",
+        tool_errors: int = 0,
+        workspace_checks_passed: Optional[bool] = None,
     ) -> dict[str, Any]:
-        """Record final run outcome as a mistake (if failed) or preference pairs (if recovered/succeeded)."""
+        """
+        Evaluate run outcome using deterministic checks first, record run_ended trace,
+        store mistakes on failures, and ONLY create ORPO preference pairs when there is
+        a defensible verified comparison (never auto-creating pairs from unverified failures).
+        """
         created_pairs = 0
         recorded_mistake_id: Optional[int] = None
         outcome_lower = (status or "").lower()
-        res_text = (result or "").strip()
+        res_text = redact_sensitive_text((result or "").strip(), max_chars=8000)
+
+        eval_result = self.evaluate_run(
+            run_id=run_id,
+            objective=objective,
+            response=res_text,
+            status=outcome_lower,
+            tool_errors=tool_errors,
+            workspace_checks_passed=workspace_checks_passed,
+        )
+
+        self.record_trace_event(
+            run_id=run_id,
+            event_type="run_ended",
+            worker=worker,
+            provider=provider,
+            model=model,
+            status=outcome_lower or "unknown",
+            input_summary=objective,
+            output_summary=res_text,
+            error_text=res_text if outcome_lower in {"failed", "error"} else "",
+            metadata={"evaluation_passed": eval_result["passed"], "evaluation_score": eval_result["score"]},
+        )
 
         if outcome_lower in {"failed", "error"} or res_text.startswith("Error:"):
             recorded_mistake_id = self.record_mistake(
@@ -886,34 +1189,39 @@ class ORPORewardService:
             return {
                 "mistake_id": recorded_mistake_id,
                 "preference_pairs_created": 0,
+                "evaluation": eval_result,
             }
 
-        if outcome_lower == "completed" and res_text:
-            # 1. Pair successful output against any earlier rejected/failed attempts in the same run
+        if outcome_lower == "completed" and res_text and eval_result["passed"]:
+            # Pair verified successful output only against actual rejected candidate responses from retries
             for attempt in (failed_attempts or []):
-                rejected = (attempt.get("rejected") or "").strip()
+                rejected = redact_sensitive_text((attempt.get("rejected") or "").strip(), max_chars=6000)
                 if not rejected or rejected == res_text:
                     continue
-                pair_id = self.record_preference_pair(
-                    objective,
-                    res_text,
-                    rejected,
+                res = self.insert_validated_preference_pair(
+                    prompt=objective,
+                    chosen=res_text,
+                    rejected=rejected,
                     source="self_correction",
+                    comparison_basis="verified_retry_contrast",
                     worker=attempt.get("worker") or worker,
                     provider=provider,
                     model=model,
-                    reward_chosen=reward_score,
+                    reward_chosen=eval_result["score"],
                     reward_rejected=float(attempt.get("reward_score", 0.25)),
                     run_id=run_id,
                 )
-                if pair_id > 0:
+                if res.get("inserted"):
                     created_pairs += 1
 
-            # 2. Link this successful run to similar past mistakes so future runs get fix hints
+            # Update fix hints on similar past mistakes without fabricating preference pairs
             matches = self.retrieve_avoidance_guidance(
                 objective, task_mode=task_mode, top_k=2, min_sim=0.35
             )["matches"]
-            fix_summary = f"Succeeded via {provider}/{model}: {_compact(res_text, 140)}"
+            fix_summary = redact_sensitive_text(
+                f"Succeeded via {provider}/{model}: {_compact(res_text, 140)}",
+                max_chars=280,
+            )
             with self._lock:
                 conn = self._connect()
                 try:
@@ -921,33 +1229,17 @@ class ORPORewardService:
                         if not m.get("fix_hint"):
                             conn.execute(
                                 "UPDATE mistake_records SET fix_hint = ?, updated_at = ? WHERE id = ?",
-                                (_compact(fix_summary, 280), _utc_now(), int(m["id"])),
+                                (fix_summary, _utc_now(), int(m["id"])),
                             )
                     conn.commit()
                 finally:
                     conn.close()
                 self._invalidate_cache()
 
-            for m in matches[:1]:
-                if m["error_summary"] and m["error_summary"] != res_text:
-                    pair_id = self.record_preference_pair(
-                        objective,
-                        res_text,
-                        f"Previous failed attempt ({m['error_signature']}): {m['error_summary']}",
-                        source="avoided_mistake",
-                        worker=worker,
-                        provider=provider,
-                        model=model,
-                        reward_chosen=reward_score,
-                        reward_rejected=0.2,
-                        run_id=run_id,
-                    )
-                    if pair_id > 0:
-                        created_pairs += 1
-
         return {
             "mistake_id": recorded_mistake_id,
             "preference_pairs_created": created_pairs,
+            "evaluation": eval_result,
         }
 
     def record_user_feedback(
@@ -964,13 +1256,38 @@ class ORPORewardService:
         provider: str = "",
         model: str = "",
     ) -> dict[str, Any]:
-        """Record explicit operator thumbs-up / flag-mistake feedback."""
+        """Record explicit operator feedback + provenance; create preference pair only when chosen vs rejected exists."""
         normalized = (rating or "").strip().lower()
         if normalized not in {"good", "bad"}:
             raise ValueError("rating must be 'good' or 'bad'")
 
+        clean_note = redact_sensitive_text(note.strip(), max_chars=400)
+        clean_chosen = redact_sensitive_text(chosen.strip(), max_chars=8000)
+        clean_rejected = redact_sensitive_text(rejected.strip(), max_chars=8000)
+
+        if run_id:
+            self.evaluate_run(
+                run_id=run_id,
+                objective=prompt,
+                response=clean_chosen or clean_rejected,
+                status="completed" if normalized == "good" else "failed",
+                user_rating=normalized,
+                user_note=clean_note,
+            )
+            self.record_trace_event(
+                run_id=run_id,
+                event_type="user_feedback",
+                worker=worker,
+                provider=provider,
+                model=model,
+                status=normalized,
+                input_summary=prompt,
+                output_summary=clean_note or clean_chosen or clean_rejected,
+                metadata={"rating": normalized},
+            )
+
         if normalized == "bad":
-            err_text = note.strip() or _compact(rejected, 260) or "Flagged as incorrect/unhelpful by operator."
+            err_text = clean_note or _compact(clean_rejected, 260) or "Flagged as incorrect/unhelpful by operator."
             mid = self.record_mistake(
                 prompt,
                 err_text,
@@ -979,16 +1296,17 @@ class ORPORewardService:
                 provider=provider,
                 model=model,
                 failed_path=f"user_flagged:{provider}/{model}" if provider else "user_flagged",
-                fix_hint=f"Avoid repeating: {_compact(note, 160)}" if note.strip() else "",
+                fix_hint=f"Avoid repeating: {_compact(clean_note, 160)}" if clean_note else "",
                 reward_score=0.1,
             )
-            pair_id = -1
-            if chosen.strip() and rejected.strip():
-                pair_id = self.record_preference_pair(
-                    prompt,
-                    chosen.strip(),
-                    rejected.strip(),
+            pair_res: dict[str, Any] = {"inserted": False, "pair_id": -1}
+            if clean_chosen and clean_rejected:
+                pair_res = self.insert_validated_preference_pair(
+                    prompt=prompt,
+                    chosen=clean_chosen,
+                    rejected=clean_rejected,
                     source="user_feedback",
+                    comparison_basis="user_correction",
                     worker=worker,
                     provider=provider,
                     model=model,
@@ -1000,36 +1318,34 @@ class ORPORewardService:
                 "ok": True,
                 "rating": "bad",
                 "mistake_id": mid,
-                "preference_pair_id": pair_id if pair_id > 0 else None,
+                "preference_pair_id": pair_res["pair_id"] if pair_res.get("inserted") else None,
+                "preference_split": pair_res.get("split"),
+                "preference_error": pair_res.get("error"),
             }
 
-        # rating == "good"
-        pair_id = -1
-        if chosen.strip():
-            # Pair against rejected override or closest past mistake if any
-            rej = rejected.strip()
-            if not rej:
-                matches = self.retrieve_avoidance_guidance(prompt, task_mode=task_mode, top_k=1, min_sim=0.35)["matches"]
-                if matches:
-                    rej = f"Previous failed attempt ({matches[0]['error_signature']}): {matches[0]['error_summary']}"
-            if rej:
-                pair_id = self.record_preference_pair(
-                    prompt,
-                    chosen.strip(),
-                    rej,
-                    source="user_feedback",
-                    worker=worker,
-                    provider=provider,
-                    model=model,
-                    reward_chosen=0.95,
-                    reward_rejected=0.2,
-                    run_id=run_id,
-                )
+        # rating == "good": require an explicit distinct rejected contrast before emitting preference pair
+        pair_res = {"inserted": False, "pair_id": -1}
+        if clean_chosen and clean_rejected:
+            pair_res = self.insert_validated_preference_pair(
+                prompt=prompt,
+                chosen=clean_chosen,
+                rejected=clean_rejected,
+                source="user_feedback",
+                comparison_basis="user_pair",
+                worker=worker,
+                provider=provider,
+                model=model,
+                reward_chosen=0.95,
+                reward_rejected=0.2,
+                run_id=run_id,
+            )
         return {
             "ok": True,
             "rating": "good",
             "mistake_id": None,
-            "preference_pair_id": pair_id if pair_id > 0 else None,
+            "preference_pair_id": pair_res["pair_id"] if pair_res.get("inserted") else None,
+            "preference_split": pair_res.get("split"),
+            "preference_error": pair_res.get("error"),
         }
 
     # ------------------------------------------------------------------
@@ -1069,24 +1385,1168 @@ class ORPORewardService:
             items = [{**it, "similarity": round(float(sim), 3)} for sim, it in ranked if sim >= 0.08][:safe_limit]
         return items
 
-    def list_preferences(self, limit: int = 20) -> list[dict[str, Any]]:
+    def list_preferences(self, limit: int = 20, *, split: Optional[str] = None) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(100, int(limit)))
+        with self._lock:
+            conn = self._connect()
+            try:
+                if split in {"train", "validation", "holdout"}:
+                    rows = conn.execute(
+                        """
+                        SELECT id, prompt, chosen, rejected, source, comparison_basis, split,
+                               validated, content_hash, prompt_group_hash, worker, provider,
+                               model, reward_chosen, reward_rejected, run_id, created_at
+                        FROM preference_pairs
+                        WHERE split = ? AND validated = 1
+                        ORDER BY id DESC
+                        LIMIT ?
+                        """,
+                        (split, safe_limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT id, prompt, chosen, rejected, source, comparison_basis, split,
+                               validated, content_hash, prompt_group_hash, worker, provider,
+                               model, reward_chosen, reward_rejected, run_id, created_at
+                        FROM preference_pairs
+                        ORDER BY id DESC
+                        LIMIT ?
+                        """,
+                        (safe_limit,),
+                    ).fetchall()
+            finally:
+                conn.close()
+        return [
+            {
+                **dict(r),
+                "prompt": redact_sensitive_text(r["prompt"]),
+                "chosen": redact_sensitive_text(r["chosen"]),
+                "rejected": redact_sensitive_text(r["rejected"]),
+            }
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # Structured Trace Capture (bounded, redacted, step-ordered)
+    # ------------------------------------------------------------------
+
+    def record_trace_event(
+        self,
+        run_id: str,
+        event_type: str,
+        *,
+        worker: str = "",
+        provider: str = "",
+        model: str = "",
+        tool_name: str = "",
+        status: str = "",
+        input_summary: str = "",
+        output_summary: str = "",
+        error_text: str = "",
+        latency_ms: Optional[float] = None,
+        tokens_input: Optional[int] = None,
+        tokens_output: Optional[int] = None,
+        cost_usd: Optional[float] = None,
+        metadata: Optional[dict[str, Any]] = None,
+        task_mode: str = "general",
+        ts: Optional[str] = None,
+    ) -> dict[str, Any]:
+        clean_run_id = str(run_id or "").strip()
+        if not clean_run_id:
+            raise ValueError("run_id is required for trace recording")
+        now = ts or _utc_now()
+        clean_in = redact_sensitive_text(input_summary, max_chars=1200)
+        clean_out = redact_sensitive_text(output_summary, max_chars=1200)
+        clean_err = redact_sensitive_text(error_text, max_chars=600)
+        clean_meta = redact_payload(metadata or {})
+        meta_json = json.dumps(clean_meta, ensure_ascii=False)
+
+        t_in = int(tokens_input) if isinstance(tokens_input, (int, float)) else None
+        t_out = int(tokens_output) if isinstance(tokens_output, (int, float)) else None
+        c_usd = float(cost_usd) if isinstance(cost_usd, (int, float)) else None
+        lat = round(float(latency_ms), 2) if isinstance(latency_ms, (int, float)) else None
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                seq_row = conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) FROM run_traces WHERE run_id = ?",
+                    (clean_run_id,),
+                ).fetchone()
+                next_seq = int(seq_row[0] or 0) + 1
+
+                conn.execute(
+                    """
+                    INSERT INTO run_traces (
+                        run_id, seq, ts, event_type, worker, provider, model, tool_name,
+                        status, input_summary, output_summary, error_text, latency_ms,
+                        tokens_input, tokens_output, cost_usd, metadata_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_run_id,
+                        next_seq,
+                        now,
+                        str(event_type or "event"),
+                        str(worker or ""),
+                        str(provider or ""),
+                        str(model or ""),
+                        str(tool_name or ""),
+                        str(status or ""),
+                        clean_in,
+                        clean_out,
+                        clean_err,
+                        lat,
+                        t_in,
+                        t_out,
+                        c_usd,
+                        meta_json,
+                    ),
+                )
+
+                existing_sum = conn.execute(
+                    "SELECT * FROM run_summaries WHERE run_id = ?",
+                    (clean_run_id,),
+                ).fetchone()
+                is_tool_call = 1 if event_type == "tool_call" else 0
+                is_tool_err = 1 if (event_type == "tool_result" and status == "error") else 0
+                is_retry = 1 if event_type == "retry" else 0
+
+                if existing_sum is None:
+                    objective_text = clean_in if event_type == "run_started" else ""
+                    conn.execute(
+                        """
+                        INSERT INTO run_summaries (
+                            run_id, objective, status, provider, model, task_mode,
+                            started_at, ended_at, duration_ms, tokens_input, tokens_output,
+                            cost_usd, tool_calls, tool_errors, retries, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            clean_run_id,
+                            objective_text,
+                            status or ("running" if event_type == "run_started" else "unknown"),
+                            str(provider or ""),
+                            str(model or ""),
+                            str(task_mode or "general"),
+                            now,
+                            now if event_type == "run_ended" else None,
+                            lat if event_type == "run_ended" else None,
+                            t_in,
+                            t_out,
+                            c_usd,
+                            is_tool_call,
+                            is_tool_err,
+                            is_retry,
+                            now,
+                        ),
+                    )
+                else:
+                    sum_t_in = existing_sum["tokens_input"]
+                    if t_in is not None:
+                        sum_t_in = (int(sum_t_in) if sum_t_in is not None else 0) + t_in
+                    sum_t_out = existing_sum["tokens_output"]
+                    if t_out is not None:
+                        sum_t_out = (int(sum_t_out) if sum_t_out is not None else 0) + t_out
+                    sum_cost = existing_sum["cost_usd"]
+                    if c_usd is not None:
+                        sum_cost = round((float(sum_cost) if sum_cost is not None else 0.0) + c_usd, 6)
+
+                    duration_ms = existing_sum["duration_ms"]
+                    ended_at = existing_sum["ended_at"]
+                    if event_type == "run_ended":
+                        ended_at = now
+                        if lat is not None:
+                            duration_ms = lat
+                        elif existing_sum["started_at"]:
+                            try:
+                                dt0 = datetime.fromisoformat(str(existing_sum["started_at"]).replace("Z", "+00:00"))
+                                dt1 = datetime.fromisoformat(now.replace("Z", "+00:00"))
+                                duration_ms = round(max(0.0, (dt1 - dt0).total_seconds() * 1000.0), 2)
+                            except Exception:
+                                pass
+
+                    new_status = status if (event_type in {"run_ended", "run_started"} and status) else existing_sum["status"]
+                    new_obj = existing_sum["objective"] or (clean_in if event_type == "run_started" else "")
+                    conn.execute(
+                        """
+                        UPDATE run_summaries
+                        SET objective = ?, status = ?, provider = COALESCE(NULLIF(?, ''), provider),
+                            model = COALESCE(NULLIF(?, ''), model), ended_at = ?, duration_ms = ?,
+                            tokens_input = ?, tokens_output = ?, cost_usd = ?,
+                            tool_calls = tool_calls + ?, tool_errors = tool_errors + ?,
+                            retries = retries + ?, updated_at = ?
+                        WHERE run_id = ?
+                        """,
+                        (
+                            new_obj,
+                            new_status,
+                            str(provider or ""),
+                            str(model or ""),
+                            ended_at,
+                            duration_ms,
+                            sum_t_in,
+                            sum_t_out,
+                            sum_cost,
+                            is_tool_call,
+                            is_tool_err,
+                            is_retry,
+                            now,
+                            clean_run_id,
+                        ),
+                    )
+
+                # Enforce bounded trace retention by keeping most recent MAX_TRACE_RUNS
+                if event_type == "run_started":
+                    stale = conn.execute(
+                        """
+                        SELECT run_id FROM run_summaries
+                        ORDER BY started_at DESC
+                        LIMIT -1 OFFSET ?
+                        """,
+                        (MAX_TRACE_RUNS,),
+                    ).fetchall()
+                    for row in stale:
+                        old_rid = row["run_id"]
+                        conn.execute("DELETE FROM run_traces WHERE run_id = ?", (old_rid,))
+                        conn.execute("DELETE FROM run_summaries WHERE run_id = ?", (old_rid,))
+
+                conn.commit()
+            finally:
+                conn.close()
+
+        return {"run_id": clean_run_id, "seq": next_seq, "ts": now, "event_type": event_type}
+
+    def get_run_trace(self, run_id: str) -> dict[str, Any]:
+        clean_run_id = str(run_id or "").strip()
+        with self._lock:
+            conn = self._connect()
+            try:
+                summary_row = conn.execute(
+                    "SELECT * FROM run_summaries WHERE run_id = ?",
+                    (clean_run_id,),
+                ).fetchone()
+                trace_rows = conn.execute(
+                    "SELECT * FROM run_traces WHERE run_id = ? ORDER BY seq ASC, id ASC",
+                    (clean_run_id,),
+                ).fetchall()
+                eval_rows = conn.execute(
+                    "SELECT * FROM run_evaluations WHERE run_id = ? ORDER BY id DESC",
+                    (clean_run_id,),
+                ).fetchall()
+            finally:
+                conn.close()
+
+        steps = []
+        for r in trace_rows:
+            meta: dict[str, Any] = {}
+            try:
+                meta = json.loads(r["metadata_json"] or "{}")
+            except Exception:
+                meta = {}
+            steps.append({
+                "seq": int(r["seq"]),
+                "ts": r["ts"],
+                "event_type": r["event_type"],
+                "worker": r["worker"],
+                "provider": r["provider"],
+                "model": r["model"],
+                "tool_name": r["tool_name"],
+                "status": r["status"],
+                "input_summary": redact_sensitive_text(r["input_summary"]),
+                "output_summary": redact_sensitive_text(r["output_summary"]),
+                "error_text": redact_sensitive_text(r["error_text"]),
+                "latency_ms": r["latency_ms"],
+                "tokens_input": r["tokens_input"],
+                "tokens_output": r["tokens_output"],
+                "cost_usd": r["cost_usd"],
+                "metadata": meta,
+            })
+
+        evaluations = []
+        for e in eval_rows:
+            try:
+                signals = json.loads(e["signals_json"] or "{}")
+            except Exception:
+                signals = {}
+            evaluations.append({
+                "id": int(e["id"]),
+                "created_at": e["created_at"],
+                "score": e["score"],
+                "passed": bool(e["passed"]),
+                "reason": redact_sensitive_text(e["reason"]),
+                "evaluator": e["evaluator"],
+                "evaluator_version": e["evaluator_version"],
+                "provenance_kind": e["provenance_kind"],
+                "signals": signals,
+            })
+
+        summary = dict(summary_row) if summary_row else None
+        if summary:
+            summary["objective"] = redact_sensitive_text(summary.get("objective"))
+        return {
+            "run_id": clean_run_id,
+            "summary": summary,
+            "steps": steps,
+            "step_count": len(steps),
+            "evaluations": evaluations,
+            "latest_evaluation": evaluations[0] if evaluations else None,
+            "telemetry_explicit_nulls": True,
+        }
+
+    def list_recent_traced_runs(self, limit: int = 25) -> list[dict[str, Any]]:
         safe_limit = max(1, min(100, int(limit)))
         with self._lock:
             conn = self._connect()
             try:
                 rows = conn.execute(
                     """
-                    SELECT id, prompt, chosen, rejected, source, worker, provider, model,
-                           reward_chosen, reward_rejected, run_id, created_at
-                    FROM preference_pairs
-                    ORDER BY id DESC
+                    SELECT rs.*,
+                           (SELECT COUNT(*) FROM run_traces rt WHERE rt.run_id = rs.run_id) AS trace_count
+                    FROM run_summaries rs
+                    ORDER BY rs.updated_at DESC
                     LIMIT ?
                     """,
                     (safe_limit,),
                 ).fetchall()
+                results = []
+                for row in rows:
+                    eval_row = conn.execute(
+                        "SELECT * FROM run_evaluations WHERE run_id = ? ORDER BY id DESC LIMIT 1",
+                        (row["run_id"],),
+                    ).fetchone()
+                    latest_eval = None
+                    if eval_row:
+                        try:
+                            signals = json.loads(eval_row["signals_json"] or "{}")
+                        except Exception:
+                            signals = {}
+                        latest_eval = {
+                            "score": eval_row["score"],
+                            "passed": bool(eval_row["passed"]),
+                            "reason": redact_sensitive_text(eval_row["reason"]),
+                            "evaluator": eval_row["evaluator"],
+                            "evaluator_version": eval_row["evaluator_version"],
+                            "provenance_kind": eval_row["provenance_kind"],
+                            "created_at": eval_row["created_at"],
+                            "signals": signals,
+                        }
+                    item = dict(row)
+                    item["objective"] = redact_sensitive_text(item.get("objective"), max_chars=240)
+                    item["latest_evaluation"] = latest_eval
+                    results.append(item)
             finally:
                 conn.close()
-        return [dict(r) for r in rows]
+        return results
+
+    # ------------------------------------------------------------------
+    # Structured Evaluation with Verifiable vs Subjective Provenance
+    # ------------------------------------------------------------------
+
+    def evaluate_run(
+        self,
+        *,
+        run_id: str,
+        objective: str = "",
+        response: str = "",
+        status: str = "",
+        tool_errors: int = 0,
+        workspace_checks_passed: Optional[bool] = None,
+        policy_blocked: bool = False,
+        user_rating: Optional[str] = None,
+        user_note: str = "",
+    ) -> dict[str, Any]:
+        clean_run_id = str(run_id or "").strip()
+        if not clean_run_id:
+            raise ValueError("run_id is required for evaluation")
+
+        now = _utc_now()
+        if user_rating in {"good", "bad"}:
+            passed = user_rating == "good"
+            score = 1.0 if passed else 0.0
+            evaluator = "user_feedback"
+            evaluator_version = "1.0.0"
+            provenance_kind = "user_feedback"
+            reason = redact_sensitive_text(
+                user_note or (
+                    "Operator approved output as helpful/accurate."
+                    if passed
+                    else "Operator flagged output as incorrect or unhelpful."
+                ),
+                max_chars=300,
+            )
+            signals: dict[str, Any] = {
+                "subjective_human_judgment": True,
+                "rating": user_rating,
+            }
+        else:
+            scored = self.score_response(
+                objective or clean_run_id,
+                response or "",
+                tool_errors=tool_errors,
+                workspace_checks_passed=workspace_checks_passed,
+                run_id=clean_run_id,
+                persist=False,
+            )
+            status_norm = (status or "").strip().lower()
+            non_empty = len((response or "").strip()) >= 12
+            checks_ok = workspace_checks_passed is not False
+            status_ok = status_norm not in {"failed", "error", "cancelled"}
+            deterministic_pass = bool(
+                status_ok and checks_ok and not policy_blocked and non_empty and tool_errors == 0
+            )
+            # Combine verifiable pass with non-trivial heuristic guard
+            passed = bool(deterministic_pass and scored["passed"])
+            score = round(float(scored["score"] or 0.0), 4)
+            evaluator = "deterministic_verifier"
+            evaluator_version = "1.1.0"
+            provenance_kind = "deterministic" if (workspace_checks_passed is not None or tool_errors > 0 or status_norm in {"failed", "error"}) else "hybrid_local"
+
+            reasons: list[str] = []
+            if not status_ok:
+                reasons.append(f"terminal status={status_norm}")
+            if workspace_checks_passed is False:
+                reasons.append("workspace checks failed")
+            if tool_errors > 0:
+                reasons.append(f"{tool_errors} tool error(s)")
+            if policy_blocked:
+                reasons.append("policy/safety block triggered")
+            if not non_empty:
+                reasons.append("response empty or too brief")
+            if not reasons:
+                reasons.extend(scored.get("issues") or ["Verifiable runtime checks passed."])
+            reason = redact_sensitive_text("; ".join(reasons[:4]), max_chars=320)
+            signals = {
+                "subjective_human_judgment": False,
+                "status_ok": status_ok,
+                "workspace_checks_passed": workspace_checks_passed,
+                "tool_errors": int(tool_errors),
+                "policy_blocked": bool(policy_blocked),
+                "non_empty_output": non_empty,
+                "heuristic_subscore": scored["score"],
+                "issues": scored.get("issues") or [],
+            }
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO run_evaluations (
+                        run_id, created_at, score, passed, reason, evaluator,
+                        evaluator_version, provenance_kind, signals_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_run_id,
+                        now,
+                        score,
+                        1 if passed else 0,
+                        reason,
+                        evaluator,
+                        evaluator_version,
+                        provenance_kind,
+                        json.dumps(signals, ensure_ascii=False),
+                    ),
+                )
+                conn.commit()
+                eval_id = int(cur.lastrowid)
+            finally:
+                conn.close()
+
+        return {
+            "id": eval_id,
+            "run_id": clean_run_id,
+            "created_at": now,
+            "score": score,
+            "passed": passed,
+            "reason": reason,
+            "evaluator": evaluator,
+            "evaluator_version": evaluator_version,
+            "provenance_kind": provenance_kind,
+            "signals": signals,
+        }
+
+    # ------------------------------------------------------------------
+    # Leakage-Free Dataset Split Counts & Export
+    # ------------------------------------------------------------------
+
+    def get_split_counts(self) -> dict[str, int]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT split, COUNT(*) AS cnt
+                    FROM preference_pairs
+                    WHERE validated = 1
+                    GROUP BY split
+                    """
+                ).fetchall()
+                invalid_cnt = conn.execute(
+                    "SELECT COUNT(*) FROM preference_pairs WHERE validated = 0"
+                ).fetchone()[0]
+            finally:
+                conn.close()
+
+        counts = {"train": 0, "validation": 0, "holdout": 0, "invalid_excluded": int(invalid_cnt or 0)}
+        for r in rows:
+            sp = str(r["split"] or "train")
+            if sp in {"train", "validation", "holdout"}:
+                counts[sp] = int(r["cnt"])
+        counts["validated_total"] = counts["train"] + counts["validation"] + counts["holdout"]
+        return counts
+
+    def export_split_datasets(self, output_dir: Path, *, min_train_rows: int = 2) -> dict[str, Any]:
+        target_dir = Path(output_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT prompt, chosen, rejected, source, comparison_basis, split,
+                           content_hash, prompt_group_hash, worker, provider, model, run_id, created_at
+                    FROM preference_pairs
+                    WHERE validated = 1
+                    ORDER BY id ASC
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+
+        buckets: dict[str, list[dict[str, Any]]] = {"train": [], "validation": [], "holdout": []}
+        for r in rows:
+            rec = {
+                "prompt": redact_sensitive_text(r["prompt"]),
+                "chosen": redact_sensitive_text(r["chosen"]),
+                "rejected": redact_sensitive_text(r["rejected"]),
+                "comparison_basis": r["comparison_basis"] or "curated_import",
+                "split": r["split"] or "train",
+                "content_hash": r["content_hash"],
+                "prompt_group_hash": r["prompt_group_hash"],
+            }
+            sp = rec["split"] if rec["split"] in buckets else "train"
+            buckets[sp].append(rec)
+
+        validation_report = validate_orpo_dataset_splits(
+            buckets["train"],
+            buckets["validation"],
+            holdout_rows=buckets["holdout"],
+            min_train_rows=min_train_rows,
+        )
+
+        file_hashes: dict[str, str] = {}
+        for split_name, items in buckets.items():
+            fpath = target_dir / f"{split_name}.jsonl"
+            content = "\n".join(json.dumps(it, ensure_ascii=False) for it in items)
+            if content:
+                content += "\n"
+            fpath.write_text(content, encoding="utf-8")
+            file_hashes[split_name] = hashlib.sha256(content.encode("utf-8")).hexdigest()[:16]
+
+        manifest = {
+            "created_at": _utc_now(),
+            "output_dir": str(target_dir),
+            "counts": {k: len(v) for k, v in buckets.items()},
+            "file_hashes": file_hashes,
+            "validation": validation_report,
+        }
+        (target_dir / "split_manifest.json").write_text(
+            json.dumps(manifest, indent=2),
+            encoding="utf-8",
+        )
+        return manifest
+
+    # ------------------------------------------------------------------
+    # Isolated Replay Simulation & Candidate Lifecycle
+    # ------------------------------------------------------------------
+
+    def _build_replay_suite(
+        self,
+        *,
+        max_failures: int = 5,
+        max_regressions: int = 5,
+        max_holdout: int = 5,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        cases: list[dict[str, Any]] = []
+        holdout_pairs: list[dict[str, Any]] = []
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                failed_evals = conn.execute(
+                    """
+                    SELECT re.run_id, rs.objective, re.reason, rs.tool_errors
+                    FROM run_evaluations re
+                    JOIN run_summaries rs ON rs.run_id = re.run_id
+                    WHERE re.passed = 0 AND LENGTH(TRIM(rs.objective)) >= 8
+                    ORDER BY re.id DESC
+                    LIMIT ?
+                    """,
+                    (max_failures,),
+                ).fetchall()
+                for row in failed_evals:
+                    cases.append({
+                        "case_id": f"fail_{row['run_id']}",
+                        "category": "failure",
+                        "prompt": row["objective"],
+                        "tool_name": "workspace_run",
+                        "tool_args": {"command": "check"},
+                        "error_text": row["reason"],
+                        "error_signature": extract_error_signature(row["reason"] or ""),
+                        "baseline_tool_errors": max(1, int(row["tool_errors"] or 1)),
+                        "baseline_checks_passed": False,
+                        "baseline_response": f"Error: {row['reason']}",
+                    })
+
+                if len(cases) < max_failures:
+                    mistakes = conn.execute(
+                        """
+                        SELECT id, prompt, error_signature, error_summary, fix_hint
+                        FROM mistake_records
+                        ORDER BY updated_at DESC
+                        LIMIT ?
+                        """,
+                        (max_failures - len(cases),),
+                    ).fetchall()
+                    for m in mistakes:
+                        cases.append({
+                            "case_id": f"mistake_{m['id']}",
+                            "category": "failure",
+                            "prompt": m["prompt"],
+                            "tool_name": "workspace_run",
+                            "tool_args": {"command": "check"},
+                            "error_text": m["error_summary"],
+                            "error_signature": m["error_signature"],
+                            "baseline_tool_errors": 1,
+                            "baseline_checks_passed": False,
+                            "baseline_response": f"Error: {m['error_summary']}",
+                        })
+
+                passed_evals = conn.execute(
+                    """
+                    SELECT re.run_id, rs.objective, re.reason
+                    FROM run_evaluations re
+                    JOIN run_summaries rs ON rs.run_id = re.run_id
+                    WHERE re.passed = 1 AND LENGTH(TRIM(rs.objective)) >= 8
+                    ORDER BY re.id DESC
+                    LIMIT ?
+                    """,
+                    (max_regressions,),
+                ).fetchall()
+                for row in passed_evals:
+                    cases.append({
+                        "case_id": f"reg_{row['run_id']}",
+                        "category": "regression",
+                        "prompt": row["objective"],
+                        "tool_name": "workspace_run",
+                        "tool_args": {"command": "verify"},
+                        "baseline_tool_errors": 0,
+                        "baseline_checks_passed": True,
+                        "baseline_response": (
+                            f"Completed verified run cleanly for: {redact_sensitive_text(row['objective'], max_chars=180)}"
+                        ),
+                    })
+
+                h_rows = conn.execute(
+                    """
+                    SELECT prompt, chosen, rejected
+                    FROM preference_pairs
+                    WHERE validated = 1 AND split = 'holdout'
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (max_holdout,),
+                ).fetchall()
+                holdout_pairs = [dict(r) for r in h_rows]
+            finally:
+                conn.close()
+
+        return cases, holdout_pairs
+
+    def _active_candidate_config(self) -> dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT candidate_id, candidate_config_json
+                    FROM improvement_candidates
+                    WHERE status = 'promoted'
+                    ORDER BY approved_at DESC, id DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+            finally:
+                conn.close()
+        if row:
+            try:
+                cfg = json.loads(row["candidate_config_json"] or "{}")
+                cfg["active_candidate_id"] = row["candidate_id"]
+                return cfg
+            except Exception:
+                pass
+        return {"avoidance_rules": [], "recovery_boost": 0.0, "regression_risk": 0.0}
+
+    def run_replay_simulation(
+        self,
+        *,
+        cases: Optional[list[dict[str, Any]]] = None,
+        holdout_pairs: Optional[list[dict[str, Any]]] = None,
+        candidate_override: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        baseline_cfg = self._active_candidate_config()
+        suite_cases, suite_holdout = (
+            (cases, holdout_pairs if holdout_pairs is not None else [])
+            if cases is not None
+            else self._build_replay_suite()
+        )
+        if candidate_override is not None:
+            candidate_cfg = dict(candidate_override)
+        else:
+            mistakes = self.list_mistakes(limit=12)
+            derived_rules = [
+                redact_sensitive_text(
+                    m.get("fix_hint") or f"Avoid {m['error_signature']}: {m['error_summary']}",
+                    max_chars=240,
+                )
+                for m in mistakes
+            ]
+            candidate_cfg = {
+                "avoidance_rules": list(dict.fromkeys([*baseline_cfg.get("avoidance_rules", []), *derived_rules])),
+                "recovery_boost": 0.08 if derived_rules else 0.0,
+                "regression_risk": 0.0,
+            }
+
+        return evaluate_policy_candidate_replay(
+            cases=suite_cases,
+            holdout_pairs=suite_holdout,
+            baseline_config=baseline_cfg,
+            candidate_config=candidate_cfg,
+            score_fn=lambda p, r, **kw: self.score_response(p, r, persist=False, **kw),
+        )
+
+    def propose_and_evaluate_candidate(
+        self,
+        *,
+        title: str = "",
+        description: str = "",
+        cases: Optional[list[dict[str, Any]]] = None,
+        holdout_pairs: Optional[list[dict[str, Any]]] = None,
+        candidate_override: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        now = _utc_now()
+        cand_id = f"cand-{uuid.uuid4().hex[:10]}"
+        replay = self.run_replay_simulation(
+            cases=cases,
+            holdout_pairs=holdout_pairs,
+            candidate_override=candidate_override,
+        )
+        split_counts = self.get_split_counts()
+        gate_passed = bool(replay.get("gate_passed"))
+        metrics = replay.get("metrics") or {}
+        reg_base = metrics.get("regression_pass_baseline")
+        reg_cand = metrics.get("regression_pass_candidate")
+        regression_passed = (
+            reg_cand >= reg_base if (reg_base is not None and reg_cand is not None) else True
+        )
+        status = "candidate_available" if (gate_passed and regression_passed) else "evaluation_failed"
+        cand_title = redact_sensitive_text(
+            title.strip() or f"Policy & Avoidance Candidate ({cand_id})",
+            max_chars=120,
+        )
+        cand_desc = redact_sensitive_text(
+            description.strip() or "Replay-tested avoidance guardrails & scoring calibration candidate.",
+            max_chars=360,
+        )
+        cand_cfg = dict(candidate_override or {})
+        if not cand_cfg:
+            mistakes = self.list_mistakes(limit=12)
+            cand_cfg = {
+                "avoidance_rules": [
+                    redact_sensitive_text(m.get("fix_hint") or m["error_summary"], max_chars=240)
+                    for m in mistakes
+                ],
+                "recovery_boost": 0.08 if mistakes else 0.0,
+            }
+
+        caps = probe_training_capabilities(self.artifacts_dir)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO improvement_candidates (
+                        candidate_id, title, description, status, base_model, adapter_dir,
+                        split_manifest_json, candidate_config_json, replay_report_json,
+                        baseline_score, candidate_score, regression_passed, gate_passed,
+                        gate_reasons_json, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cand_id,
+                        cand_title,
+                        cand_desc,
+                        status,
+                        str(caps.get("existing_adapter_base_model") or "heuristic-policy"),
+                        str(self.artifacts_dir),
+                        json.dumps(split_counts, ensure_ascii=False),
+                        json.dumps(redact_payload(cand_cfg), ensure_ascii=False),
+                        json.dumps(replay, ensure_ascii=False),
+                        metrics.get("baseline_score"),
+                        metrics.get("candidate_score"),
+                        1 if regression_passed else 0,
+                        1 if gate_passed else 0,
+                        json.dumps(replay.get("gate_reasons") or [], ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        return {
+            "candidate_id": cand_id,
+            "title": cand_title,
+            "description": cand_desc,
+            "status": status,
+            "gate_passed": gate_passed,
+            "regression_passed": regression_passed,
+            "gate_reasons": replay.get("gate_reasons") or [],
+            "metrics": metrics,
+            "replay": replay,
+            "created_at": now,
+        }
+
+    def promote_candidate(
+        self,
+        candidate_id: str,
+        *,
+        approved_by: str = "operator",
+        note: str = "",
+    ) -> dict[str, Any]:
+        cid = str(candidate_id or "").strip()
+        if not cid:
+            raise ValueError("candidate_id is required")
+        now = _utc_now()
+        clean_approver = redact_sensitive_text(approved_by or "operator", max_chars=80)
+        clean_note = redact_sensitive_text(note or "", max_chars=300)
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM improvement_candidates WHERE candidate_id = ?",
+                    (cid,),
+                ).fetchone()
+                if not row:
+                    raise ValueError(f"Candidate '{cid}' not found")
+                if row["status"] != "candidate_available" or not row["gate_passed"] or not row["regression_passed"]:
+                    raise ValueError(
+                        f"Candidate '{cid}' cannot be promoted (status={row['status']}, "
+                        f"gate_passed={bool(row['gate_passed'])}, regression_passed={bool(row['regression_passed'])})"
+                    )
+                conn.execute(
+                    "UPDATE improvement_candidates SET status = 'superseded', updated_at = ? WHERE status = 'promoted'",
+                    (now,),
+                )
+                conn.execute(
+                    """
+                    UPDATE improvement_candidates
+                    SET status = 'promoted', approved_by = ?, approval_note = ?,
+                        approved_at = ?, updated_at = ?
+                    WHERE candidate_id = ?
+                    """,
+                    (clean_approver, clean_note, now, now, cid),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        return {
+            "ok": True,
+            "candidate_id": cid,
+            "status": "promoted",
+            "approved_by": clean_approver,
+            "approved_at": now,
+            "note": clean_note,
+        }
+
+    def reject_candidate(self, candidate_id: str, *, reason: str = "") -> dict[str, Any]:
+        cid = str(candidate_id or "").strip()
+        if not cid:
+            raise ValueError("candidate_id is required")
+        now = _utc_now()
+        clean_reason = redact_sensitive_text(reason or "Rejected by human reviewer.", max_chars=300)
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT status FROM improvement_candidates WHERE candidate_id = ?",
+                    (cid,),
+                ).fetchone()
+                if not row:
+                    raise ValueError(f"Candidate '{cid}' not found")
+                conn.execute(
+                    """
+                    UPDATE improvement_candidates
+                    SET status = 'rejected', rejected_reason = ?, rejected_at = ?, updated_at = ?
+                    WHERE candidate_id = ?
+                    """,
+                    (clean_reason, now, now, cid),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return {"ok": True, "candidate_id": cid, "status": "rejected", "reason": clean_reason, "rejected_at": now}
+
+    def record_dry_run_training(self, *, output_dir: Optional[Path] = None, min_train_rows: int = 2) -> dict[str, Any]:
+        job_id = f"job-{uuid.uuid4().hex[:10]}"
+        now = _utc_now()
+        target_dir = Path(output_dir) if output_dir else (ORPO_DIR / "candidates" / job_id)
+        dataset_dir = target_dir / "dataset_splits"
+        manifest = self.export_split_datasets(dataset_dir, min_train_rows=min_train_rows)
+        caps = probe_training_capabilities(self.artifacts_dir)
+        val_info = manifest["validation"]
+        base_model = str(caps.get("existing_adapter_base_model") or "Qwen/Qwen2.5-7B-Instruct")
+
+        if not val_info["valid"]:
+            err = "; ".join(val_info["errors"])
+            report = {
+                "status": "failed",
+                "mode": "dry_run",
+                "reason": err,
+                "cuda_available": caps["cuda_available"],
+                "trl_available": caps["trl_available"],
+                "live_training_executed": False,
+            }
+            with self._lock:
+                conn = self._connect()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO training_jobs (
+                            job_id, mode, status, base_model, output_dir, manifest_json,
+                            evaluation_report_json, error_text, created_at, completed_at
+                        ) VALUES (?, 'dry_run', 'failed', ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            job_id,
+                            base_model,
+                            str(target_dir),
+                            json.dumps(manifest),
+                            json.dumps(report),
+                            err,
+                            now,
+                            _utc_now(),
+                        ),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            return {"ok": False, "job_id": job_id, "status": "failed", "error": err, "manifest": manifest, "report": report}
+
+        report = {
+            "status": "dry_run_validated",
+            "mode": "dry_run",
+            "live_training_executed": False,
+            "cuda_available": caps["cuda_available"],
+            "trl_available": caps["trl_available"],
+            "train_rows": val_info["train_count"],
+            "validation_rows": val_info["eval_count"],
+            "holdout_rows": val_info["holdout_count"],
+            "overlap_count": val_info["overlap_count"],
+            "promotion_decision": "requires_cuda_training_or_replay_gate_and_human_approval",
+        }
+        (target_dir / "training_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        (target_dir / "evaluation_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO training_jobs (
+                        job_id, mode, status, base_model, output_dir, manifest_json,
+                        evaluation_report_json, error_text, created_at, completed_at
+                    ) VALUES (?, 'dry_run', 'completed', ?, ?, ?, ?, '', ?, ?)
+                    """,
+                    (
+                        job_id,
+                        base_model,
+                        str(target_dir),
+                        json.dumps(manifest),
+                        json.dumps(report),
+                        now,
+                        _utc_now(),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+        return {"ok": True, "job_id": job_id, "status": "completed", "manifest": manifest, "report": report}
+
+    def compute_lifecycle_state(self) -> dict[str, Any]:
+        with self._lock:
+            conn = self._connect()
+            try:
+                running_job = conn.execute(
+                    "SELECT job_id, created_at FROM training_jobs WHERE status = 'running' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                latest_cand = conn.execute(
+                    "SELECT * FROM improvement_candidates ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                promoted_cand = conn.execute(
+                    "SELECT * FROM improvement_candidates WHERE status = 'promoted' ORDER BY approved_at DESC, id DESC LIMIT 1"
+                ).fetchone()
+                latest_job = conn.execute(
+                    "SELECT * FROM training_jobs ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                run_cnt = int(conn.execute("SELECT COUNT(*) FROM run_summaries").fetchone()[0] or 0)
+                eval_cnt = int(conn.execute("SELECT COUNT(*) FROM run_evaluations").fetchone()[0] or 0)
+                fail_cnt = int(conn.execute("SELECT COUNT(*) FROM mistake_records").fetchone()[0] or 0)
+            finally:
+                conn.close()
+
+        splits = self.get_split_counts()
+        validated_pairs = splits["validated_total"]
+        ready_cases = fail_cnt + eval_cnt
+
+        state = "insufficient_data"
+        state_ts = None
+        last_error = None
+        if running_job:
+            state = "training"
+            state_ts = running_job["created_at"]
+        elif latest_cand and latest_cand["status"] == "candidate_available":
+            state = "candidate_available"
+            state_ts = latest_cand["updated_at"]
+        elif latest_cand and latest_cand["status"] == "evaluation_failed":
+            state = "evaluation_failed"
+            state_ts = latest_cand["updated_at"]
+            try:
+                reasons = json.loads(latest_cand["gate_reasons_json"] or "[]")
+                last_error = "; ".join(str(x) for x in reasons) if reasons else None
+            except Exception:
+                last_error = None
+        elif latest_cand and latest_cand["status"] == "promoted":
+            state = "promoted"
+            state_ts = latest_cand["approved_at"] or latest_cand["updated_at"]
+        elif validated_pairs >= 2 or ready_cases >= 2:
+            state = "ready_to_evaluate"
+            state_ts = latest_job["completed_at"] if latest_job else None
+        elif run_cnt > 0 or validated_pairs > 0 or fail_cnt > 0:
+            state = "collecting_data"
+
+        if not last_error and latest_job and latest_job["status"] == "failed":
+            last_error = latest_job["error_text"] or None
+
+        return {
+            "lifecycle_state": state,
+            "state_updated_at": state_ts,
+            "last_error": last_error,
+            "active_candidate_id": promoted_cand["candidate_id"] if promoted_cand else None,
+            "splits": splits,
+            "runs_traced": run_cnt,
+            "evaluations_recorded": eval_cnt,
+        }
+
+    def get_dashboard(self, *, run_limit: int = 15, candidate_limit: int = 10) -> dict[str, Any]:
+        status_snapshot = self.status()
+        lifecycle = self.compute_lifecycle_state()
+        runs = self.list_recent_traced_runs(limit=run_limit)
+        mistakes = self.list_mistakes(limit=12)
+        preferences = self.list_preferences(limit=15)
+        capabilities = probe_training_capabilities(self.artifacts_dir)
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                cand_rows = conn.execute(
+                    "SELECT * FROM improvement_candidates ORDER BY id DESC LIMIT ?",
+                    (max(1, min(50, candidate_limit)),),
+                ).fetchall()
+                job_rows = conn.execute(
+                    "SELECT * FROM training_jobs ORDER BY id DESC LIMIT 5"
+                ).fetchall()
+            finally:
+                conn.close()
+
+        candidates = []
+        for r in cand_rows:
+            try:
+                replay_rep = json.loads(r["replay_report_json"] or "{}")
+            except Exception:
+                replay_rep = {}
+            try:
+                gate_reasons = json.loads(r["gate_reasons_json"] or "[]")
+            except Exception:
+                gate_reasons = []
+            try:
+                split_manifest = json.loads(r["split_manifest_json"] or "{}")
+            except Exception:
+                split_manifest = {}
+            candidates.append({
+                "candidate_id": r["candidate_id"],
+                "title": r["title"],
+                "description": r["description"],
+                "status": r["status"],
+                "base_model": r["base_model"],
+                "baseline_score": r["baseline_score"],
+                "candidate_score": r["candidate_score"],
+                "regression_passed": bool(r["regression_passed"]),
+                "gate_passed": bool(r["gate_passed"]),
+                "gate_reasons": gate_reasons,
+                "split_counts": split_manifest,
+                "replay_summary": {
+                    "isolated": replay_rep.get("isolated", True),
+                    "total_cases": replay_rep.get("total_cases", 0),
+                    "failure_cases": replay_rep.get("failure_cases", 0),
+                    "regression_cases": replay_rep.get("regression_cases", 0),
+                    "holdout_cases": replay_rep.get("holdout_cases", 0),
+                    "metrics": replay_rep.get("metrics") or {},
+                    "mocked_tools_used": replay_rep.get("mocked_tools_used") or [],
+                    "blocked_external_calls": replay_rep.get("blocked_external_calls") or [],
+                    "cases": replay_rep.get("cases") or [],
+                },
+                "approved_by": r["approved_by"],
+                "approved_at": r["approved_at"],
+                "approval_note": r["approval_note"],
+                "rejected_reason": r["rejected_reason"],
+                "rejected_at": r["rejected_at"],
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            })
+
+        training_jobs = [
+            {
+                "job_id": j["job_id"],
+                "mode": j["mode"],
+                "status": j["status"],
+                "base_model": j["base_model"],
+                "output_dir": j["output_dir"],
+                "error_text": j["error_text"],
+                "created_at": j["created_at"],
+                "completed_at": j["completed_at"],
+            }
+            for j in job_rows
+        ]
+
+        return {
+            "generated_at": _utc_now(),
+            "lifecycle": lifecycle,
+            "capabilities": capabilities,
+            "status": status_snapshot,
+            "runs": runs,
+            "mistakes": mistakes,
+            "preferences": preferences,
+            "candidates": candidates,
+            "training_jobs": training_jobs,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1104,6 +2564,12 @@ def get_orpo_service() -> ORPORewardService:
             if _service_instance is None:
                 _service_instance = ORPORewardService()
     return _service_instance
+
+
+def reset_orpo_service() -> None:
+    global _service_instance
+    with _service_lock:
+        _service_instance = None
 
 
 def score_response(objective: str, response: str, **kwargs: Any) -> dict[str, Any]:
@@ -1130,9 +2596,49 @@ def list_mistakes(query: Optional[str] = None, limit: int = 20) -> list[dict[str
     return get_orpo_service().list_mistakes(query=query, limit=limit)
 
 
-def list_preferences(limit: int = 20) -> list[dict[str, Any]]:
-    return get_orpo_service().list_preferences(limit=limit)
+def list_preferences(limit: int = 20, *, split: Optional[str] = None) -> list[dict[str, Any]]:
+    return get_orpo_service().list_preferences(limit=limit, split=split)
 
 
 def get_orpo_status() -> dict[str, Any]:
     return get_orpo_service().status()
+
+
+def record_trace_event(run_id: str, event_type: str, **kwargs: Any) -> dict[str, Any]:
+    return get_orpo_service().record_trace_event(run_id, event_type, **kwargs)
+
+
+def get_run_trace(run_id: str) -> dict[str, Any]:
+    return get_orpo_service().get_run_trace(run_id)
+
+
+def list_recent_traced_runs(limit: int = 25) -> list[dict[str, Any]]:
+    return get_orpo_service().list_recent_traced_runs(limit=limit)
+
+
+def evaluate_run(run_id: str, **kwargs: Any) -> dict[str, Any]:
+    return get_orpo_service().evaluate_run(run_id=run_id, **kwargs)
+
+
+def run_replay_simulation(**kwargs: Any) -> dict[str, Any]:
+    return get_orpo_service().run_replay_simulation(**kwargs)
+
+
+def propose_and_evaluate_candidate(**kwargs: Any) -> dict[str, Any]:
+    return get_orpo_service().propose_and_evaluate_candidate(**kwargs)
+
+
+def promote_candidate(candidate_id: str, **kwargs: Any) -> dict[str, Any]:
+    return get_orpo_service().promote_candidate(candidate_id, **kwargs)
+
+
+def reject_candidate(candidate_id: str, **kwargs: Any) -> dict[str, Any]:
+    return get_orpo_service().reject_candidate(candidate_id, **kwargs)
+
+
+def record_dry_run_training(**kwargs: Any) -> dict[str, Any]:
+    return get_orpo_service().record_dry_run_training(**kwargs)
+
+
+def get_orpo_dashboard(**kwargs: Any) -> dict[str, Any]:
+    return get_orpo_service().get_dashboard(**kwargs)

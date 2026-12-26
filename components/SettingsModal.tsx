@@ -12,12 +12,14 @@ import {
   AlertTriangle,
   CheckCircle2,
   Clock as ClockIcon,
+  Cpu,
   Download,
   ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
   Loader2,
+  Mic,
   Monitor,
   Moon,
   Palette,
@@ -77,6 +79,8 @@ import {
   type UpdateProgressEvent,
 } from '@/lib/desktop-settings';
 import { getTodoStats } from '@/lib/indexeddb/todo-db';
+import { OllamaSettingsPanel, VoiceSettingsPanel } from '@/components/LocalAiPanels';
+import { DecisionEngineSettingsPanel } from '@/components/DecisionEnginePanel';
 
 const Lanyard = dynamic(() => import('@/components/Lanyard'), {
   ssr: false,
@@ -88,7 +92,16 @@ const Lanyard = dynamic(() => import('@/components/Lanyard'), {
   ),
 });
 
-type SettingsSection = 'general' | 'clock' | 'appearance' | 'providers' | 'updates' | 'profile';
+type SettingsSection =
+  | 'general'
+  | 'appearance'
+  | 'providers'
+  | 'ollama'
+  | 'voice'
+  | 'decision'
+  | 'updates'
+  | 'clock'
+  | 'profile';
 type BackgroundMediaType = 'image' | 'video';
 
 interface BackgroundChoice {
@@ -157,7 +170,10 @@ const navItems: {
 }[] = [
   { id: 'general', label: 'General', description: 'Startup, updates, greetings, and local storage', icon: SlidersHorizontal },
   { id: 'appearance', label: 'Appearance', description: 'Theme, accent color, wallpaper, and opacity', icon: Palette },
-  { id: 'providers', label: 'AI Providers', description: 'Secure API keys and connection status', icon: KeyRound },
+  { id: 'providers', label: 'Cloud AI (BYOK)', description: 'Cloud provider API keys stored in OS credential manager', icon: KeyRound },
+  { id: 'ollama', label: 'Local AI (Ollama)', description: 'Local Ollama endpoint, model discovery & pulls (No API key)', icon: Cpu },
+  { id: 'voice', label: 'Voice & Prism', description: 'Prism wake word, floating overlay, and local sherpa-onnx speech', icon: Mic },
+  { id: 'decision', label: 'Decision Engine', description: 'Typed pre-execution optimization & optional local LAYA backend', icon: Zap },
   { id: 'updates', label: 'Updates', description: 'Signed GitHub Releases and version management', icon: Download },
   { id: 'clock', label: 'Clock', description: 'Time format, color, and display typeface', icon: ClockIcon },
   { id: 'profile', label: 'Profile', description: 'Workspace identity and 3D badge details', icon: User },
@@ -194,8 +210,20 @@ function getSelectionId(setting: StoredBackgroundSetting | null | undefined) {
   return setting.path || '/bg.png';
 }
 
-export function SettingsModal({ onClose }: { onClose: () => void }) {
-  const [activeSection, setActiveSection] = useState<SettingsSection>('general');
+export function SettingsModal({
+  onClose,
+  initialSection,
+}: {
+  onClose: () => void;
+  initialSection?: SettingsSection;
+}) {
+  const [activeSection, setActiveSection] = useState<SettingsSection>(initialSection || 'general');
+
+  useEffect(() => {
+    if (initialSection) {
+      setActiveSection(initialSection);
+    }
+  }, [initialSection]);
   const [clockFormat, setClockFormat] = useState<'12' | '24'>('24');
   const [clockStyle, setClockStyle] = useState<ClockStyle>('default');
   const [clockColor, setClockColor] = useState('#ffffff');
@@ -236,6 +264,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [startupSupported, setStartupSupported] = useState<boolean>(true);
   const [startupError, setStartupError] = useState<string | null>(null);
   const [startupBusy, setStartupBusy] = useState<boolean>(false);
+  const [runInBackground, setRunInBackground] = useState<boolean>(false);
 
   const [providerMasked, setProviderMasked] = useState<Record<string, string>>({});
   const [providerInputs, setProviderInputs] = useState<Record<string, string>>({});
@@ -463,6 +492,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
         setStartupEnabledState(startup.enabled);
         setStartupSupported(startup.supported);
         setStartupError(startup.error);
+        setRunInBackground(Boolean(settings.background?.run_in_background));
       } catch {
         // ignore
       }
@@ -584,6 +614,23 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       setStartupEnabledState(actual.enabled);
     } finally {
       setStartupBusy(false);
+    }
+  };
+
+  const handleRunInBackgroundToggle = async (checked: boolean) => {
+    setRunInBackground(checked);
+    try {
+      const updated = await updateAppSettings({
+        background: { run_in_background: checked },
+      });
+      setAppSettings(updated);
+      toast.success(
+        checked
+          ? 'PrismSpace will stay in the system tray when closed'
+          : 'Closing the window will quit PrismSpace',
+      );
+    } catch {
+      toast.error('Could not save background preference');
     }
   };
 
@@ -1035,6 +1082,24 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                               {startupError}
                             </p>
                           )}
+                        </div>
+
+                        <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                          <div>
+                            <div className="text-[13px] font-medium text-slate-100">
+                              Run in background (System Tray)
+                            </div>
+                            <div className="mt-0.5 text-xs text-slate-400">
+                              Keep PrismSpace active in the system tray when closed so “Prism” wake-word and global shortcuts remain ready. Quitting from the tray stops all listeners.
+                            </div>
+                          </div>
+                          <AppleSwitch
+                            checked={runInBackground}
+                            disabled={updateBusy}
+                            onCheckedChange={(checked) => void handleRunInBackgroundToggle(checked)}
+                            size="sm"
+                            aria-label="Run in background"
+                          />
                         </div>
 
                         <div className="flex items-center justify-between gap-4 px-4 py-3.5">
@@ -1624,9 +1689,23 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                   </div>
                 )}
 
-                {/* ═══════ AI PROVIDERS ═══════ */}
+                {/* ═══════ AI PROVIDERS (CLOUD BYOK) ═══════ */}
                 {activeSection === 'providers' && (
                   <div className="max-w-[680px] space-y-5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-3 text-xs text-slate-300">
+                      <span>
+                        <strong className="text-white">Cloud API Providers</strong> require BYOK credentials and send prompts over the internet. Looking for key-free local inference?
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setActiveSection('ollama')}
+                        className="inline-flex items-center gap-1 rounded-lg bg-[#00df81]/15 px-2.5 py-1 font-medium text-[#00df81] hover:bg-[#00df81]/25 cursor-pointer"
+                      >
+                        <Cpu className="size-3.5" />
+                        Configure Local Ollama
+                      </button>
+                    </div>
+
                     {keyringWarning && (
                       <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
                         {keyringWarning}
@@ -1766,6 +1845,57 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                         );
                       })}
                     </div>
+                  </div>
+                )}
+
+                {/* ═══════ LOCAL AI (OLLAMA) ═══════ */}
+                {activeSection === 'ollama' && (
+                  <div className="max-w-[680px]">
+                    {appSettings ? (
+                      <OllamaSettingsPanel
+                        settings={appSettings}
+                        onSettingsUpdated={setAppSettings}
+                      />
+                    ) : (
+                      <div className="flex items-center gap-2 text-xs text-slate-400">
+                        <Loader2 className="size-4 animate-spin" />
+                        Loading Ollama settings…
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* ═══════ VOICE ASSISTANT (SHERPA-ONNX) ═══════ */}
+                {activeSection === 'voice' && (
+                  <div className="max-w-[680px]">
+                    {appSettings ? (
+                      <VoiceSettingsPanel
+                        settings={appSettings}
+                        onSettingsUpdated={setAppSettings}
+                      />
+                    ) : (
+                      <div className="flex items-center gap-2 text-xs text-slate-400">
+                        <Loader2 className="size-4 animate-spin" />
+                        Loading Voice settings…
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* ═══════ DECISION ENGINE (TYPED ROUTING & OPTIONAL LAYA) ═══════ */}
+                {activeSection === 'decision' && (
+                  <div className="max-w-[680px]">
+                    {appSettings ? (
+                      <DecisionEngineSettingsPanel
+                        settings={appSettings}
+                        onSettingsUpdated={setAppSettings}
+                      />
+                    ) : (
+                      <div className="flex items-center gap-2 text-xs text-slate-400">
+                        <Loader2 className="size-4 animate-spin" />
+                        Loading decision engine settings…
+                      </div>
+                    )}
                   </div>
                 )}
 

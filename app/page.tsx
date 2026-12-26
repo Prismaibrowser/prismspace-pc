@@ -8,6 +8,8 @@ import { useState, useEffect } from 'react';
 import { usePostHog } from '@posthog/react';
 import dynamic from 'next/dynamic';
 import { AnimatePresence } from 'motion/react';
+import { isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { MainContainer } from '@/components/MainContainer';
 import { DevSpace } from '@/components/DevSpace';
 import { TopLogo } from '@/components/TopLogo';
@@ -16,6 +18,8 @@ import { QuickActions } from '@/components/QuickActions';
 import { UpdateManagerUI } from '@/components/UpdateManagerUI';
 import { usePanelManager } from '@/components/use-panel-manager';
 import { getAppSettings, type AppSettings } from '@/lib/desktop-settings';
+import { showPrismAssistant } from '@/lib/prism-assistant';
+import { stopWakeWordListener, type WakeWordStatus } from '@/lib/voice-client';
 
 const OnboardingWizard = dynamic(
   () => import('@/components/OnboardingWizard').then((module) => module.OnboardingWizard),
@@ -32,11 +36,22 @@ const PanelManager = dynamic(
   { ssr: false },
 );
 
+const PrismFloatingAssistant = dynamic(
+  () =>
+    import('@/components/PrismFloatingAssistant').then(
+      (module) => module.PrismFloatingAssistant,
+    ),
+  { ssr: false },
+);
+
 export default function Home() {
   const posthog = usePostHog();
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<'general' | 'clock' | 'appearance' | 'providers' | 'ollama' | 'voice' | 'decision' | 'updates' | 'profile' | undefined>(undefined);
   const [onboardingSettings, setOnboardingSettings] = useState<AppSettings | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(false);
+  const [showWebPrism, setShowWebPrism] = useState(false);
+  const [wakeStatus, setWakeStatus] = useState<WakeWordStatus | null>(null);
   const { activePanel, openPanel, closePanel } = usePanelManager();
 
   useEffect(() => {
@@ -71,11 +86,96 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Open Agent Swarm panel from SearchBar custom event
+  // Open Agent Swarm panel, Settings modal, or Prism assistant from custom/Tauri events
   useEffect(() => {
     const handler = () => openPanel('agent-swarm');
+    const settingsHandler = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ section?: typeof settingsSection }>).detail;
+      setSettingsSection(detail?.section);
+      setShowSettings(true);
+    };
+    const settingsUpdatedHandler = (evt: Event) => {
+      const next = (evt as CustomEvent<AppSettings>).detail;
+      if (next) setOnboardingSettings(next);
+    };
+    const webPrismActivate = () => {
+      if (!isTauri()) setShowWebPrism(true);
+    };
+    const webPrismDeactivate = () => {
+      if (!isTauri()) setShowWebPrism(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'Space') {
+        e.preventDefault();
+        void showPrismAssistant('shortcut');
+      }
+    };
+
     window.addEventListener('prism:open-agent-swarm', handler);
-    return () => window.removeEventListener('prism:open-agent-swarm', handler);
+    window.addEventListener('prism:open-settings', settingsHandler);
+    window.addEventListener('prism:settings-updated', settingsUpdatedHandler);
+    window.addEventListener('prism:assistant-activated', webPrismActivate);
+    window.addEventListener('prism:assistant-deactivated', webPrismDeactivate);
+    window.addEventListener('keydown', onKeyDown);
+
+    let unlistenNav: (() => void) | null = null;
+    let unlistenOpenSettings: (() => void) | null = null;
+    let unlistenWakeStatus: (() => void) | null = null;
+    let unlistenTauriSettings: (() => void) | null = null;
+
+    if (isTauri()) {
+      void listen<Record<string, unknown>>('prism:navigate-agent', (ev) => {
+        try {
+          sessionStorage.setItem(
+            'prism_pending_agent_handoff',
+            JSON.stringify(ev.payload || {}),
+          );
+        } catch {
+          // ignore
+        }
+        openPanel('agent-swarm');
+        window.dispatchEvent(
+          new CustomEvent('prism:navigate-agent', { detail: ev.payload }),
+        );
+      }).then((fn) => {
+        unlistenNav = fn;
+      });
+
+      void listen<{ section?: typeof settingsSection }>(
+        'prism:open-settings-native',
+        (ev) => {
+          setSettingsSection(ev.payload?.section);
+          setShowSettings(true);
+        },
+      ).then((fn) => {
+        unlistenOpenSettings = fn;
+      });
+
+      void listen<WakeWordStatus>('prism:wake-status', (ev) => {
+        if (ev.payload) setWakeStatus(ev.payload);
+      }).then((fn) => {
+        unlistenWakeStatus = fn;
+      });
+
+      void listen<AppSettings>('prism:settings-updated', (ev) => {
+        if (ev.payload) setOnboardingSettings(ev.payload);
+      }).then((fn) => {
+        unlistenTauriSettings = fn;
+      });
+    }
+
+    return () => {
+      window.removeEventListener('prism:open-agent-swarm', handler);
+      window.removeEventListener('prism:open-settings', settingsHandler);
+      window.removeEventListener('prism:settings-updated', settingsUpdatedHandler);
+      window.removeEventListener('prism:assistant-activated', webPrismActivate);
+      window.removeEventListener('prism:assistant-deactivated', webPrismDeactivate);
+      window.removeEventListener('keydown', onKeyDown);
+      unlistenNav?.();
+      unlistenOpenSettings?.();
+      unlistenWakeStatus?.();
+      unlistenTauriSettings?.();
+    };
   }, [openPanel]);
 
   const handleToolAction = (action: string) => {
@@ -111,10 +211,35 @@ Timezone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}
       <MainContainer />
       <DevSpace onToolAction={handleToolAction} />
       <QuickActions
-        onSettingsClick={() => setShowSettings(true)}
+        onSettingsClick={() => {
+          setSettingsSection(undefined);
+          setShowSettings(true);
+        }}
         onNotepadClick={() => openPanel('notepad')}
         onTodoClick={() => openPanel('todo')}
+        onAskPrismClick={() => void showPrismAssistant('manual')}
+        showPrismLauncher={onboardingSettings?.voice?.show_launch_indicator ?? true}
+        wakeListening={Boolean(
+          onboardingSettings?.voice?.enabled &&
+            onboardingSettings?.voice?.wake_word_enabled &&
+            wakeStatus?.state === 'listening',
+        )}
+        wakePhrase={onboardingSettings?.voice?.wake_phrase || 'Prism'}
+        onStopWakeClick={() => void stopWakeWordListener()}
       />
+      {showWebPrism && !isTauri() && (
+        <div
+          className="fixed inset-0 z-[1150] flex items-start justify-center bg-black/40 pt-10 backdrop-blur-sm"
+          onClick={() => setShowWebPrism(false)}
+        >
+          <div onClick={(e) => e.stopPropagation()}>
+            <PrismFloatingAssistant
+              open={showWebPrism}
+              onRequestClose={() => setShowWebPrism(false)}
+            />
+          </div>
+        </div>
+      )}
       <AnimatePresence>
         {showOnboarding && onboardingSettings && (
           <OnboardingWizard
@@ -127,7 +252,14 @@ Timezone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}
           />
         )}
         {showSettings && (
-          <SettingsModal key="settings-modal" onClose={() => setShowSettings(false)} />
+          <SettingsModal
+            key="settings-modal"
+            initialSection={settingsSection}
+            onClose={() => {
+              setShowSettings(false);
+              setSettingsSection(undefined);
+            }}
+          />
         )}
       </AnimatePresence>
       <UpdateManagerUI />

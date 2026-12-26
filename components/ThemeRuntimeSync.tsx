@@ -11,6 +11,7 @@ import {
   type ThemeMode,
 } from '@/lib/desktop-settings';
 import { migrateLegacyPlaintextByokKeys, syncDesktopProviderStatuses } from '@/lib/byok-storage';
+import { clearCachedOllamaModels, fetchOllamaStatus } from '@/lib/ollama-client';
 
 export function ThemeRuntimeSync() {
   useEffect(() => {
@@ -18,8 +19,9 @@ export function ThemeRuntimeSync() {
     let activeAccent = '#00df81';
 
     const init = async () => {
+      let settings = null;
       try {
-        const settings = await getAppSettings();
+        settings = await getAppSettings();
         activeTheme = settings.appearance.theme;
         activeAccent = settings.appearance.accent_color || '#00df81';
         applyAppearancePreferences(settings.appearance);
@@ -29,6 +31,19 @@ export function ThemeRuntimeSync() {
 
       await migrateLegacyPlaintextByokKeys();
       await syncDesktopProviderStatuses();
+
+      if (settings?.ollama?.enabled) {
+        try {
+          await fetchOllamaStatus(settings.ollama.base_url, {
+            publishToCatalogue: true,
+            enabled: true,
+          });
+        } catch {
+          clearCachedOllamaModels();
+        }
+      } else {
+        clearCachedOllamaModels();
+      }
     };
 
     void init();

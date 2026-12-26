@@ -34,6 +34,7 @@ import toast from 'react-hot-toast';
 import { cn } from '@/lib/utils';
 import {
   BYOK_PROVIDERS,
+  type AiProviderId,
   type ByokProviderId,
   getConfiguredProvidersSnapshot,
   getDesktopKeyringState,
@@ -53,10 +54,13 @@ import {
   GEMINI_ICON,
   DEEPSEEK_ICON,
   OPENROUTER_ICON,
+  OLLAMA_ICON,
 } from '@/components/kokonutui/ai-prompt';
 
 export function getProviderIcon(providerId: string) {
   switch (providerId) {
+    case 'ollama':
+      return OLLAMA_ICON;
     case 'nvidia':
       return NVIDIA_ICON;
     case 'groq':
@@ -79,15 +83,17 @@ export function getProviderIcon(providerId: string) {
 interface ByokModalProps {
   isOpen: boolean;
   onClose: () => void;
-  defaultProvider?: ByokProviderId;
-  initialProvider?: ByokProviderId;
+  defaultProvider?: AiProviderId;
+  initialProvider?: AiProviderId;
 }
 
 export function ByokModal({ isOpen, onClose, defaultProvider, initialProvider }: ByokModalProps) {
+  const resolveTab = (p?: AiProviderId): ByokProviderId =>
+    p && p !== 'ollama' ? p : 'groq';
   const [keys, setKeys] = useState<Record<string, string>>({});
   const [inputs, setInputs] = useState<Record<string, string>>({});
   const [visibleKeys, setVisibleKeys] = useState<Record<string, boolean>>({});
-  const [activeTab, setActiveTab] = useState<ByokProviderId>(initialProvider || defaultProvider || 'groq');
+  const [activeTab, setActiveTab] = useState<ByokProviderId>(resolveTab(initialProvider || defaultProvider));
   const [testStates, setTestStates] = useState<
     Record<string, { loading: boolean; result?: KeyVerificationResult }>
   >({});
@@ -105,7 +111,7 @@ export function ByokModal({ isOpen, onClose, defaultProvider, initialProvider }:
       loadKeys();
       void syncDesktopProviderStatuses().then(loadKeys);
       if (defaultProvider) {
-        setActiveTab(defaultProvider);
+        setActiveTab(resolveTab(defaultProvider));
       }
     }
   }, [isOpen, defaultProvider]);

@@ -30,10 +30,12 @@ import {
   GEMINI_ICON,
   DEEPSEEK_ICON,
   OPENROUTER_ICON,
+  OLLAMA_ICON,
 } from '@/components/kokonutui/ai-prompt';
 import {
   BYOK_PROVIDERS,
-  type ByokProviderId,
+  OLLAMA_LOCAL_PROVIDER,
+  type AiProviderId,
   getProviderForModel,
 } from '@/lib/byok-storage';
 import { cn } from '@/lib/utils';
@@ -50,11 +52,12 @@ export interface SwarmModelSelectProps {
 }
 
 const PROVIDER_TABS: {
-  id: 'all' | ByokProviderId;
+  id: 'all' | AiProviderId;
   shortLabel: string;
   icon?: React.ReactNode;
 }[] = [
   { id: 'all', shortLabel: 'All' },
+  { id: 'ollama', shortLabel: 'Ollama', icon: OLLAMA_ICON },
   { id: 'nvidia', shortLabel: 'NVIDIA', icon: NVIDIA_ICON },
   { id: 'groq', shortLabel: 'Groq', icon: GROQ_ICON },
   { id: 'openai', shortLabel: 'OpenAI', icon: OPENAI_ICON },
@@ -74,7 +77,7 @@ export function SwarmModelSelect({
   side = 'bottom',
   disabled = false,
 }: SwarmModelSelectProps) {
-  const [activeTab, setActiveTab] = useState<'all' | ByokProviderId>('all');
+  const [activeTab, setActiveTab] = useState<'all' | AiProviderId>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const searchInputRef = useRef<HTMLInputElement>(null);
   const tabsContainerRef = useRef<HTMLDivElement>(null);
@@ -116,6 +119,7 @@ export function SwarmModelSelect({
 
   const activeProviderConfig = useMemo(() => {
     const provId = activeModelObj.provider || getProviderForModel(activeModelObj.id);
+    if (provId === 'ollama') return OLLAMA_LOCAL_PROVIDER;
     return BYOK_PROVIDERS.find((p) => p.id === provId) || BYOK_PROVIDERS[0];
   }, [activeModelObj]);
 
@@ -157,7 +161,14 @@ export function SwarmModelSelect({
               <span className="truncate font-medium text-white/95">
                 {activeModelObj.name}
               </span>
-              {activeModelObj.hasCustomKey && (
+              {(activeModelObj.isLocal || activeModelObj.provider === 'ollama') ? (
+                <span
+                  title="Local Ollama model — no API key required"
+                  className="inline-flex flex-shrink-0 items-center gap-0.5 rounded-full bg-emerald-400/15 px-1.5 py-[1px] text-[9px] font-medium text-emerald-300 leading-none"
+                >
+                  Local
+                </span>
+              ) : activeModelObj.hasCustomKey && (
                 <span
                   title="Custom API key configured"
                   className="inline-flex flex-shrink-0 items-center gap-0.5 rounded-full bg-[#30d158]/15 px-1.5 py-[1px] text-[9px] font-medium text-[#30d158] leading-none"
@@ -324,11 +335,14 @@ export function SwarmModelSelect({
             filteredModels.map((m) => {
               const isSelected = m.id === value;
               const provId = m.provider || getProviderForModel(m.id);
-              const provConfig = BYOK_PROVIDERS.find((p) => p.id === provId);
+              const provConfig =
+                provId === 'ollama'
+                  ? OLLAMA_LOCAL_PROVIDER
+                  : BYOK_PROVIDERS.find((p) => p.id === provId);
 
               return (
                 <DropdownMenuItem
-                  key={m.id}
+                  key={`${provId}:${m.id}`}
                   onClick={() => onChange(m.id, provId)}
                   onSelect={() => onChange(m.id, provId)}
                   className={cn(
@@ -347,7 +361,11 @@ export function SwarmModelSelect({
                         <span className={cn('truncate text-xs', isSelected ? 'font-semibold text-white' : 'font-medium text-white/90')}>
                           {m.name}
                         </span>
-                        {m.hasCustomKey && (
+                        {(m.isLocal || provId === 'ollama') ? (
+                          <span className="inline-flex flex-shrink-0 items-center rounded-full bg-emerald-400/15 px-1.5 py-[1px] text-[9px] font-medium text-emerald-300">
+                            Local · No Key
+                          </span>
+                        ) : m.hasCustomKey && (
                           <span className="inline-flex flex-shrink-0 items-center rounded-full bg-[#30d158]/15 px-1.5 py-[1px] text-[9px] font-medium text-[#30d158]">
                             Key
                           </span>
