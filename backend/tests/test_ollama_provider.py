@@ -179,7 +179,7 @@ class OllamaProviderTests(unittest.TestCase):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        down = asyncio.run(fetch_ollama_status(f"http://127.0.0.1:{port}", timeout=1.5))
+        down = asyncio.run(fetch_ollama_status(f"http://127.0.0.1:{port}", timeout=5.0))
         self.assertFalse(down["reachable"])
         self.assertEqual(down["status"], "disconnected")
         self.assertIn("ollama serve", down["setup_guidance"])

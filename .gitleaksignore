@@ -17,3 +17,6 @@
 b72d62bfdcf68822c69301f6aa6c8b72fe91aa79:backend/hive_api.py:generic-api-key:651
 3329f08fa7a850fa432d7010174aa39a0a0f23af:hive-backend/hive_api.py:generic-api-key:384
 ad3d76cf264985ff56d6d07e3ebf9699cc402fab:hive-backend/hive_api.py:generic-api-key:347
+
+# False positive: synthetic dummy API key in ORPO redaction test (dynamic in HEAD)
+52f3b76525e0f9c6a6b357582fcd1a67fa4c5933:backend/tests/test_orpo_loop.py:generic-api-key:82
