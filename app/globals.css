@@ -114,6 +114,13 @@
     @apply overflow-hidden h-screen;
   }
 
+  html[data-prism-overlay='true'],
+  body[data-prism-overlay='true'] {
+    background: transparent !important;
+    background-color: transparent !important;
+    overflow: hidden !important;
+  }
+
   .theme {
     --font-heading: 'Space Grotesk', sans-serif;
     --font-sans: 'Space Grotesk', sans-serif;

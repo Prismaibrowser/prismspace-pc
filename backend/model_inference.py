@@ -17,11 +17,12 @@ import re
 import logging
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
-import joblib
-import numpy as np
-import pandas as pd
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - lightweight desktop fallback
+    np = None  # type: ignore[assignment]
 
 LOG = logging.getLogger("model_inference")
 
@@ -87,6 +88,13 @@ def _load_models() -> None:
     if _loaded:
         return
 
+    try:
+        import joblib  # lazy optional dependency; not required in lightweight desktop builds
+    except ImportError:
+        LOG.info("Model inference running in lightweight rule/decision mode (joblib not bundled).")
+        _loaded = True
+        return
+
     artifact_files = {
         "intent": "intent_classifier.joblib",
         "agent": "agent_router.joblib",
@@ -102,16 +110,15 @@ def _load_models() -> None:
         path = ARTIFACTS_DIR / filename
         if not path.exists():
             path = MODEL_DIR / "artifacts" / filename
+        if not path.exists():
+            continue
         if not _meets_quality_gate(key):
             continue
-        if path.exists():
-            try:
-                _models[key] = joblib.load(path)
-                LOG.info("Loaded model: %s (%s)", key, filename)
-            except Exception as exc:
-                LOG.warning("Failed to load %s: %s", filename, exc)
-        else:
-            LOG.warning("Model artifact not found: %s", path)
+        try:
+            _models[key] = joblib.load(path)
+            LOG.info("Loaded model: %s (%s)", key, filename)
+        except Exception as exc:
+            LOG.warning("Failed to load %s: %s", filename, exc)
 
     _loaded = True
     LOG.info("Model inference ready — %d/%d models loaded.", len(_models), len(artifact_files))
@@ -121,8 +128,10 @@ def _load_models() -> None:
 # Feature extraction (mirrors model/feature_engineering.py)
 # ---------------------------------------------------------------------------
 
-def _build_features(text: str) -> pd.DataFrame:
+def _build_features(text: str) -> Any:
     """Build the feature DataFrame expected by the trained pipelines."""
+    import pandas as pd
+
     return pd.DataFrame({
         "text": [text],
         "numeric_0": [float(len(text))],
@@ -133,8 +142,10 @@ def _build_features(text: str) -> pd.DataFrame:
     })
 
 
-def _build_numeric_only(text: str) -> np.ndarray:
+def _build_numeric_only(text: str) -> Any:
     """Build numeric-only features for the anomaly detector."""
+    if np is None:
+        return None
     return np.array([[
         len(text),
         len(text.split()),
@@ -176,10 +187,10 @@ def _rule_based_intent(text: str) -> Optional[str]:
 # Prediction helpers
 # ---------------------------------------------------------------------------
 
-def _predict_class(model_key: str, features: pd.DataFrame) -> tuple[Optional[str], float]:
+def _predict_class(model_key: str, features: Any) -> tuple[Optional[str], float]:
     """Run a classification model and return (label, confidence)."""
     bundle = _models.get(model_key)
-    if not bundle:
+    if not bundle or features is None:
         return None, 0.0
 
     model = bundle["model"]
@@ -224,10 +235,10 @@ def _predict_class(model_key: str, features: pd.DataFrame) -> tuple[Optional[str
         return None, 0.0
 
 
-def _predict_regression(model_key: str, features: pd.DataFrame) -> Optional[float]:
+def _predict_regression(model_key: str, features: Any) -> Optional[float]:
     """Run a regression model and return the predicted value."""
     bundle = _models.get(model_key)
-    if not bundle:
+    if not bundle or features is None:
         return None
 
     try:
@@ -518,7 +529,7 @@ def analyze_request(text: str) -> IntelligenceResult:
     _load_models()
 
     result = IntelligenceResult(models_loaded=len(_models))
-    features = _build_features(text)
+    features = _build_features(text) if _models else None
 
     # 1. Intent Classification
     rule_intent = _rule_based_intent(text)
@@ -590,6 +601,96 @@ def get_status() -> dict:
         "models_count": len(_models),
         "models": list(_models.keys()),
         "artifacts_dir": str(ARTIFACTS_DIR),
+    }
+
+
+def evaluate_typed_decision(
+    objective: str,
+    *,
+    worker_mode: str = "manual",
+    requested_max_agents: int = 4,
+    human_in_loop: bool = False,
+    chat_history: Optional[list[dict]] = None,
+    config: Optional[dict] = None,
+) -> dict:
+    """
+    Run the LAYA-inspired staged typed decision engine in front of PrismSpace orchestration.
+    Preserves safety rules via `_check_approval_with_reason` and falls back cleanly to
+    existing sklearn/rule routers when uncertain.
+    """
+    from decision_engine import DecisionEngineConfig, get_decision_engine
+
+    cfg = DecisionEngineConfig(**(config or {}))
+
+    def _router_fallback(raw_text: str) -> dict:
+        _load_models()
+        features = _build_features(raw_text) if _models else None
+        rule_intent = _rule_based_intent(raw_text)
+        if rule_intent:
+            intent_lbl, intent_conf = rule_intent, 0.90
+            conf_kind = "deterministic_rule"
+        else:
+            intent_lbl, intent_conf = _predict_class("intent", features)
+            conf_kind = "sklearn_proba" if intent_lbl else "uncertain_fallback"
+
+        rec_agent, _ = _predict_class("agent", features)
+        rec_w = _recommend_worker_count(raw_text, intent_lbl, rec_agent)
+
+        cat_map = {
+            "question_answering": "simple_question",
+            "code_generation": "coding",
+            "research": "research",
+            "tool_use": "tool_operation",
+            "text_generation": "creative_task",
+            "summarization": "research",
+        }
+        cat = cat_map.get(str(intent_lbl or "").lower(), "multi_step_execution")
+        is_coding = cat == "coding"
+        needs_tools = cat in {"coding", "research", "tool_operation", "multi_step_execution"}
+        return {
+            "task_category": cat,
+            "task_complexity": 3 if rec_w >= 3 else (2 if rec_w == 2 else 1),
+            "requires_parallelization": rec_w >= 2,
+            "requires_decomposition": rec_w >= 2,
+            "requires_specialist": rec_w >= 3,
+            "requires_human_review": False,
+            "retry_recommendation": "escalate_router",
+            "confidence": round(float(intent_conf), 4) if intent_conf else None,
+            "confidence_kind": conf_kind,
+            "needs_browser": cat in {"research", "tool_operation", "multi_step_execution"},
+            "needs_tools": needs_tools,
+            "skip_planning_overhead": bool(rec_w == 1 and cat in {"simple_question", "creative_task"}),
+            "tab_mode_hint": "code_workspace" if is_coding else ("separate_tabs" if rec_w >= 2 else "same_tab"),
+            "reasons": [f"Existing PrismSpace router fallback resolved intent={intent_lbl or 'general'}, workers={rec_w}."],
+        }
+
+    decision = get_decision_engine().decide(
+        objective,
+        worker_mode=worker_mode,
+        requested_max_agents=requested_max_agents,
+        human_in_loop=human_in_loop,
+        chat_history=chat_history,
+        config=cfg,
+        safety_fn=_check_approval_with_reason,
+        router_fallback_fn=_router_fallback,
+    )
+    return decision.model_dump()
+
+
+def get_decision_engine_status(config: Optional[dict] = None) -> dict:
+    from decision_engine import DecisionEngineConfig, get_decision_engine
+    from distilled_decision_model import get_distilled_classifier
+    from typed_decision_adapter import get_laya_adapter
+
+    cfg = DecisionEngineConfig(**(config or {}))
+    return {
+        "config": cfg.model_dump(),
+        "distilled_model": get_distilled_classifier().get_status(),
+        "laya": get_laya_adapter().get_status(
+            laya_enabled=cfg.laya_enabled,
+            checkpoint_path=cfg.laya_checkpoint_path,
+        ),
+        "stats": get_decision_engine().get_stats(),
     }
 
 
@@ -691,9 +792,79 @@ def list_orpo_mistakes(query: Optional[str] = None, limit: int = 20) -> list[dic
         return []
 
 
-def list_orpo_preferences(limit: int = 20) -> list[dict]:
+def list_orpo_preferences(limit: int = 20, *, split: Optional[str] = None) -> list[dict]:
     try:
-        return _get_orpo_module().list_preferences(limit=limit)
+        return _get_orpo_module().list_preferences(limit=limit, split=split)
     except Exception as exc:
         LOG.warning("ORPO preference list unavailable: %s", exc)
         return []
+
+
+def redact_orpo_text(text: Any, *, max_chars: Optional[int] = None) -> str:
+    try:
+        import sys
+
+        repo_root = str(MODEL_DIR.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from model.Prismspace_model.orpo.loop_engine import redact_sensitive_text
+
+        return redact_sensitive_text(text, max_chars=max_chars)
+    except Exception:
+        return "" if text is None else str(text)
+
+
+def record_orpo_trace_event(run_id: str, event_type: str, **kwargs) -> dict:
+    try:
+        return _get_orpo_module().record_trace_event(run_id, event_type, **kwargs)
+    except Exception as exc:
+        LOG.warning("ORPO trace recording unavailable: %s", exc)
+        return {"run_id": run_id, "event_type": event_type, "error": str(exc)}
+
+
+def get_orpo_run_trace(run_id: str) -> dict:
+    try:
+        return _get_orpo_module().get_run_trace(run_id)
+    except Exception as exc:
+        LOG.warning("ORPO run trace unavailable: %s", exc)
+        return {"run_id": run_id, "summary": None, "steps": [], "step_count": 0, "evaluations": [], "error": str(exc)}
+
+
+def list_orpo_traced_runs(limit: int = 25) -> list[dict]:
+    try:
+        return _get_orpo_module().list_recent_traced_runs(limit=limit)
+    except Exception as exc:
+        LOG.warning("ORPO traced runs list unavailable: %s", exc)
+        return []
+
+
+def evaluate_orpo_run(run_id: str, **kwargs) -> dict:
+    try:
+        return _get_orpo_module().evaluate_run(run_id=run_id, **kwargs)
+    except Exception as exc:
+        LOG.warning("ORPO run evaluation unavailable: %s", exc)
+        return {"ok": False, "error": str(exc)}
+
+
+def run_orpo_replay(**kwargs) -> dict:
+    return _get_orpo_module().run_replay_simulation(**kwargs)
+
+
+def propose_orpo_candidate(**kwargs) -> dict:
+    return _get_orpo_module().propose_and_evaluate_candidate(**kwargs)
+
+
+def promote_orpo_candidate(candidate_id: str, **kwargs) -> dict:
+    return _get_orpo_module().promote_candidate(candidate_id, **kwargs)
+
+
+def reject_orpo_candidate(candidate_id: str, **kwargs) -> dict:
+    return _get_orpo_module().reject_candidate(candidate_id, **kwargs)
+
+
+def run_orpo_dry_run_training(**kwargs) -> dict:
+    return _get_orpo_module().record_dry_run_training(**kwargs)
+
+
+def get_orpo_dashboard(**kwargs) -> dict:
+    return _get_orpo_module().get_orpo_dashboard(**kwargs)

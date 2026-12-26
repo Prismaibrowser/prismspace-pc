@@ -1,0 +1,339 @@
+/**
+ * Copyright 2026 Prism AI Labs.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+import { RefreshCw, ShieldCheck, Sliders, Zap } from 'lucide-react';
+import toast from 'react-hot-toast';
+import { AppleSwitch } from '@/components/unlumen-ui/apple-switch';
+import {
+  getDecisionEngineStatus,
+  type DecisionEngineStatusResponse,
+  type SwarmAgent,
+  type TypedExecutionDecision,
+} from '@/lib/agent-swarm-client';
+import {
+  updateAppSettings,
+  type AppSettings,
+  type DecisionEngineSettings,
+} from '@/lib/desktop-settings';
+import { cn } from '@/lib/utils';
+
+const PATH_LABELS: Record<string, string> = {
+  deterministic: 'Deterministic',
+  lightweight_model: 'Lightweight Model',
+  laya: 'LAYA (Local)',
+  router_fallback: 'Router Fallback',
+  human_review: 'Human Review',
+  disabled: 'Optimization Disabled',
+};
+
+const LAYA_STATUS_LABELS: Record<string, { label: string; tone: string }> = {
+  not_installed: { label: 'Not installed', tone: 'text-slate-400 bg-white/[0.05] border-white/[0.1]' },
+  installed_disabled: { label: 'Installed · Disabled', tone: 'text-slate-300 bg-white/[0.05] border-white/[0.12]' },
+  enabled: { label: 'Enabled', tone: 'text-sky-300 bg-sky-500/15 border-sky-400/30' },
+  checkpoint_available: { label: 'Checkpoint available', tone: 'text-emerald-300 bg-emerald-500/15 border-emerald-400/30' },
+  checkpoint_missing: { label: 'Checkpoint missing', tone: 'text-amber-300 bg-amber-500/15 border-amber-400/30' },
+  loading: { label: 'Loading', tone: 'text-sky-300 bg-sky-500/15 border-sky-400/30' },
+  ready: { label: 'Ready', tone: 'text-emerald-300 bg-emerald-500/15 border-emerald-400/30' },
+  inference_error: { label: 'Inference error', tone: 'text-rose-300 bg-rose-500/15 border-rose-400/30' },
+};
+
+export function AgentDecisionTelemetryCard({ agent }: { agent: SwarmAgent }) {
+  const dec: TypedExecutionDecision | null | undefined = agent.typed_decision;
+  if (!dec) return null;
+
+  const layaMeta = LAYA_STATUS_LABELS[dec.laya_status] || LAYA_STATUS_LABELS.not_installed;
+  const hasTokenCounts =
+    typeof agent.tokens_input === 'number' || typeof agent.tokens_output === 'number';
+  const totalTokens = hasTokenCounts
+    ? (agent.tokens_input ?? 0) + (agent.tokens_output ?? 0)
+    : null;
+
+  return (
+    <div className="mb-3.5 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3 font-sans">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-2">
+        <div className="flex items-center gap-2">
+          <Zap className="size-3.5 text-[#00df81]" />
+          <span className="text-[11.5px] font-semibold text-white">Typed Execution Decision</span>
+          <span className="rounded border border-white/[0.1] bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
+            {PATH_LABELS[dec.decision_path] || dec.decision_path}
+          </span>
+          {dec.uncertain && (
+            <span className="rounded border border-amber-400/30 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+              {dec.fallback_occurred ? 'Fallback' : 'Uncertain'}
+            </span>
+          )}
+        </div>
+        <span className={cn('rounded border px-1.5 py-0.5 font-mono text-[10px]', layaMeta.tone)}>
+          LAYA: {layaMeta.label}
+        </span>
+      </div>
+
+      <div className="mt-2.5 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-4 lg:grid-cols-6">
+        <div>
+          <div className="text-[10px] text-white/45">Category</div>
+          <div className="font-mono text-white/90">{dec.task_category}</div>
+        </div>
+        <div>
+          <div className="text-[10px] text-white/45">Complexity · Parallel</div>
+          <div className="font-mono text-white/90">
+            {dec.task_complexity}/4 · {dec.requires_parallelization ? 'Yes' : 'No'}
+          </div>
+        </div>
+        <div>
+          <div className="text-[10px] text-white/45">Workers (Rec / Actual)</div>
+          <div className="font-mono text-white/90">
+            {dec.recommended_workers} / {agent.max_agents}
+            {dec.requires_specialist ? ' · Specialist' : ''}
+          </div>
+        </div>
+        <div>
+          <div className="text-[10px] text-white/45">Decision Latency</div>
+          <div className="font-mono text-white/90">
+            {dec.decision_latency_ms.toFixed(2)} ms{dec.cache_hit ? ' (cached)' : ''}
+          </div>
+        </div>
+        <div>
+          <div className="text-[10px] text-white/45">Calls · Retries</div>
+          <div className="font-mono text-white/90">
+            {typeof agent.provider_calls === 'number' ? agent.provider_calls : 0} ·{' '}
+            {typeof agent.retry_count === 'number' ? agent.retry_count : 0}
+          </div>
+        </div>
+        <div>
+          <div className="text-[10px] text-white/45">Measured Tokens</div>
+          <div className="font-mono text-white/90">
+            {totalTokens !== null ? `${totalTokens} tok` : 'Not reported'}
+          </div>
+        </div>
+      </div>
+
+      {(dec.abstention_reason || dec.human_review_reason || dec.reasons.length > 0) && (
+        <div className="mt-2 border-t border-white/[0.06] pt-2 text-[10.5px] text-white/55">
+          {dec.human_review_reason && <span className="mr-2 text-amber-200">Review: {dec.human_review_reason}.</span>}
+          {dec.abstention_reason && <span className="mr-2">{dec.abstention_reason}</span>}
+          {!dec.abstention_reason && dec.reasons[0] && <span>{dec.reasons[0]}</span>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function DecisionEngineSettingsPanel({
+  settings,
+  onSettingsUpdated,
+}: {
+  settings: AppSettings;
+  onSettingsUpdated: (next: AppSettings) => void;
+}) {
+  const cfg = settings.decision_engine;
+  const [status, setStatus] = useState<DecisionEngineStatusResponse | null>(null);
+  const [loadingStatus, setLoadingStatus] = useState(false);
+  const [ckptInput, setCkptInput] = useState(cfg.laya_checkpoint_path || '');
+  const [saving, setSaving] = useState(false);
+
+  const refreshStatus = useCallback(async (overrideCfg?: DecisionEngineSettings) => {
+    setLoadingStatus(true);
+    try {
+      const next = await getDecisionEngineStatus(overrideCfg || settings.decision_engine);
+      setStatus(next);
+    } catch {
+      setStatus(null);
+    } finally {
+      setLoadingStatus(false);
+    }
+  }, [settings.decision_engine]);
+
+  useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  useEffect(() => {
+    setCkptInput(cfg.laya_checkpoint_path || '');
+  }, [cfg.laya_checkpoint_path]);
+
+  const applyPatch = async (patch: Partial<DecisionEngineSettings>) => {
+    setSaving(true);
+    const merged: DecisionEngineSettings = { ...cfg, ...patch };
+    try {
+      const updated = await updateAppSettings({ decision_engine: merged });
+      onSettingsUpdated(updated);
+      await refreshStatus(updated.decision_engine);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not update decision engine settings');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const layaCode = status?.laya?.status || (cfg.laya_enabled ? 'checkpoint_missing' : 'not_installed');
+  const layaMeta = LAYA_STATUS_LABELS[layaCode] || LAYA_STATUS_LABELS.not_installed;
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-white/[0.02] px-4 py-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <Sliders className="size-4 text-[#00df81]" />
+            <span className="text-[13px] font-semibold text-white">Typed Decision Engine &amp; Optional LAYA</span>
+          </div>
+          <p className="mt-0.5 text-[11.5px] text-slate-400">
+            Determines task category, worker count, and fast-paths cleanly before launching workers or LLM calls. LAYA is optional and disabled by default.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <span className={cn('rounded-md border px-2 py-0.5 font-mono text-[10.5px]', layaMeta.tone)}>
+            LAYA: {layaMeta.label}
+          </span>
+          <button
+            type="button"
+            onClick={() => void refreshStatus()}
+            disabled={loadingStatus}
+            className="inline-flex h-7 items-center gap-1 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 text-[11px] text-slate-300 hover:bg-white/[0.08] cursor-pointer"
+          >
+            <RefreshCw className={cn('size-3', loadingStatus && 'animate-spin')} />
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.015]">
+        <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+          <div>
+            <div className="text-[13px] font-medium text-slate-100">Enable typed decision optimization</div>
+            <div className="mt-0.5 text-xs text-slate-400">
+              Uses lightweight deterministic rules and optional LAYA before falling back to the standard router.
+            </div>
+          </div>
+          <AppleSwitch
+            checked={cfg.enabled}
+            disabled={saving}
+            onCheckedChange={(checked) => void applyPatch({ enabled: checked })}
+            size="sm"
+            aria-label="Enable typed decision optimization"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+          <div>
+            <div className="text-[13px] font-medium text-slate-100">Decision result caching</div>
+            <div className="mt-0.5 text-xs text-slate-400">
+              Reuse validated decisions for identical prompts when settings match.
+            </div>
+          </div>
+          <AppleSwitch
+            checked={cfg.cache_enabled}
+            disabled={saving || !cfg.enabled}
+            onCheckedChange={(checked) => void applyPatch({ cache_enabled: checked })}
+            size="sm"
+            aria-label="Decision result caching"
+          />
+        </div>
+
+        <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+          <div>
+            <div className="text-[13px] font-medium text-slate-100">Enable optional local LAYA backend</div>
+            <div className="mt-0.5 text-xs text-slate-400">
+              Requires separate installation of <code className="font-mono text-slate-300">laya==0.6.0</code> and a local checkpoint directory. Never uses cloud LLMs as substitute.
+            </div>
+          </div>
+          <AppleSwitch
+            checked={cfg.laya_enabled}
+            disabled={saving || !cfg.enabled}
+            onCheckedChange={(checked) => void applyPatch({ laya_enabled: checked })}
+            size="sm"
+            aria-label="Enable optional local LAYA backend"
+          />
+        </div>
+
+        <div className="space-y-3 px-4 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label htmlFor="laya-ckpt-input" className="text-xs font-medium text-slate-200">
+              Local LAYA checkpoint directory (no automatic download)
+            </label>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => void applyPatch({ laya_checkpoint_path: ckptInput.trim() || null })}
+              className="rounded-md bg-white/[0.08] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/[0.14] cursor-pointer"
+            >
+              Save path
+            </button>
+          </div>
+          <input
+            id="laya-ckpt-input"
+            type="text"
+            value={ckptInput}
+            onChange={(e) => setCkptInput(e.target.value)}
+            placeholder="/path/to/local/laya-typed-decisions"
+            className="h-9 w-full rounded-lg border border-white/[0.1] bg-[#070a0f] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-[#00df81] focus:outline-none"
+          />
+          {status?.laya?.checkpoint_note && cfg.laya_enabled && (
+            <p className="text-[11px] text-amber-300">{status.laya.checkpoint_note}</p>
+          )}
+          {status?.laya?.last_error && (
+            <p className="text-[11px] text-rose-300">{status.laya.last_error}</p>
+          )}
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 px-4 py-3.5 sm:grid-cols-4">
+          <label className="space-y-1 text-xs">
+            <span className="block text-[11px] text-slate-400">Max input chars</span>
+            <input
+              type="number"
+              min={200}
+              max={16000}
+              value={cfg.max_input_chars}
+              onChange={(e) => void applyPatch({ max_input_chars: Math.max(200, Number(e.target.value) || 2000) })}
+              className="h-8 w-full rounded-md border border-white/[0.1] bg-[#070a0f] px-2 font-mono text-xs text-white"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="block text-[11px] text-slate-400">CPU threads</span>
+            <input
+              type="number"
+              min={1}
+              max={32}
+              value={cfg.cpu_threads}
+              onChange={(e) => void applyPatch({ cpu_threads: Math.max(1, Number(e.target.value) || 2) })}
+              className="h-8 w-full rounded-md border border-white/[0.1] bg-[#070a0f] px-2 font-mono text-xs text-white"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="block text-[11px] text-slate-400">Timeout (ms)</span>
+            <input
+              type="number"
+              min={50}
+              max={10000}
+              value={cfg.timeout_ms}
+              onChange={(e) => void applyPatch({ timeout_ms: Math.max(50, Number(e.target.value) || 800) })}
+              className="h-8 w-full rounded-md border border-white/[0.1] bg-[#070a0f] px-2 font-mono text-xs text-white"
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span className="block text-[11px] text-slate-400">Min confidence</span>
+            <input
+              type="number"
+              min={0}
+              max={1}
+              step={0.05}
+              value={cfg.min_confidence}
+              onChange={(e) => void applyPatch({ min_confidence: Math.min(1, Math.max(0, Number(e.target.value) || 0.58)) })}
+              className="h-8 w-full rounded-md border border-white/[0.1] bg-[#070a0f] px-2 font-mono text-xs text-white"
+            />
+          </label>
+        </div>
+      </div>
+
+      <div className="flex items-start gap-2 rounded-xl border border-white/[0.06] bg-white/[0.015] px-3.5 py-2.5 text-[11px] text-slate-400">
+        <ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-[#00df81]" />
+        <span>
+          Authoritative safety checks, tool approvals, retry limits, and explicit manual worker counts always remain active regardless of optimization settings.
+        </span>
+      </div>
+    </div>
+  );
+}

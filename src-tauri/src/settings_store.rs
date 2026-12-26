@@ -9,7 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 
 const EXISTING_DB_MARKERS: &[&str] = &[
     "prismspace.db",
@@ -110,11 +110,124 @@ pub struct StartupSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
+pub struct BackgroundSettings {
+    pub run_in_background: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct ProvidersSettings {
     pub configured: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct OllamaSettings {
+    pub enabled: bool,
+    pub base_url: String,
+    pub default_model: Option<String>,
+}
+
+impl Default for OllamaSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "http://localhost:11434".to_string(),
+            default_model: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VoiceSettings {
+    pub enabled: bool,
+    pub language: String,
+    /// "push_to_talk" | "toggle_to_talk"
+    pub input_mode: String,
+    pub asr_model: String,
+    pub tts_model: String,
+    pub voice: String,
+    pub model_dir: Option<String>,
+    /// Always false unless explicitly opted in by the user
+    pub save_recordings: bool,
+    /// Opt-in local wake-word ("Prism") listener (disabled by default)
+    pub wake_word_enabled: bool,
+    pub wake_phrase: String,
+    pub wake_word_model: String,
+    pub wake_word_sensitivity: f64,
+    pub mic_device_id: Option<String>,
+    pub global_shortcut: String,
+    pub global_shortcut_enabled: bool,
+    pub speak_responses: bool,
+    pub auto_speak: bool,
+    pub keep_conversation_active: bool,
+    pub session_timeout_seconds: u32,
+    pub auto_idle_return: bool,
+    pub answer_simple_in_floating: bool,
+    pub open_complex_in_swarm: bool,
+    pub show_launch_indicator: bool,
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            language: "en".to_string(),
+            input_mode: "push_to_talk".to_string(),
+            asr_model: "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17".to_string(),
+            tts_model: "vits-piper-en_US-kristin-medium".to_string(),
+            voice: "kristin".to_string(),
+            model_dir: None,
+            save_recordings: false,
+            wake_word_enabled: false,
+            wake_phrase: "Prism".to_string(),
+            wake_word_model: "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01".to_string(),
+            wake_word_sensitivity: 0.6,
+            mic_device_id: None,
+            global_shortcut: "CommandOrControl+Shift+Space".to_string(),
+            global_shortcut_enabled: true,
+            speak_responses: true,
+            auto_speak: true,
+            keep_conversation_active: true,
+            session_timeout_seconds: 30,
+            auto_idle_return: true,
+            answer_simple_in_floating: true,
+            open_complex_in_swarm: true,
+            show_launch_indicator: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DecisionEngineSettings {
+    pub enabled: bool,
+    pub laya_enabled: bool,
+    pub laya_checkpoint_path: Option<String>,
+    pub max_input_chars: u32,
+    pub cpu_threads: u16,
+    pub timeout_ms: u32,
+    pub min_confidence: f64,
+    pub cache_enabled: bool,
+}
+
+impl Default for DecisionEngineSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            laya_enabled: false,
+            laya_checkpoint_path: None,
+            max_input_chars: 2000,
+            cpu_threads: 2,
+            timeout_ms: 800,
+            min_confidence: 0.58,
+            cache_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
     pub schema_version: u32,
@@ -122,7 +235,11 @@ pub struct AppSettings {
     pub appearance: AppearanceSettings,
     pub updates: UpdatesSettings,
     pub startup: StartupSettings,
+    pub background: BackgroundSettings,
     pub providers: ProvidersSettings,
+    pub ollama: OllamaSettings,
+    pub voice: VoiceSettings,
+    pub decision_engine: DecisionEngineSettings,
 }
 
 impl Default for AppSettings {
@@ -133,7 +250,11 @@ impl Default for AppSettings {
             appearance: AppearanceSettings::default(),
             updates: UpdatesSettings::default(),
             startup: StartupSettings::default(),
+            background: BackgroundSettings::default(),
             providers: ProvidersSettings::default(),
+            ollama: OllamaSettings::default(),
+            voice: VoiceSettings::default(),
+            decision_engine: DecisionEngineSettings::default(),
         }
     }
 }
@@ -156,6 +277,97 @@ impl AppSettings {
         }
         self.providers.configured.sort();
         self.providers.configured.dedup();
+
+        let trimmed_ollama = self.ollama.base_url.trim().trim_end_matches('/').to_string();
+        self.ollama.base_url = if trimmed_ollama.is_empty() {
+            "http://localhost:11434".to_string()
+        } else {
+            trimmed_ollama
+        };
+        if let Some(ref model) = self.ollama.default_model {
+            let trimmed_model = model.trim().to_string();
+            self.ollama.default_model = if trimmed_model.is_empty() {
+                None
+            } else {
+                Some(trimmed_model)
+            };
+        }
+
+        if !matches!(self.voice.language.as_str(), "en" | "es" | "fr" | "de") {
+            self.voice.language = "en".to_string();
+        }
+        if !matches!(self.voice.input_mode.as_str(), "push_to_talk" | "toggle_to_talk") {
+            self.voice.input_mode = "push_to_talk".to_string();
+        }
+        if self.voice.asr_model.trim().is_empty() {
+            self.voice.asr_model = "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17".to_string();
+        } else {
+            self.voice.asr_model = self.voice.asr_model.trim().to_string();
+        }
+        if self.voice.tts_model.trim().is_empty() {
+            self.voice.tts_model = "vits-piper-en_US-kristin-medium".to_string();
+        } else {
+            self.voice.tts_model = self.voice.tts_model.trim().to_string();
+        }
+        if self.voice.voice.trim().is_empty() {
+            self.voice.voice = "kristin".to_string();
+        } else {
+            self.voice.voice = self.voice.voice.trim().to_string();
+        }
+        if let Some(ref dir) = self.voice.model_dir {
+            let trimmed_dir = dir.trim().to_string();
+            self.voice.model_dir = if trimmed_dir.is_empty() {
+                None
+            } else {
+                Some(trimmed_dir)
+            };
+        }
+        if self.voice.wake_phrase.trim().is_empty() {
+            self.voice.wake_phrase = "Prism".to_string();
+        } else {
+            self.voice.wake_phrase = self.voice.wake_phrase.trim().to_string();
+        }
+        if self.voice.wake_word_model.trim().is_empty() {
+            self.voice.wake_word_model =
+                "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01".to_string();
+        } else {
+            self.voice.wake_word_model = self.voice.wake_word_model.trim().to_string();
+        }
+        if !self.voice.wake_word_sensitivity.is_finite() {
+            self.voice.wake_word_sensitivity = 0.6;
+        } else {
+            self.voice.wake_word_sensitivity = self.voice.wake_word_sensitivity.clamp(0.1, 1.0);
+        }
+        if let Some(ref mic_id) = self.voice.mic_device_id {
+            let trimmed_mic = mic_id.trim().to_string();
+            self.voice.mic_device_id = if trimmed_mic.is_empty() {
+                None
+            } else {
+                Some(trimmed_mic)
+            };
+        }
+        if self.voice.global_shortcut.trim().is_empty() {
+            self.voice.global_shortcut = "CommandOrControl+Shift+Space".to_string();
+        } else {
+            self.voice.global_shortcut = self.voice.global_shortcut.trim().to_string();
+        }
+        self.voice.session_timeout_seconds = self.voice.session_timeout_seconds.clamp(5, 300);
+        if let Some(ref ckpt) = self.decision_engine.laya_checkpoint_path {
+            let trimmed_ckpt = ckpt.trim().to_string();
+            self.decision_engine.laya_checkpoint_path = if trimmed_ckpt.is_empty() {
+                None
+            } else {
+                Some(trimmed_ckpt)
+            };
+        }
+        self.decision_engine.max_input_chars = self.decision_engine.max_input_chars.clamp(200, 16_000);
+        self.decision_engine.cpu_threads = self.decision_engine.cpu_threads.clamp(1, 32);
+        self.decision_engine.timeout_ms = self.decision_engine.timeout_ms.clamp(50, 10_000);
+        if !self.decision_engine.min_confidence.is_finite() {
+            self.decision_engine.min_confidence = 0.58;
+        } else {
+            self.decision_engine.min_confidence = self.decision_engine.min_confidence.clamp(0.0, 1.0);
+        }
         self
     }
 }
@@ -167,7 +379,11 @@ pub struct AppSettingsPatch {
     pub appearance: Option<AppearanceSettings>,
     pub updates: Option<UpdatesSettings>,
     pub startup: Option<StartupSettings>,
+    pub background: Option<BackgroundSettings>,
     pub providers: Option<ProvidersSettings>,
+    pub ollama: Option<OllamaSettings>,
+    pub voice: Option<VoiceSettings>,
+    pub decision_engine: Option<DecisionEngineSettings>,
 }
 
 pub struct SettingsStore {
@@ -259,8 +475,20 @@ impl SettingsStore {
             if let Some(startup) = patch.startup {
                 settings.startup = startup;
             }
+            if let Some(background) = patch.background {
+                settings.background = background;
+            }
             if let Some(providers) = patch.providers {
                 settings.providers = providers;
+            }
+            if let Some(ollama) = patch.ollama {
+                settings.ollama = ollama;
+            }
+            if let Some(voice) = patch.voice {
+                settings.voice = voice;
+            }
+            if let Some(decision_engine) = patch.decision_engine {
+                settings.decision_engine = decision_engine;
             }
         })
     }
@@ -349,6 +577,109 @@ mod tests {
         fs::write(dir.join("settings.json"), b"{not valid json").unwrap();
         let store = SettingsStore::load_or_init(&dir);
         assert!(store.get().onboarding.completed);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v1_settings_without_ollama_or_voice_migrate_with_safe_defaults() {
+        let dir = temp_dir("v1-compat");
+        let legacy_v1 = r##"{
+          "schema_version": 1,
+          "onboarding": {
+            "completed": true,
+            "completed_at": "2026-10-01T10:00:00Z",
+            "skipped": false,
+            "current_step": 4,
+            "version": 1
+          },
+          "appearance": {
+            "theme": "light",
+            "accent_color": "#38bdf8"
+          },
+          "updates": {
+            "auto_check": false,
+            "last_check": "2026-10-01T12:00:00Z",
+            "dismissed_version": null
+          },
+          "startup": { "enabled": true },
+          "providers": { "configured": ["openai", "groq"] }
+        }"##;
+        fs::write(dir.join("settings.json"), legacy_v1).unwrap();
+
+        let store = SettingsStore::load_or_init(&dir);
+        let s = store.get();
+        assert_eq!(s.schema_version, SETTINGS_SCHEMA_VERSION);
+        assert!(s.onboarding.completed);
+        assert_eq!(s.appearance.theme, "light");
+        assert_eq!(s.appearance.accent_color, "#38bdf8");
+        assert!(!s.updates.auto_check);
+        assert!(s.startup.enabled);
+        assert_eq!(s.providers.configured, vec!["groq", "openai"]);
+
+        // New settings receive safe defaults without resetting existing user preferences
+        assert!(!s.ollama.enabled);
+        assert_eq!(s.ollama.base_url, "http://localhost:11434");
+        assert_eq!(s.ollama.default_model, None);
+        assert!(!s.voice.enabled);
+        assert_eq!(s.voice.language, "en");
+        assert_eq!(s.voice.input_mode, "push_to_talk");
+        assert_eq!(s.voice.voice, "kristin");
+        assert!(!s.voice.save_recordings);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ollama_and_voice_settings_persist_across_reloads_and_preserve_byok() {
+        let dir = temp_dir("ollama-voice-persist");
+        let store = SettingsStore::load_or_init(&dir);
+        store
+            .update(|s| {
+                s.providers.configured = vec!["openai".to_string()];
+                s.ollama = OllamaSettings {
+                    enabled: true,
+                    base_url: "http://127.0.0.1:11434/".to_string(),
+                    default_model: Some("llama3.2:latest".to_string()),
+                };
+                s.voice = VoiceSettings {
+                    enabled: true,
+                    language: "es".to_string(),
+                    input_mode: "toggle_to_talk".to_string(),
+                    asr_model: "sherpa-onnx-whisper-tiny".to_string(),
+                    tts_model: "vits-piper-es_ES-davefx-medium".to_string(),
+                    voice: "davefx".to_string(),
+                    model_dir: Some("/tmp/voice-models".to_string()),
+                    save_recordings: false,
+                    ..VoiceSettings::default()
+                };
+            })
+            .unwrap();
+
+        let reloaded = SettingsStore::load_or_init(&dir);
+        let s = reloaded.get();
+        assert!(s.ollama.enabled);
+        assert_eq!(s.ollama.base_url, "http://127.0.0.1:11434");
+        assert_eq!(s.ollama.default_model.as_deref(), Some("llama3.2:latest"));
+        assert!(s.voice.enabled);
+        assert_eq!(s.voice.language, "es");
+        assert_eq!(s.voice.input_mode, "toggle_to_talk");
+        assert_eq!(s.voice.voice, "davefx");
+        assert_eq!(s.voice.tts_model, "vits-piper-es_ES-davefx-medium");
+        assert!(!s.voice.save_recordings);
+        assert_eq!(s.providers.configured, vec!["openai"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prism_voice_and_background_defaults_are_safe_opt_in() {
+        let dir = temp_dir("prism-defaults");
+        let store = SettingsStore::load_or_init(&dir);
+        let s = store.get();
+        assert!(!s.background.run_in_background);
+        assert!(!s.voice.wake_word_enabled);
+        assert_eq!(s.voice.wake_phrase, "Prism");
+        assert!(s.voice.answer_simple_in_floating);
+        assert!(s.voice.open_complex_in_swarm);
+        assert!(!s.voice.save_recordings);
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -1,3 +1,4 @@
+mod prism_assistant;
 mod secrets_manager;
 mod settings_store;
 mod updater_service;
@@ -165,7 +166,8 @@ fn open_external_url(url: String) -> Result<(), String> {
             || host == "aistudio.google.com"
             || host == "openrouter.ai"
             || host == "platform.deepseek.com"
-            || (host == "github.com" && parsed.path().starts_with("/Prismaibrowser/prismspace-pc")));
+            || host == "ollama.com"
+            || (host == "github.com" && (parsed.path().starts_with("/Prismaibrowser/prismspace-pc") || parsed.path().starts_with("/k2-fsa/sherpa-onnx"))));
     if !allowed {
         return Err("URL is outside the allowed PrismSpace external domains".into());
     }
@@ -187,10 +189,23 @@ fn get_app_settings(settings_store: State<'_, SettingsStore>) -> AppSettings {
 
 #[tauri::command]
 fn update_app_settings(
+    app: AppHandle,
     patch: AppSettingsPatch,
     settings_store: State<'_, SettingsStore>,
 ) -> Result<AppSettings, String> {
-    settings_store.apply_patch(patch)
+    let voice_or_bg_changed = patch.voice.is_some() || patch.background.is_some();
+    let next = settings_store.apply_patch(patch)?;
+    if voice_or_bg_changed {
+        prism_assistant::update_tray_indicator(&app, &next, None);
+        prism_assistant::refresh_global_shortcut(
+            &app,
+            next.voice.global_shortcut.clone(),
+            next.voice.enabled && next.voice.global_shortcut_enabled,
+        );
+        prism_assistant::sync_wake_word_async(app.clone(), next.clone());
+    }
+    let _ = app.emit("prism:settings-updated", next.clone());
+    Ok(next)
 }
 
 #[tauri::command]
@@ -204,7 +219,7 @@ fn complete_onboarding(
         s.onboarding.completed = true;
         s.onboarding.completed_at = Some(utc_timestamp_iso());
         s.onboarding.skipped = skipped;
-        s.onboarding.current_step = 4;
+        s.onboarding.current_step = 5;
         s.providers.configured = configured;
     })
 }
@@ -604,6 +619,7 @@ fn start_backend(app: &tauri::App, secrets: &SecretsManager) -> Result<BackendSt
         .env("PRISM_SKILLS_DIR", resource_dir.join("agent-skills"))
         .env("PRISM_CUSTOM_SKILLS_DIR", user_skills)
         .env("PRISM_TOOLS_DIR", tools_dir)
+        .env("PRISM_VOICE_MODELS_DIR", data_dir.join("voice-models"))
         .env("PRISM_ORPO_DB_PATH", data_dir.join(".orpo_memory.db"))
         .env(
             "PRISM_ORPO_PREF_JSONL",
@@ -787,8 +803,39 @@ pub fn run() {
             check_for_app_update,
             download_app_update,
             install_downloaded_update,
-            dismiss_update_version
+            dismiss_update_version,
+            prism_assistant::show_prism_assistant_cmd,
+            prism_assistant::hide_prism_assistant_cmd,
+            prism_assistant::resize_prism_assistant_cmd,
+            prism_assistant::open_main_to_agent_cmd,
+            prism_assistant::open_main_to_settings_cmd,
+            prism_assistant::get_prism_shortcut_status
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                if window.label() == "prism-assistant" {
+                    api.prevent_close();
+                    prism_assistant::hide_prism_assistant(app);
+                    return;
+                }
+                if window.label() == "main" {
+                    let quitting = app
+                        .state::<prism_assistant::PrismAssistantState>()
+                        .quitting
+                        .load(Ordering::Acquire);
+                    if !quitting {
+                        let settings = app.state::<SettingsStore>().get();
+                        let keep_in_tray = settings.background.run_in_background
+                            || (settings.voice.enabled && settings.voice.wake_word_enabled);
+                        if keep_in_tray {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                    }
+                }
+            }
+        })
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -797,6 +844,11 @@ pub fn run() {
             let settings_store = SettingsStore::load_or_init(&data_dir);
             let secrets_manager = SecretsManager::new();
             let updater_state = UpdaterState::new();
+            let initial_settings = settings_store.get();
+            let prism_state = prism_assistant::PrismAssistantState::new(
+                initial_settings.voice.global_shortcut.clone(),
+                initial_settings.voice.enabled && initial_settings.voice.global_shortcut_enabled,
+            );
 
             // Synchronize startup state cleanly with actual OS registration without mutating it.
             if let Ok(actual_startup) = app.autolaunch().is_enabled() {
@@ -823,7 +875,18 @@ pub fn run() {
             app.manage(settings_store);
             app.manage(secrets_manager);
             app.manage(updater_state);
+            app.manage(prism_state);
             app.manage(backend);
+
+            let initial_after_sync = app.state::<SettingsStore>().get();
+            prism_assistant::setup_tray(app.handle(), &initial_after_sync);
+            let _ = prism_assistant::apply_global_shortcut_on_main_thread(
+                app.handle(),
+                initial_after_sync.voice.global_shortcut.clone(),
+                initial_after_sync.voice.enabled && initial_after_sync.voice.global_shortcut_enabled,
+            );
+            prism_assistant::start_global_hotkey_listener(app.handle().clone());
+            prism_assistant::start_wake_event_bridge(app.handle().clone());
 
             // Non-blocking periodic background update checker (24h interval, respects auto_check)
             let update_handle = app.handle().clone();
@@ -857,6 +920,7 @@ pub fn run() {
         .expect("failed to build PrismSpace desktop runtime")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                prism_assistant::shutdown_prism_assistant(app);
                 shutdown_backend_for_update(app);
             }
         });

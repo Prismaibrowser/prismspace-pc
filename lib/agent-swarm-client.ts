@@ -28,7 +28,8 @@ export type ModelProvider =
   | 'anthropic'
   | 'google'
   | 'openrouter'
-  | 'deepseek';
+  | 'deepseek'
+  | 'ollama';
 
 export type PlanStepStatus =
   | 'pending'
@@ -49,12 +50,66 @@ export interface SwarmPlanStep {
   updated_at?: string;
 }
 
+export interface TypedExecutionDecision {
+  schema_version: string;
+  task_category: string;
+  task_complexity: number;
+  requires_parallelization: boolean;
+  requires_decomposition: boolean;
+  requires_specialist: boolean;
+  requires_human_review: boolean;
+  retry_recommendation: string;
+  decision_path: 'deterministic' | 'lightweight_model' | 'laya' | 'router_fallback' | 'human_review' | 'disabled' | string;
+  confidence: number | null;
+  confidence_kind: string;
+  confidence_calibrated: boolean;
+  uncertain: boolean;
+  abstained: boolean;
+  fallback_occurred: boolean;
+  abstention_reason?: string | null;
+  human_review_reason?: string | null;
+  recommended_workers: number;
+  actual_workers: number;
+  worker_mode_respected: string;
+  needs_browser: boolean;
+  needs_tools: boolean;
+  skip_planning_overhead: boolean;
+  tab_mode_hint: string;
+  input_chars: number;
+  truncated: boolean;
+  decision_latency_ms: number;
+  peak_memory_kb?: number | null;
+  cache_hit: boolean;
+  laya_status: string;
+  reasons: string[];
+}
+
+export interface DecisionEngineStatusResponse {
+  config: Record<string, unknown>;
+  laya: {
+    installed: boolean;
+    enabled: boolean;
+    status: string;
+    recommended_version: string;
+    license: string;
+    checkpoint_configured: boolean;
+    checkpoint_available: boolean;
+    checkpoint_path?: string | null;
+    checkpoint_note?: string | null;
+    load_ms?: number | null;
+    peak_memory_kb?: number | null;
+    last_error?: string | null;
+  };
+  stats: Record<string, unknown>;
+}
+
 export interface SwarmAgent {
   id: string;
   objective: string;
   model: string;
   provider: ModelProvider;
   max_agents: number;
+  worker_mode?: 'auto' | 'manual' | string;
   human_in_loop: boolean;
   status: AgentStatus;
   created_at: string;
@@ -68,6 +123,10 @@ export interface SwarmAgent {
   reward_feedback?: string | null;
   retry_count?: number;
   tool_errors?: number;
+  provider_calls?: number;
+  tokens_input?: number | null;
+  tokens_output?: number | null;
+  typed_decision?: TypedExecutionDecision | null;
   worker_models?: Array<{ model: string; provider: ModelProvider }>;
   execution_plan?: SwarmPlanStep[];
   semantic_plan?: {
@@ -133,6 +192,7 @@ export interface CreateAgentPayload {
   model?: string;
   provider?: ModelProvider;
   api_key?: string;
+  ollama_base_url?: string;
   max_agents?: number;
   worker_mode?: 'auto' | 'manual';
   human_in_loop?: boolean;
@@ -141,6 +201,16 @@ export interface CreateAgentPayload {
   github_user_id?: string;
   worker_models?: Array<{ model: string; provider: ModelProvider; api_key?: string }>;
   selected_skills?: string[];
+  decision_config?: {
+    enabled?: boolean;
+    laya_enabled?: boolean;
+    laya_checkpoint_path?: string | null;
+    max_input_chars?: number;
+    cpu_threads?: number;
+    timeout_ms?: number;
+    min_confidence?: number;
+    cache_enabled?: boolean;
+  };
 }
 
 export interface SwarmWorkerAssignment {
@@ -355,18 +425,35 @@ export async function createAgent(payload: CreateAgentPayload): Promise<SwarmAge
       objective: payload.objective,
       model: payload.model ?? 'nvidia/nemotron-3.5-lightning-30b-a3b',
       provider: payload.provider ?? 'nvidia',
-      api_key: payload.api_key ?? undefined,
+      api_key: payload.provider === 'ollama' ? undefined : payload.api_key ?? undefined,
+      ollama_base_url: payload.ollama_base_url ?? undefined,
       max_agents: payload.max_agents ?? 4,
+      worker_mode: payload.worker_mode ?? 'manual',
       human_in_loop: payload.human_in_loop ?? true,
       chat_history: payload.chat_history ?? [],
       user_id: payload.user_id ?? getGmailUserId() ?? undefined,
       github_user_id: payload.github_user_id ?? getGithubUserId() ?? undefined,
       worker_models: payload.worker_models ?? undefined,
       selected_skills: payload.selected_skills?.length ? payload.selected_skills : undefined,
+      decision_config: payload.decision_config ?? undefined,
     }),
   });
   if (!res.ok) throw new Error(`Failed to create agent: ${res.status}`);
   return res.json();
+}
+
+export async function getDecisionEngineStatus(
+  config?: CreateAgentPayload['decision_config'],
+): Promise<DecisionEngineStatusResponse> {
+  const res = await prismFetch(`${BASE}/decision-engine/status`, {
+    method: config ? 'POST' : 'GET',
+    headers: config ? { 'Content-Type': 'application/json' } : undefined,
+    body: config ? JSON.stringify(config) : undefined,
+    cache: 'no-store',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Decision status failed: ${res.status}`);
+  return data as DecisionEngineStatusResponse;
 }
 
 export async function getAgent(id: string): Promise<SwarmAgent> {
@@ -1154,4 +1241,310 @@ export async function runCodeWorkspace(payload: {
     body: JSON.stringify(payload),
   });
   return res.json();
+}
+
+export type OrpoLifecycleState =
+  | 'collecting_data'
+  | 'insufficient_data'
+  | 'ready_to_evaluate'
+  | 'training'
+  | 'evaluation_failed'
+  | 'candidate_available'
+  | 'promoted';
+
+export interface OrpoTraceStep {
+  seq: number;
+  ts: string;
+  event_type: string;
+  worker: string;
+  provider: string;
+  model: string;
+  tool_name: string;
+  status: string;
+  input_summary: string;
+  output_summary: string;
+  error_text: string;
+  latency_ms: number | null;
+  tokens_input: number | null;
+  tokens_output: number | null;
+  cost_usd: number | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface OrpoEvaluationRecord {
+  id?: number;
+  created_at: string;
+  score: number | null;
+  passed: boolean;
+  reason: string;
+  evaluator: string;
+  evaluator_version: string;
+  provenance_kind: 'deterministic' | 'user_feedback' | 'hybrid_local' | string;
+  signals: Record<string, unknown>;
+}
+
+export interface OrpoTracedRunSummary {
+  run_id: string;
+  objective: string;
+  status: string;
+  provider: string;
+  model: string;
+  task_mode: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_ms: number | null;
+  tokens_input: number | null;
+  tokens_output: number | null;
+  cost_usd: number | null;
+  tool_calls: number;
+  tool_errors: number;
+  retries: number;
+  trace_count: number;
+  updated_at: string;
+  latest_evaluation: OrpoEvaluationRecord | null;
+}
+
+export interface OrpoRunTraceDetail {
+  run_id: string;
+  summary: OrpoTracedRunSummary | null;
+  steps: OrpoTraceStep[];
+  step_count: number;
+  evaluations: OrpoEvaluationRecord[];
+  latest_evaluation: OrpoEvaluationRecord | null;
+  telemetry_explicit_nulls?: boolean;
+}
+
+export interface OrpoPreferencePair {
+  id: number;
+  prompt: string;
+  chosen: string;
+  rejected: string;
+  source: string;
+  comparison_basis: string;
+  split: 'train' | 'validation' | 'holdout' | string;
+  validated: number;
+  worker: string;
+  provider: string;
+  model: string;
+  reward_chosen: number | null;
+  reward_rejected: number | null;
+  run_id: string;
+  created_at: string;
+}
+
+export interface OrpoReplayMetrics {
+  baseline_score: number;
+  candidate_score: number;
+  score_delta: number;
+  failure_recovery_baseline: number | null;
+  failure_recovery_candidate: number | null;
+  regression_pass_baseline: number | null;
+  regression_pass_candidate: number | null;
+  holdout_win_baseline: number | null;
+  holdout_win_candidate: number | null;
+}
+
+export interface OrpoReplayCaseResult {
+  case_id: string;
+  category: 'failure' | 'regression' | 'holdout' | string;
+  prompt: string;
+  baseline_passed: boolean;
+  candidate_passed: boolean;
+  baseline_score: number;
+  candidate_score: number;
+  avoided_failure: boolean;
+  blocked_side_effect: boolean;
+  mocked_tool: string;
+}
+
+export interface OrpoReplayReport {
+  isolated: boolean;
+  mocked_tools_used: string[];
+  blocked_external_calls: string[];
+  total_cases: number;
+  failure_cases: number;
+  regression_cases: number;
+  holdout_cases: number;
+  metrics: OrpoReplayMetrics;
+  gate_passed: boolean;
+  gate_reasons: string[];
+  cases: OrpoReplayCaseResult[];
+}
+
+export interface OrpoCandidateRecord {
+  candidate_id: string;
+  title: string;
+  description: string;
+  status: 'candidate_available' | 'evaluation_failed' | 'promoted' | 'rejected' | 'superseded' | string;
+  base_model: string;
+  baseline_score: number | null;
+  candidate_score: number | null;
+  regression_passed: boolean;
+  gate_passed: boolean;
+  gate_reasons: string[];
+  split_counts: Record<string, number>;
+  replay_summary: {
+    isolated: boolean;
+    total_cases: number;
+    failure_cases: number;
+    regression_cases: number;
+    holdout_cases: number;
+    metrics: OrpoReplayMetrics;
+    mocked_tools_used: string[];
+    blocked_external_calls: string[];
+    cases: OrpoReplayCaseResult[];
+  };
+  approved_by: string | null;
+  approved_at: string | null;
+  approval_note: string | null;
+  rejected_reason: string | null;
+  rejected_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrpoDashboardData {
+  generated_at: string;
+  lifecycle: {
+    lifecycle_state: OrpoLifecycleState;
+    state_updated_at: string | null;
+    last_error: string | null;
+    active_candidate_id: string | null;
+    splits: {
+      train: number;
+      validation: number;
+      holdout: number;
+      invalid_excluded: number;
+      validated_total: number;
+    };
+    runs_traced: number;
+    evaluations_recorded: number;
+  };
+  capabilities: {
+    torch_installed: boolean;
+    cuda_available: boolean;
+    trl_available: boolean;
+    live_lora_inference: boolean;
+    live_training_ready: boolean;
+    existing_adapter_artifact_present: boolean;
+    existing_adapter_base_model: string | null;
+    runtime_scorer_mode: string;
+    limitation_note: string;
+  };
+  status: OrpoStatus;
+  runs: OrpoTracedRunSummary[];
+  mistakes: OrpoMistake[];
+  preferences: OrpoPreferencePair[];
+  candidates: OrpoCandidateRecord[];
+  training_jobs: Array<{
+    job_id: string;
+    mode: string;
+    status: string;
+    base_model: string;
+    output_dir: string;
+    error_text: string;
+    created_at: string;
+    completed_at: string | null;
+  }>;
+}
+
+export async function getOrpoDashboard(runLimit = 15, candidateLimit = 10): Promise<OrpoDashboardData> {
+  const params = new URLSearchParams({
+    run_limit: String(runLimit),
+    candidate_limit: String(candidateLimit),
+  });
+  const res = await prismFetch(`${BASE}/orpo/dashboard?${params.toString()}`, { cache: 'no-store' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? data.error ?? `ORPO dashboard failed: ${res.status}`);
+  return data as OrpoDashboardData;
+}
+
+export async function getAgentRunTrace(runId: string): Promise<OrpoRunTraceDetail> {
+  const res = await prismFetch(`${BASE}/agents/${encodeURIComponent(runId)}/trace`, { cache: 'no-store' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? data.error ?? `Trace fetch failed: ${res.status}`);
+  return data as OrpoRunTraceDetail;
+}
+
+export async function runOrpoEvaluation(runId: string): Promise<OrpoEvaluationRecord> {
+  const res = await prismFetch(`${BASE}/orpo/evaluate/${encodeURIComponent(runId)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? data.error ?? `Evaluation failed: ${res.status}`);
+  return data as OrpoEvaluationRecord;
+}
+
+export async function runOrpoReplaySimulation(payload?: {
+  title?: string;
+  description?: string;
+}): Promise<OrpoReplayReport> {
+  const res = await prismFetch(`${BASE}/orpo/replay`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload ?? {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? data.error ?? `Replay simulation failed: ${res.status}`);
+  return data as OrpoReplayReport;
+}
+
+export async function proposeOrpoCandidate(payload?: {
+  title?: string;
+  description?: string;
+}): Promise<{ candidate_id: string; status: string; gate_passed: boolean; gate_reasons: string[] }> {
+  const res = await prismFetch(`${BASE}/orpo/candidates/propose`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload ?? {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? data.error ?? `Candidate proposal failed: ${res.status}`);
+  return data;
+}
+
+export async function promoteOrpoCandidate(
+  candidateId: string,
+  payload?: { approved_by?: string; note?: string },
+): Promise<{ ok: boolean; status: string; candidate_id: string }> {
+  const res = await prismFetch(`${BASE}/orpo/candidates/${encodeURIComponent(candidateId)}/promote`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload ?? { approved_by: 'operator' }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? data.error ?? `Promotion rejected: ${res.status}`);
+  return data;
+}
+
+export async function rejectOrpoCandidate(
+  candidateId: string,
+  reason?: string,
+): Promise<{ ok: boolean; status: string; candidate_id: string }> {
+  const res = await prismFetch(`${BASE}/orpo/candidates/${encodeURIComponent(candidateId)}/reject`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason: reason ?? 'Rejected from UI review.' }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? data.error ?? `Rejection failed: ${res.status}`);
+  return data;
+}
+
+export async function validateOrpoTrainingDryRun(minTrainRows = 2): Promise<{
+  ok: boolean;
+  job_id: string;
+  status: string;
+  error?: string;
+}> {
+  const res = await prismFetch(`${BASE}/orpo/train/dry-run`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ min_train_rows: minTrainRows }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? data.error ?? `Dry-run validation failed: ${res.status}`);
+  return data;
 }

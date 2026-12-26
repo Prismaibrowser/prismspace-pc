@@ -17,6 +17,7 @@ import {
   testAiProviderKey,
   type AiProviderCredentialStatus,
 } from '@/lib/desktop-settings';
+import { getCachedOllamaModels, type OllamaModelInfo } from '@/lib/ollama-client';
 
 export type ByokProviderId =
   | 'groq'
@@ -26,6 +27,18 @@ export type ByokProviderId =
   | 'google'
   | 'openrouter'
   | 'deepseek';
+
+export type AiProviderId = ByokProviderId | 'ollama';
+
+export const OLLAMA_LOCAL_PROVIDER = {
+  id: 'ollama' as const,
+  name: 'Ollama (Local)',
+  company: 'Ollama',
+  description: 'Local open-weight models running on your device via Ollama — no API key required.',
+  color: '#00df81',
+  isLocal: true,
+  requiresApiKey: false,
+};
 
 export interface ByokModelSpec {
   id: string;
@@ -389,29 +402,40 @@ export function maskApiKey(key: string): string {
 }
 
 /**
- * Find provider id given a model ID string.
+ * Find provider id given a model ID string (or explicit provider hint).
  */
-export function getProviderForModel(modelId: string): ByokProviderId {
+export function getProviderForModel(modelId: string, explicitProvider?: string): AiProviderId {
+  if (explicitProvider === 'ollama') return 'ollama';
+  const trimmed = (modelId || '').trim();
+  const m = trimmed.toLowerCase();
+  if (m.startsWith('ollama/')) return 'ollama';
+
   // 1. Direct exact match in BYOK_PROVIDERS
   for (const provider of BYOK_PROVIDERS) {
-    if (provider.models.some((m) => m.id === modelId)) {
+    if (provider.models.some((spec) => spec.id === trimmed)) {
       return provider.id;
     }
   }
 
-  const m = modelId.toLowerCase();
+  // 2. Discovered local Ollama models
+  if (getCachedOllamaModels().some((om) => om.id === trimmed)) {
+    return 'ollama';
+  }
 
-  // 2. OpenRouter explicit prefix always routes to openrouter
+  // 3. OpenRouter explicit prefix always routes to openrouter
   if (m.startsWith('openrouter/')) return 'openrouter';
 
-  // 3. Known vendor-specific prefixes
+  // 4. Known vendor-specific prefixes
   if (m.startsWith('nvidia/') || m.includes('nemotron') || m === 'qwen/qwen4-35b-a3b') return 'nvidia';
   if (m.startsWith('openai/') || m.startsWith('gpt-') || m.startsWith('o1') || m.startsWith('o3')) return 'openai';
   if (m.startsWith('claude-') || (m.includes('anthropic') && !m.includes('/'))) return 'anthropic';
   if (m.startsWith('gemini-') || (m.includes('google') && !m.includes('/'))) return 'google';
   if (m.startsWith('deepseek-') && !m.includes('distill') && !m.includes('/')) return 'deepseek';
 
-  // 4. Any slashes from vendor models not owned directly (e.g. "qwen/...", "mistralai/...")
+  // 5. Local Ollama tag style (e.g., "llama3.2:latest", "qwen2.5:7b") not belonging to cloud BYOK
+  if (m.includes(':') && !m.includes('/')) return 'ollama';
+
+  // 6. Any slashes from vendor models not owned directly (e.g. "qwen/...", "mistralai/...")
   if (m.includes('/')) {
     if (m.startsWith('meta/') || m.startsWith('deepseek-ai/')) return 'nvidia';
     return 'openrouter';
@@ -421,21 +445,28 @@ export function getProviderForModel(modelId: string): ByokProviderId {
 }
 
 /**
- * Get all unified prompt models across all providers for AIPrompt.
+ * Get all unified prompt models across cloud BYOK providers and local Ollama models.
  */
-export function getAllPromptModels(keysMap?: Record<string, string>): {
+export function getAllPromptModels(
+  keysMap?: Record<string, string>,
+  ollamaModelsOverride?: OllamaModelInfo[],
+): {
   id: string;
   name: string;
-  provider: ByokProviderId;
+  provider: AiProviderId;
   badge?: string;
   hasCustomKey?: boolean;
+  isLocal?: boolean;
+  requiresApiKey?: boolean;
 }[] {
   const models: {
     id: string;
     name: string;
-    provider: ByokProviderId;
+    provider: AiProviderId;
     badge?: string;
     hasCustomKey?: boolean;
+    isLocal?: boolean;
+    requiresApiKey?: boolean;
   }[] = [];
 
   for (const provider of BYOK_PROVIDERS) {
@@ -449,8 +480,25 @@ export function getAllPromptModels(keysMap?: Record<string, string>): {
         provider: provider.id,
         badge: mod.badge || provider.name,
         hasCustomKey: hasKey,
+        isLocal: false,
+        requiresApiKey: true,
       });
     }
+  }
+
+  const localModels = ollamaModelsOverride ?? getCachedOllamaModels();
+  for (const localModel of localModels) {
+    models.push({
+      id: localModel.id,
+      name: localModel.name,
+      provider: 'ollama',
+      badge: localModel.parameter_size
+        ? `Local · ${localModel.parameter_size} · No Key`
+        : 'Local · No Key',
+      hasCustomKey: false,
+      isLocal: true,
+      requiresApiKey: false,
+    });
   }
 
   return models;

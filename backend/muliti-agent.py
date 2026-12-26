@@ -17,6 +17,7 @@ Requires: fastapi, uvicorn, hive (from aden-hive/hive clone)
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import glob
 import hmac
 import json
@@ -49,14 +50,38 @@ from langgraph_swarm import (
     run_or_resume_swarm_graph,
     save_run_record,
 )
-from fastapi import FastAPI, HTTPException, BackgroundTasks
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from os_tools import DESTRUCTIVE_OS_TOOLS, execute_os_tool
 from observability import install_metrics
+from ollama_provider import (
+    DEFAULT_OLLAMA_BASE_URL,
+    OllamaError,
+    cancel_ollama_pull,
+    fetch_ollama_status,
+    get_ollama_pull_job,
+    call_ollama_chat,
+    start_ollama_pull,
+)
+from voice_service import (
+    VoiceError,
+    VoiceModelMissingError,
+    VoiceRuntimeUnavailableError,
+    cancel_voice_model_install,
+    classify_prism_voice_route,
+    delete_voice_model,
+    get_voice_install_job,
+    get_voice_status,
+    get_wake_word_service,
+    list_audio_input_devices,
+    start_voice_model_install,
+    synthesize_speech_wav,
+    transcribe_audio_bytes,
+    unload_voice_models,
+)
 from browser_agent import (
     BROWSER_TOOLS,
     delete_browser_session,
@@ -104,10 +129,28 @@ try:
         record_orpo_feedback as _orpo_record_feedback,
         list_orpo_mistakes as _orpo_list_mistakes,
         list_orpo_preferences as _orpo_list_preferences,
+        redact_orpo_text as _orpo_redact,
+        record_orpo_trace_event as _orpo_record_trace,
+        get_orpo_run_trace as _orpo_get_trace,
+        list_orpo_traced_runs as _orpo_list_traced_runs,
+        evaluate_orpo_run as _orpo_evaluate_run,
+        run_orpo_replay as _orpo_run_replay,
+        propose_orpo_candidate as _orpo_propose_candidate,
+        promote_orpo_candidate as _orpo_promote_candidate,
+        reject_orpo_candidate as _orpo_reject_candidate,
+        run_orpo_dry_run_training as _orpo_dry_run_training,
+        get_orpo_dashboard as _orpo_dashboard,
+        evaluate_typed_decision as _evaluate_typed_decision,
+        get_decision_engine_status as _get_decision_engine_status,
     )
+    from decision_engine import classify_execution_failure as _classify_failure
     _ML_AVAILABLE = True
 except ImportError:
     _ML_AVAILABLE = False
+    def _evaluate_typed_decision(objective, **kwargs): return None
+    def _get_decision_engine_status(config=None): return {"config": {"enabled": False}, "laya": {"status": "not_installed"}, "stats": {}}
+    def _classify_failure(err_text, *, remaining_retries=1, provider=""):
+        return type("RetryFallback", (), {"should_retry": remaining_retries > 0, "retry_recommendation": "retry_corrected_plan" if remaining_retries > 0 else "no_retry", "failure_class": "unknown", "reason": str(err_text)[:120]})()
     def _ml_analyze(text): return None
     def _ml_status(): return {"loaded": False, "models_count": 0, "models": []}
     def _orpo_status(): return {"active_mode": "unavailable", "stats": {}}
@@ -118,7 +161,18 @@ except ImportError:
     def _orpo_record_outcome(run_id, objective, status, result, **kwargs): return {"mistake_id": None, "preference_pairs_created": 0}
     def _orpo_record_feedback(prompt, rating, **kwargs): return {"ok": False, "error": "ORPO unavailable"}
     def _orpo_list_mistakes(query=None, limit=20): return []
-    def _orpo_list_preferences(limit=20): return []
+    def _orpo_list_preferences(limit=20, **kwargs): return []
+    def _orpo_redact(text, **kwargs): return "" if text is None else str(text)
+    def _orpo_record_trace(run_id, event_type, **kwargs): return {"run_id": run_id, "event_type": event_type, "error": "ORPO unavailable"}
+    def _orpo_get_trace(run_id): return {"run_id": run_id, "summary": None, "steps": [], "step_count": 0, "evaluations": [], "error": "ORPO unavailable"}
+    def _orpo_list_traced_runs(limit=25): return []
+    def _orpo_evaluate_run(run_id, **kwargs): return {"ok": False, "error": "ORPO unavailable"}
+    def _orpo_run_replay(**kwargs): raise RuntimeError("ORPO unavailable")
+    def _orpo_propose_candidate(**kwargs): raise RuntimeError("ORPO unavailable")
+    def _orpo_promote_candidate(candidate_id, **kwargs): raise RuntimeError("ORPO unavailable")
+    def _orpo_reject_candidate(candidate_id, **kwargs): raise RuntimeError("ORPO unavailable")
+    def _orpo_dry_run_training(**kwargs): raise RuntimeError("ORPO unavailable")
+    def _orpo_dashboard(**kwargs): return {"lifecycle": {"lifecycle_state": "insufficient_data", "splits": {}}, "capabilities": {"live_lora_inference": False}, "status": _orpo_status(), "runs": [], "mistakes": [], "preferences": [], "candidates": [], "training_jobs": []}
     def _plan_swarm_tasks(objective, max_agents=4):
         return {
             "tab_mode": "separate_tabs" if max_agents >= 2 else "same_tab",
@@ -271,13 +325,57 @@ RUNTIME_EVENTS_PATH = data_dir() / "datasets" / "prismspace_runtime_events.jsonl
 HIVE_BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
+_ACTIVE_TELEMETRY_AGENT_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "active_telemetry_agent_id", default=None
+)
+
+
+def _record_provider_usage(
+    *,
+    input_tokens: Optional[int] = None,
+    output_tokens: Optional[int] = None,
+    increment_calls: bool = False,
+) -> None:
+    aid = _ACTIVE_TELEMETRY_AGENT_ID.get()
+    if not aid:
+        return
+    a = _agents.get(aid)
+    if not a:
+        return
+    if increment_calls:
+        a["provider_calls"] = int(a.get("provider_calls") or 0) + 1
+    if isinstance(input_tokens, (int, float)) and input_tokens >= 0:
+        prev_in = a.get("tokens_input")
+        a["tokens_input"] = (int(prev_in) if isinstance(prev_in, (int, float)) else 0) + int(input_tokens)
+    if isinstance(output_tokens, (int, float)) and output_tokens >= 0:
+        prev_out = a.get("tokens_output")
+        a["tokens_output"] = (int(prev_out) if isinstance(prev_out, (int, float)) else 0) + int(output_tokens)
+
+
+def _extract_usage_counts(response: Any) -> tuple[Optional[int], Optional[int]]:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None, None
+    in_tok = getattr(usage, "prompt_tokens", None)
+    if in_tok is None:
+        in_tok = getattr(usage, "input_tokens", None)
+    out_tok = getattr(usage, "completion_tokens", None)
+    if out_tok is None:
+        out_tok = getattr(usage, "output_tokens", None)
+    return (
+        int(in_tok) if isinstance(in_tok, (int, float)) else None,
+        int(out_tok) if isinstance(out_tok, (int, float)) else None,
+    )
+
+
 def _record_runtime_event(agent: dict, request: "CreateAgentRequest", started: float) -> None:
-    """Append a privacy-bounded training record for a completed PrismSpace run."""
-    result = str(agent.get("result") or "")
+    """Append a privacy-bounded, redacted training record for a completed PrismSpace run."""
+    clean_obj = _orpo_redact(request.objective, max_chars=2000)
+    result = _orpo_redact(str(agent.get("result") or ""), max_chars=20_000)
     intelligence = agent.get("intelligence") or {}
     event = {
-        "text": request.objective,
-        "objective": request.objective,
+        "text": clean_obj,
+        "objective": clean_obj,
         "selected_agents": intelligence.get("recommended_agent", "general"),
         "provider": request.provider,
         "recommended_provider": intelligence.get("recommended_provider", ""),
@@ -291,14 +389,17 @@ def _record_runtime_event(agent: dict, request: "CreateAgentRequest", started: f
         "success_prediction": intelligence.get("success_prediction", ""),
         "success_confidence": intelligence.get("success_confidence", ""),
         "latency_ms": round((time.perf_counter() - started) * 1000, 2),
-        "token_cost": "",
+        "tokens_input": agent.get("tokens_input"),
+        "tokens_output": agent.get("tokens_output"),
+        "provider_calls": int(agent.get("provider_calls") or 0),
+        "cost_usd": None,
         "retries": int(agent.get("retry_count") or 0),
         "tool_failures": int(agent.get("tool_errors") or 0),
         "reward_score": agent.get("reward_score"),
         "orpo_mode": agent.get("orpo_mode"),
         "workflow_dag": agent.get("selected_agents", []),
-        "accepted": result[:20_000] if agent.get("status") == "completed" else "",
-        "rejected": result[:20_000] if agent.get("status") != "completed" else "",
+        "accepted": result if agent.get("status") == "completed" else "",
+        "rejected": result if agent.get("status") != "completed" else "",
         "_source": "prismspace_runtime",
         "recorded_at": datetime.utcnow().isoformat(),
     }
@@ -359,8 +460,9 @@ class ChatContextMessage(BaseModel):
 class CreateAgentRequest(BaseModel):
     objective: str
     model: str = "nvidia/nemotron-3.5-lightning-30b-a3b"  # NVIDIA NIM
-    provider: str = "nvidia"           # nvidia | groq | openai | anthropic | google | openrouter | deepseek
-    api_key: Optional[str] = None      # BYOK user key
+    provider: str = "nvidia"           # nvidia | groq | openai | anthropic | google | openrouter | deepseek | ollama
+    api_key: Optional[str] = None      # BYOK user key (never used for ollama)
+    ollama_base_url: Optional[str] = None
     max_agents: int = 4
     worker_mode: str = "manual"
     human_in_loop: bool = False
@@ -369,6 +471,7 @@ class CreateAgentRequest(BaseModel):
     github_user_id: Optional[str] = None  # per-user GitHub MCP owner (GitHub id)
     worker_models: list[dict[str, str]] = Field(default_factory=list)
     selected_skills: list[str] = Field(default_factory=list)
+    decision_config: Optional[dict] = None
 
 
 class ApproveAgentRequest(BaseModel):
@@ -587,8 +690,14 @@ def _build_system_prompt(
     objective: str = "",
     selected_skills: Optional[list[str]] = None,
     compact: bool = False,
+    include_tools: bool = True,
 ) -> str:
-    """Build a token-efficient system prompt tailored to Coding Workspace or ReAct tool execution."""
+    """Build a token-efficient system prompt tailored to Coding Workspace, ReAct tools, or direct QA."""
+    if not include_tools and not worker_role:
+        return (
+            "You are PrismSpace, a concise technical assistant. Answer the user's request directly, accurately, "
+            "and clearly without inventing tool executions or external browsing."
+        )
     role_lower = (worker_role or "").lower()
     is_code_worker = bool(
         worker_role
@@ -895,6 +1004,8 @@ async def _call_groq(
                     temperature=0.7,
                     max_tokens=safe_max_tokens,
                 )
+                in_tok, out_tok = _extract_usage_counts(response)
+                _record_provider_usage(input_tokens=in_tok, output_tokens=out_tok)
                 return response.choices[0].message.content or "(No response generated)"
             except Exception as exc:
                 err_str = str(exc)
@@ -1079,6 +1190,8 @@ async def _call_openai(
             max_tokens=4096,
             stop=["```\n\n", "```\n", "\n\n\n"],
         )
+    in_tok, out_tok = _extract_usage_counts(response)
+    _record_provider_usage(input_tokens=in_tok, output_tokens=out_tok)
     return response.choices[0].message.content or "(No response generated)"
 
 
@@ -1116,6 +1229,8 @@ async def _call_anthropic(
         messages=final_messages,
         stop_sequences=["```\n\n", "```\n", "\n\n\n"],  # Stop after tool call code blocks
     )
+    in_tok, out_tok = _extract_usage_counts(response)
+    _record_provider_usage(input_tokens=in_tok, output_tokens=out_tok)
     return response.content[0].text if response.content else "(No response generated)"
 
 
@@ -1283,6 +1398,8 @@ async def _call_openrouter(
         max_tokens=4096,
         stop=["```\n\n", "```\n", "\n\n\n"],
     )
+    in_tok, out_tok = _extract_usage_counts(response)
+    _record_provider_usage(input_tokens=in_tok, output_tokens=out_tok)
     return response.choices[0].message.content or "(No response generated)"
 
 
@@ -1321,6 +1438,8 @@ async def _call_deepseek(
         max_tokens=4096,
         stop=["```\n\n", "```\n", "\n\n\n"],
     )
+    in_tok, out_tok = _extract_usage_counts(response)
+    _record_provider_usage(input_tokens=in_tok, output_tokens=out_tok)
     return response.choices[0].message.content or "(No response generated)"
 
 
@@ -1331,9 +1450,26 @@ async def _call_llm_provider(
     chat_history: list[ChatContextMessage] | list[dict[str, str]],
     api_key: Optional[str] = None,
     system_prompt: Optional[str] = None,
+    base_url: Optional[str] = None,
+    requires_tools: bool = False,
 ) -> str:
     """Dispatch an LLM generation call to the requested provider."""
+    _record_provider_usage(increment_calls=True)
     prov = (provider or "nvidia").lower()
+    if prov == "ollama":
+        if chat_history and isinstance(chat_history[0], dict):
+            msgs = chat_history
+        else:
+            msgs = _normalise_chat_history(chat_history)
+        resolved_base = (base_url or "").strip() or os.environ.get("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_BASE_URL
+        return await call_ollama_chat(
+            model=model,
+            objective=objective,
+            chat_history=msgs,
+            system_prompt=system_prompt,
+            base_url=resolved_base,
+            requires_tools=requires_tools,
+        )
     if prov == "groq":
         return await _call_groq(model, objective, chat_history, api_key=api_key, system_prompt=system_prompt)
     if prov == "nvidia":
@@ -3218,6 +3354,20 @@ async def _tool_use_loop(
                 conversation_history.append({"role": "user", "content": correction_message})
                 
                 _log(agent_id, f"🔄 [{worker}] Forcing retry with correction prompt (attempt {correction_attempts}/{max_correction_attempts})...")
+                try:
+                    _orpo_record_trace(
+                        agent_id,
+                        "retry",
+                        worker=worker,
+                        provider=active_provider,
+                        model=active_model,
+                        status="retried",
+                        input_summary=active_objective,
+                        output_summary=current_response,
+                        metadata={"attempt": correction_attempts, "reason": "missing_tool_call"},
+                    )
+                except Exception:
+                    pass
                 
                 try:
                     current_response = await _call_llm_provider(
@@ -3227,7 +3377,11 @@ async def _tool_use_loop(
                         conversation_history,
                         api_key=active_api_key,
                         system_prompt=system_prompt,
+                        base_url=getattr(request, "ollama_base_url", None),
+                        requires_tools=True,
                     )
+                except OllamaError:
+                    raise
                 except Exception as exc:
                     _log(agent_id, f"❌ [{worker}] Error during correction retry: {exc}")
                     return f"Error during hallucination correction: {exc}\n\nOriginal response:\n{current_response}"
@@ -3239,6 +3393,11 @@ async def _tool_use_loop(
             if iteration == 1 and correction_attempts >= max_correction_attempts and max_correction_attempts > 0:
                 _log(agent_id, f"❌ [{worker}] FAILED to correct hallucination after {max_correction_attempts} attempts")
                 _log(agent_id, f"⚠️ [{worker}] Returning response as-is (model did not emit tool call)")
+                if active_provider == "ollama":
+                    raise OllamaError(
+                        f"Local Ollama model '{active_model}' did not emit valid tool calls required for this task. "
+                        "Select a tool-capable local model (e.g., qwen2.5 or llama3.2)."
+                    )
                 return (
                     f"[WARNING: Model failed to follow tool call instructions after {max_correction_attempts} correction attempts]\n\n"
                     f"{current_response}"
@@ -3259,7 +3418,22 @@ async def _tool_use_loop(
             tool_args = tc.get("arguments", {})
             
             _log(agent_id, f"   [{worker}] [{idx}/{len(tool_calls)}] Executing `{tool_name}` with args: {json.dumps(tool_args, ensure_ascii=False)[:100]}...")
+            try:
+                _orpo_record_trace(
+                    agent_id,
+                    "tool_call",
+                    worker=worker,
+                    provider=active_provider,
+                    model=active_model,
+                    tool_name=tool_name,
+                    status="started",
+                    input_summary=json.dumps(tool_args, ensure_ascii=False),
+                    metadata={"iteration": iteration, "call_index": idx},
+                )
+            except Exception:
+                pass
 
+            t_tool = time.perf_counter()
             approved = await _await_tool_approval(agent_id, tool_name, tool_args)
             if not approved:
                 result = f"Operation `{tool_name}` was rejected or timed out by the operator."
@@ -3272,19 +3446,37 @@ async def _tool_use_loop(
                     worker,
                     getattr(request, "github_user_id", None),
                 )
+            tool_latency_ms = round((time.perf_counter() - t_tool) * 1000, 2)
             preview = result[:150].replace("\n", " ")
             _log(agent_id, f"   ✓ [{worker}] `{tool_name}` returned {len(result)} chars: {preview}...")
 
             # Feed tool errors into ORPO mistake memory so future runs avoid the same path
             res_head = (result or "").lstrip()[:240].lower()
             is_tool_err = (
-                res_head.startswith(("error:", "error ", "failed", "exception", "traceback"))
+                (not approved)
+                or res_head.startswith(("error:", "error ", "failed", "exception", "traceback"))
                 or "tool_use_failed" in res_head
                 or "unsupported parameter(s)" in res_head
                 or bool(re.search(r"error code:\s*[45]\d{2}|request failed\s*\([45]\d{2}\)", res_head))
                 or (tool_name == "workspace_run" and ('"ok": false' in (result or "").lower() or "exit code: 1" in (result or "").lower()))
                 or "timed out" in res_head
             )
+            try:
+                _orpo_record_trace(
+                    agent_id,
+                    "tool_result",
+                    worker=worker,
+                    provider=active_provider,
+                    model=active_model,
+                    tool_name=tool_name,
+                    status="error" if is_tool_err else "ok",
+                    output_summary=result,
+                    error_text=result[:500] if is_tool_err else "",
+                    latency_ms=tool_latency_ms,
+                    metadata={"iteration": iteration, "approved": approved},
+                )
+            except Exception:
+                pass
             if is_tool_err:
                 a_ref = _agents.get(agent_id)
                 if a_ref is not None:
@@ -3342,9 +3534,23 @@ async def _tool_use_loop(
                 conversation_history,
                 api_key=active_api_key,
                 system_prompt=system_prompt,
+                base_url=getattr(request, "ollama_base_url", None),
+                requires_tools=False,
             )
+        except OllamaError:
+            raise
         except Exception as exc:
             _log(agent_id, f"❌ [{worker}] Error in iteration {iteration}: {exc}")
+            retry_cls = _classify_failure(
+                str(exc),
+                remaining_retries=max(0, max_iterations - iteration),
+                provider=active_provider,
+            )
+            if not retry_cls.should_retry:
+                _log(
+                    agent_id,
+                    f"🛑 [{worker}] Decision policy skipped retry ({retry_cls.failure_class}: {retry_cls.reason})",
+                )
             try:
                 _orpo_record_mistake(
                     request.objective,
@@ -3369,9 +3575,11 @@ async def _tool_use_loop(
 
 
 def _provider_has_key(provider: str, explicit_key: Optional[str]) -> bool:
+    prov = (provider or "").lower()
+    if prov == "ollama":
+        return True
     if explicit_key:
         return True
-    prov = (provider or "").lower()
     env_map = {
         "nvidia": "NVIDIA_API_KEY",
         "groq": "GROQ_API_KEY",
@@ -3446,6 +3654,12 @@ async def _run_worker_react(
     _log(agent_id, f"🤖 [{worker}] ({role_title}) starting on {w_prov}/{w_model}...")
 
     try:
+        from langgraph_swarm import _needs_tools
+        worker_needs_tools = bool(ws_enabled or _needs_tools(worker_objective))
+    except Exception:
+        worker_needs_tools = bool(ws_enabled)
+
+    try:
         initial = await _call_llm_provider(
             w_prov,
             w_model,
@@ -3453,6 +3667,8 @@ async def _run_worker_react(
             request.chat_history,
             api_key=w_key,
             system_prompt=system_prompt,
+            base_url=getattr(request, "ollama_base_url", None),
+            requires_tools=worker_needs_tools,
         )
         _log(agent_id, f"[{worker}] Received initial response ({len(initial)} chars)")
 
@@ -3472,7 +3688,12 @@ async def _run_worker_react(
     except Exception as worker_exc:
         primary_prov = request.provider.lower()
         primary_model = request.model
-        if (w_prov, w_model) != (primary_prov, primary_model):
+        # Never fall back from local Ollama to a cloud provider on failure
+        if (
+            (w_prov, w_model) != (primary_prov, primary_model)
+            and w_prov != "ollama"
+            and primary_prov != "ollama"
+        ):
             _log(
                 agent_id,
                 f"⚠️ [{worker}] {w_prov}/{w_model} failed ({str(worker_exc)[:160]}); "
@@ -3493,6 +3714,8 @@ async def _run_worker_react(
                 request.chat_history,
                 api_key=w_key,
                 system_prompt=fallback_prompt,
+                base_url=getattr(request, "ollama_base_url", None),
+                requires_tools=worker_needs_tools,
             )
             _log(agent_id, f"[{worker}] Received fallback response ({len(initial)} chars)")
             output = await _tool_use_loop(
@@ -3556,6 +3779,7 @@ def _reconstruct_agent_request(
             model=saved.get("model") or agent.get("model") or "nvidia/nemotron-3.5-lightning-30b-a3b",
             provider=saved.get("provider") or agent.get("provider") or "nvidia",
             api_key=None,
+            ollama_base_url=saved.get("ollama_base_url") or agent.get("ollama_base_url"),
             max_agents=int(saved.get("max_agents") or agent.get("max_agents") or 4),
             worker_mode=str(saved.get("worker_mode") or "manual"),
             human_in_loop=bool(
@@ -3637,9 +3861,16 @@ async def _execute_swarm_graph(
         save_run_record(a)
 
     async def _run_single_fn(aid: str) -> str:
-        from langgraph_swarm import _is_coding_task
+        from langgraph_swarm import _is_coding_task, _needs_tools
 
+        a_ref = _agents.get(aid) or {}
+        td = a_ref.get("typed_decision") or {}
         is_code = _is_coding_task(request.objective) or bool(get_workspace_state(aid).get("enabled"))
+        needs_tools = bool(
+            is_code
+            or td.get("needs_tools")
+            or (not td.get("skip_planning_overhead") and _needs_tools(request.objective))
+        )
         role_hint = (
             "You are the Lead Builder working STRICTLY inside the isolated PrismSpace Code Workspace. "
             "Write all files using `workspace_write_file`, run checks/commands using `workspace_run`, debug and fix any errors inside the workspace, "
@@ -3653,6 +3884,7 @@ async def _execute_swarm_graph(
             objective=request.objective,
             selected_skills=request.selected_skills,
             compact=(request.provider == "groq"),
+            include_tools=(is_code or needs_tools),
         )
         if is_code:
             update_workspace_worker(aid, "Agent-A", status="thinking", action="Architect: planning", role="Lead Builder")
@@ -3664,6 +3896,8 @@ async def _execute_swarm_graph(
             request.chat_history,
             api_key=request.api_key,
             system_prompt=sys_prompt,
+            base_url=getattr(request, "ollama_base_url", None),
+            requires_tools=needs_tools,
         )
         _log(aid, f"Received response from {request.provider} ({len(res)} chars)")
         final = await _tool_use_loop(
@@ -3672,8 +3906,8 @@ async def _execute_swarm_graph(
             request,
             worker="Agent-A",
             system_prompt=sys_prompt,
-            max_iterations=8 if is_code else 10,
-            max_correction_attempts=1 if is_code else 1,
+            max_iterations=8 if is_code else (1 if not needs_tools else 10),
+            max_correction_attempts=1 if (is_code or needs_tools) else 0,
         )
         if is_code:
             if "```" in final:
@@ -3785,6 +4019,7 @@ async def _execute_swarm_graph(
         "model": request.model,
         "max_agents": request.max_agents,
         "human_in_loop": request.human_in_loop,
+        "typed_decision": agent.get("typed_decision"),
         "execution_plan": list(agent.get("execution_plan") or []),
         "is_followup": bool(getattr(request, "_is_followup", False)),
         "approved": True if is_fresh and getattr(request, "_auto_approve_followup", False) else None,
@@ -3799,9 +4034,33 @@ async def _execute_swarm_graph(
         "error": None,
     }
 
+    telemetry_token = _ACTIVE_TELEMETRY_AGENT_ID.set(agent_id)
     try:
         if is_fresh:
             _log(agent_id, f"Initialising LangGraph Hive runtime ({request.provider}/{request.model})")
+            try:
+                _orpo_record_trace(
+                    agent_id,
+                    "run_started",
+                    worker="coordinator",
+                    provider=request.provider,
+                    model=request.model,
+                    status="running",
+                    input_summary=request.objective,
+                    metadata={"max_agents": request.max_agents, "human_in_loop": request.human_in_loop},
+                )
+                _orpo_record_trace(
+                    agent_id,
+                    "model_selected",
+                    worker="coordinator",
+                    provider=request.provider,
+                    model=request.model,
+                    status="ok",
+                    input_summary=f"{request.provider}/{request.model}",
+                    metadata={"worker_models": request.worker_models},
+                )
+            except Exception:
+                pass
         else:
             save_run_record(agent)
 
@@ -3906,6 +4165,8 @@ async def _execute_swarm_graph(
             model=request.model,
             reward_score=agent.get("reward_score"),
             failed_attempts=failed_attempts,
+            tool_errors=int(agent.get("tool_errors") or 0),
+            workspace_checks_passed=ws_state.get("checks_passed") if ws_state.get("enabled") else None,
         )
         if orpo_outcome.get("preference_pairs_created"):
             _log(
@@ -3966,6 +4227,8 @@ async def _execute_swarm_graph(
             provider=request.provider,
             model=request.model,
             reward_score=0.15,
+            tool_errors=int(agent.get("tool_errors") or 0),
+            workspace_checks_passed=get_workspace_state(agent_id).get("checks_passed") if get_workspace_state(agent_id).get("enabled") else None,
         )
         _log(agent_id, f"[ERROR] Agent failed: {error_msg}")
         _log(agent_id, "🛡️ [MEMORY] Saved issue so future similar prompts avoid this path")
@@ -3973,6 +4236,8 @@ async def _execute_swarm_graph(
         mark_browser_run_finished(agent_id)
         mark_workspace_run_finished(agent_id, ok=False)
         _record_runtime_event(agent, request, started)
+    finally:
+        _ACTIVE_TELEMETRY_AGENT_ID.reset(telemetry_token)
 
 
 async def _run_hive_agent(agent_id: str, request: CreateAgentRequest) -> None:
@@ -4372,39 +4637,67 @@ async def create_agent(
     agent_id = str(uuid.uuid4())
     now = datetime.utcnow().isoformat()
 
-    # --- ML Intelligence ---
+    # --- Typed Decision Engine (LAYA-inspired) & ML Intelligence ---
+    typed_decision = None
     intelligence = None
     if _ML_AVAILABLE:
         try:
-            result = _ml_analyze(request.objective)
-            if result is not None:
-                intelligence = result.to_dict()
-
-                # When worker_mode is 'auto' (or caller omitted explicit sizing), apply recommended worker count
+            history_dicts = [
+                {"role": m.role, "content": m.content}
+                for m in (request.chat_history or [])[-4:]
+            ]
+            typed_decision = _evaluate_typed_decision(
+                request.objective,
+                worker_mode=request.worker_mode or "manual",
+                requested_max_agents=request.max_agents,
+                human_in_loop=request.human_in_loop,
+                chat_history=history_dicts,
+                config=request.decision_config,
+            )
+            if typed_decision is not None:
                 if (request.worker_mode or "").lower() == "auto":
-                    auto_count = max(1, min(4, int(result.recommended_workers or 1)))
+                    auto_count = max(1, min(4, int(typed_decision.get("actual_workers") or 1)))
                     request.max_agents = auto_count
                     if request.worker_models and len(request.worker_models) > auto_count:
                         request.worker_models = request.worker_models[:auto_count]
 
-                # Preserve explicit user-selected model/worker configuration; only route when no model/workers were chosen
-                if (
-                    request.provider == "nvidia"
-                    and not request.worker_models
-                    and not request.model.startswith(("nvidia/", "meta/", "qwen/", "deepseek-ai/"))
-                    and result.recommended_provider != "nvidia"
-                ):
-                    request.provider = result.recommended_provider
-
-                # Risk-gated pre-run approval: only enable when safety/risk analysis flags the objective
-                if result.approval_required and not request.human_in_loop:
+                # Safety authority check: typed decision can escalate to review, never weaken user opt-in
+                if typed_decision.get("requires_human_review") and not request.human_in_loop:
                     request.human_in_loop = True
+
+            # Only invoke legacy tabular intelligence when optimization is disabled or explicit telemetry needed
+            if typed_decision is None or typed_decision.get("decision_path") == "disabled":
+                result = _ml_analyze(request.objective)
+                if result is not None:
+                    intelligence = result.to_dict()
+                    if (request.worker_mode or "").lower() == "auto":
+                        auto_count = max(1, min(4, int(result.recommended_workers or 1)))
+                        request.max_agents = auto_count
+                    if result.approval_required and not request.human_in_loop:
+                        request.human_in_loop = True
+            else:
+                intelligence = {
+                    "intent": typed_decision.get("task_category"),
+                    "intent_confidence": typed_decision.get("confidence") or 0.0,
+                    "recommended_provider": request.provider,
+                    "recommended_workers": typed_decision.get("recommended_workers"),
+                    "recommended_tab_mode": typed_decision.get("tab_mode_hint"),
+                    "approval_required": typed_decision.get("requires_human_review"),
+                    "approval_reason": typed_decision.get("human_review_reason"),
+                    "decision_path": typed_decision.get("decision_path"),
+                }
         except Exception as exc:
             intelligence = {"error": str(exc)}
 
-    # Explicit openrouter model prefix routes to openrouter
+    # Explicit provider model prefixes
     if request.model.startswith("openrouter/"):
         request.provider = "openrouter"
+    elif request.model.startswith("ollama/"):
+        request.provider = "ollama"
+
+    if (request.provider or "").lower() == "ollama":
+        # Local Ollama runs never store or forward API keys
+        request.api_key = None
 
     initial_sem_hint = {
         "tab_mode": (intelligence or {}).get("recommended_tab_mode") or "separate_tabs",
@@ -4422,6 +4715,7 @@ async def create_agent(
         "objective": request.objective,
         "model": request.model,
         "provider": request.provider,
+        "ollama_base_url": request.ollama_base_url,
         "max_agents": request.max_agents,
         "worker_mode": request.worker_mode,
         "worker_models": request.worker_models,
@@ -4438,6 +4732,10 @@ async def create_agent(
         "resumable": False,
         "graph_node": "initialising",
         "intelligence": intelligence,
+        "typed_decision": typed_decision,
+        "provider_calls": 0,
+        "tokens_input": None,
+        "tokens_output": None,
         "execution_plan": initial_plan,
     }
 
@@ -4445,8 +4743,19 @@ async def create_agent(
     _logs[agent_id] = []
     save_run_record(agent, request.model_dump())
 
-    # Log intelligence results
-    if intelligence and "error" not in intelligence:
+    # Log typed decision results
+    if typed_decision is not None:
+        _log(
+            agent_id,
+            f"🧭 Typed Decision [{typed_decision.get('decision_path')}] "
+            f"category={typed_decision.get('task_category')} "
+            f"complexity={typed_decision.get('task_complexity')}/4 "
+            f"parallel={'yes' if typed_decision.get('requires_parallelization') else 'no'} "
+            f"workers={typed_decision.get('actual_workers')} (rec={typed_decision.get('recommended_workers')}) "
+            f"latency={typed_decision.get('decision_latency_ms')}ms "
+            f"{'(uncertain fallback)' if typed_decision.get('uncertain') else ''}",
+        )
+    elif intelligence and "error" not in intelligence:
         _log(agent_id, f"🧠 ML Intelligence: intent={intelligence.get('intent')} "
              f"provider={intelligence.get('recommended_provider')} "
              f"workers={intelligence.get('recommended_workers', request.max_agents)} "
@@ -4928,6 +5237,42 @@ async def intelligence_endpoint(text: str):
         raise HTTPException(status_code=500, detail=str(exc))
 
 
+class DecisionEngineRequest(BaseModel):
+    objective: str
+    worker_mode: str = "auto"
+    max_agents: int = 4
+    human_in_loop: bool = False
+    decision_config: Optional[dict] = None
+
+
+@app.get("/api/decision-engine/status")
+async def decision_engine_status_endpoint():
+    """Return typed decision engine & optional LAYA runtime availability/telemetry."""
+    return await asyncio.to_thread(_get_decision_engine_status)
+
+
+@app.post("/api/decision-engine/status")
+async def decision_engine_status_with_config_endpoint(req: dict):
+    """Evaluate LAYA checkpoint & configuration status against submitted settings."""
+    return await asyncio.to_thread(_get_decision_engine_status, req)
+
+
+@app.post("/api/decision-engine/evaluate")
+async def decision_engine_evaluate_endpoint(req: DecisionEngineRequest):
+    """Evaluate a task through the typed decision engine without starting an agent run."""
+    res = await asyncio.to_thread(
+        _evaluate_typed_decision,
+        req.objective,
+        worker_mode=req.worker_mode,
+        requested_max_agents=req.max_agents,
+        human_in_loop=req.human_in_loop,
+        config=req.decision_config,
+    )
+    if res is None:
+        raise HTTPException(status_code=503, detail="Decision engine unavailable")
+    return res
+
+
 # ---------------------------------------------------------------------------
 # ORPO Reward Model & Mistake-Avoidance Memory API
 # ---------------------------------------------------------------------------
@@ -4959,10 +5304,136 @@ async def orpo_mistakes_endpoint(q: Optional[str] = None, limit: int = 20):
 
 
 @app.get("/api/orpo/preferences")
-async def orpo_preferences_endpoint(limit: int = 20):
+async def orpo_preferences_endpoint(limit: int = 20, split: Optional[str] = None):
     """List collected `{prompt, chosen, rejected}` preference pairs."""
-    items = await asyncio.to_thread(_orpo_list_preferences, limit)
+    items = await asyncio.to_thread(_orpo_list_preferences, limit, split=split)
     return {"preferences": items, "count": len(items)}
+
+
+@app.get("/api/agents/{agent_id}/trace")
+async def agent_trace_endpoint(agent_id: str):
+    """Return bounded, redacted, step-ordered trace events and evaluations for a run."""
+    return await asyncio.to_thread(_orpo_get_trace, agent_id)
+
+
+@app.get("/api/orpo/dashboard")
+async def orpo_dashboard_endpoint(run_limit: int = 15, candidate_limit: int = 10):
+    """Return full ORPO improvement loop dashboard state (traces, splits, replays, candidates, capabilities)."""
+    return await asyncio.to_thread(_orpo_dashboard, run_limit=run_limit, candidate_limit=candidate_limit)
+
+
+class OrpoEvaluateRequest(BaseModel):
+    objective: Optional[str] = ""
+    response: Optional[str] = ""
+    status: Optional[str] = ""
+    tool_errors: int = 0
+    workspace_checks_passed: Optional[bool] = None
+    policy_blocked: bool = False
+
+
+@app.post("/api/orpo/evaluate/{run_id}")
+async def orpo_evaluate_run_endpoint(run_id: str, req: OrpoEvaluateRequest):
+    """Run deterministic evaluation on a traced run and store evaluation provenance."""
+    a_ref = _agents.get(run_id) or {}
+    ws_ref = get_workspace_state(run_id)
+    obj = req.objective or str(a_ref.get("objective") or "")
+    resp = req.response or str(a_ref.get("result") or "")
+    st = req.status or str(a_ref.get("status") or "")
+    t_errs = req.tool_errors if req.tool_errors else int(a_ref.get("tool_errors") or 0)
+    checks = (
+        req.workspace_checks_passed
+        if req.workspace_checks_passed is not None
+        else (ws_ref.get("checks_passed") if ws_ref.get("enabled") else None)
+    )
+    return await asyncio.to_thread(
+        _orpo_evaluate_run,
+        run_id,
+        objective=obj,
+        response=resp,
+        status=st,
+        tool_errors=t_errs,
+        workspace_checks_passed=checks,
+        policy_blocked=req.policy_blocked,
+    )
+
+
+class OrpoReplayRequest(BaseModel):
+    cases: Optional[list[dict]] = None
+    title: Optional[str] = ""
+    description: Optional[str] = ""
+
+
+@app.post("/api/orpo/replay")
+async def orpo_replay_endpoint(req: OrpoReplayRequest):
+    """Run isolated failure + regression + holdout replay simulation comparing baseline vs candidate."""
+    try:
+        return await asyncio.to_thread(_orpo_run_replay, cases=req.cases)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/orpo/candidates/propose")
+async def orpo_propose_candidate_endpoint(req: OrpoReplayRequest):
+    """Propose and evaluate a candidate on failure/regression/holdout suites inside isolated replay."""
+    try:
+        return await asyncio.to_thread(
+            _orpo_propose_candidate,
+            title=req.title or "",
+            description=req.description or "",
+            cases=req.cases,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+class OrpoCandidateDecisionRequest(BaseModel):
+    approved_by: Optional[str] = "operator"
+    note: Optional[str] = ""
+    reason: Optional[str] = ""
+
+
+@app.post("/api/orpo/candidates/{candidate_id}/promote")
+async def orpo_promote_candidate_endpoint(candidate_id: str, req: OrpoCandidateDecisionRequest):
+    """Explicit human approval gate to promote a candidate that passed replay & regression checks."""
+    try:
+        return await asyncio.to_thread(
+            _orpo_promote_candidate,
+            candidate_id,
+            approved_by=req.approved_by or "operator",
+            note=req.note or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/orpo/candidates/{candidate_id}/reject")
+async def orpo_reject_candidate_endpoint(candidate_id: str, req: OrpoCandidateDecisionRequest):
+    """Reject a proposed improvement candidate."""
+    try:
+        return await asyncio.to_thread(
+            _orpo_reject_candidate,
+            candidate_id,
+            reason=req.reason or req.note or "Rejected by human reviewer.",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+class OrpoDryRunTrainRequest(BaseModel):
+    min_train_rows: int = 2
+
+
+@app.post("/api/orpo/train/dry-run")
+async def orpo_dry_run_train_endpoint(req: OrpoDryRunTrainRequest):
+    """Export validated splits and validate ORPO training manifest without touching active adapters or requiring CUDA."""
+    try:
+        return await asyncio.to_thread(_orpo_dry_run_training, min_train_rows=req.min_train_rows)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.post("/api/orpo/feedback")
@@ -5264,8 +5735,514 @@ async def github_disconnect(body: dict):
     return {"ok": True}
 
 
+# ---------------------------------------------------------------------------
+# Local Ollama provider discovery, pull & test API (never requires an API key)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/ollama/status")
+async def ollama_status_endpoint(base_url: Optional[str] = None):
+    return await fetch_ollama_status(base_url)
+
+
+@app.get("/api/ollama/models")
+async def ollama_models_endpoint(base_url: Optional[str] = None):
+    return await fetch_ollama_status(base_url)
+
+
+@app.post("/api/ollama/test")
+async def ollama_test_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    base_url = body.get("base_url") if isinstance(body, dict) else None
+    result = await fetch_ollama_status(base_url)
+    return JSONResponse(result, status_code=200 if result.get("reachable") else 502)
+
+
+@app.post("/api/ollama/pull")
+async def ollama_pull_start_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body")
+    model = str(body.get("model") or "").strip() if isinstance(body, dict) else ""
+    base_url = body.get("base_url") if isinstance(body, dict) else None
+    if not model:
+        raise HTTPException(status_code=400, detail="Model name is required to pull.")
+    try:
+        return await start_ollama_pull(model, base_url=base_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/ollama/pull/{job_id}")
+async def ollama_pull_status_endpoint(job_id: str):
+    job = get_ollama_pull_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Ollama pull job not found")
+    return job
+
+
+@app.post("/api/ollama/pull/{job_id}/cancel")
+async def ollama_pull_cancel_endpoint(job_id: str):
+    job = await cancel_ollama_pull(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Ollama pull job not found")
+    return job
+
+
+# ---------------------------------------------------------------------------
+# Local sherpa-onnx Voice ASR / TTS API (strictly local, zero persistence)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/voice/status")
+async def voice_status_endpoint(model_dir: Optional[str] = None):
+    return await asyncio.to_thread(get_voice_status, model_dir)
+
+
+@app.post("/api/voice/models/install")
+async def voice_install_start_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body")
+    kind = str(body.get("kind") or "").strip() if isinstance(body, dict) else ""
+    item_id = str(body.get("id") or "").strip() if isinstance(body, dict) else ""
+    model_dir = body.get("model_dir") if isinstance(body, dict) else None
+    try:
+        return await start_voice_model_install(kind, item_id, custom_dir=model_dir)
+    except VoiceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/voice/models/install/{job_id}")
+async def voice_install_status_endpoint(job_id: str):
+    job = get_voice_install_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Voice model download job not found")
+    return job
+
+
+@app.post("/api/voice/models/install/{job_id}/cancel")
+async def voice_install_cancel_endpoint(job_id: str):
+    job = await cancel_voice_model_install(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Voice model download job not found")
+    return job
+
+
+@app.delete("/api/voice/models/{kind}/{item_id}")
+async def voice_model_delete_endpoint(kind: str, item_id: str, model_dir: Optional[str] = None):
+    removed = await asyncio.to_thread(delete_voice_model, kind, item_id, custom_dir=model_dir)
+    return {"ok": True, "removed": removed}
+
+
+@app.post("/api/voice/transcribe")
+async def voice_transcribe_endpoint(request: Request):
+    import base64 as _b64
+
+    ctype = (request.headers.get("content-type") or "").lower()
+    asr_model = request.query_params.get("asr_model") or "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17"
+    language = request.query_params.get("language") or "en"
+    model_dir = request.query_params.get("model_dir") or None
+
+    if "application/json" in ctype:
+        body = await request.json()
+        raw_b64 = str(body.get("audio_base64") or "").strip() if isinstance(body, dict) else ""
+        if "," in raw_b64:
+            raw_b64 = raw_b64.split(",", 1)[1]
+        if not raw_b64:
+            raise HTTPException(status_code=400, detail="Missing audio_base64 payload.")
+        try:
+            wav_bytes = _b64.b64decode(raw_b64, validate=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid base64 audio payload.")
+        asr_model = str(body.get("asr_model") or asr_model)
+        language = str(body.get("language") or language)
+        model_dir = body.get("model_dir") or model_dir
+    else:
+        wav_bytes = await request.body()
+
+    try:
+        return await asyncio.to_thread(
+            transcribe_audio_bytes,
+            wav_bytes,
+            asr_model_id=asr_model,
+            language=language,
+            custom_dir=model_dir,
+        )
+    except VoiceRuntimeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail={"message": str(exc), "code": exc.code})
+    except VoiceModelMissingError as exc:
+        raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+    except VoiceError as exc:
+        raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+
+
+@app.post("/api/voice/synthesize")
+async def voice_synthesize_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON request body")
+    text = str(body.get("text") or "").strip() if isinstance(body, dict) else ""
+    voice = str(body.get("voice") or "kristin").strip() if isinstance(body, dict) else "kristin"
+    speed = float(body.get("speed") or 1.0) if isinstance(body, dict) else 1.0
+    model_dir = body.get("model_dir") if isinstance(body, dict) else None
+    try:
+        wav_bytes, spec = await asyncio.to_thread(
+            synthesize_speech_wav,
+            text,
+            voice=voice,
+            speed=speed,
+            custom_dir=model_dir,
+        )
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Prism-Voice-Id": spec.id,
+                "X-Prism-Voice-Local": "true",
+            },
+        )
+    except VoiceRuntimeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail={"message": str(exc), "code": exc.code})
+    except VoiceModelMissingError as exc:
+        raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+    except VoiceError as exc:
+        raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+
+
+@app.post("/api/voice/test")
+async def voice_test_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    voice = str(body.get("voice") or "kristin").strip() if isinstance(body, dict) else "kristin"
+    language = str(body.get("language") or "en").strip().lower() if isinstance(body, dict) else "en"
+    speed = float(body.get("speed") or 1.0) if isinstance(body, dict) else 1.0
+    model_dir = body.get("model_dir") if isinstance(body, dict) else None
+    default_samples = {
+        "en": "Hello! Local sherpa-onnx speech synthesis is ready in PrismSpace.",
+        "es": "Hola. La síntesis de voz local en PrismSpace está lista.",
+        "fr": "Bonjour. La synthèse vocale locale dans PrismSpace est prête.",
+        "de": "Hallo. Die lokale Sprachausgabe in PrismSpace ist bereit.",
+    }
+    text = str(body.get("text") or default_samples.get(language, default_samples["en"])).strip() if isinstance(body, dict) else default_samples["en"]
+    try:
+        wav_bytes, spec = await asyncio.to_thread(
+            synthesize_speech_wav,
+            text,
+            voice=voice,
+            speed=speed,
+            custom_dir=model_dir,
+        )
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={"Cache-Control": "no-store", "X-Prism-Voice-Id": spec.id},
+        )
+    except VoiceRuntimeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail={"message": str(exc), "code": exc.code})
+    except VoiceModelMissingError as exc:
+        raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+    except VoiceError as exc:
+        raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+
+
+@app.get("/api/voice/devices")
+async def voice_devices_endpoint():
+    return await asyncio.to_thread(list_audio_input_devices)
+
+
+@app.post("/api/voice/unload")
+async def voice_unload_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    kind = body.get("kind") if isinstance(body, dict) else None
+    return await asyncio.to_thread(unload_voice_models, kind)
+
+
+@app.get("/api/voice/wake/status")
+async def voice_wake_status_endpoint():
+    return get_wake_word_service().get_status()
+
+
+@app.post("/api/voice/wake/start")
+async def voice_wake_start_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    phrase = str(body.get("phrase") or "Prism").strip() or "Prism"
+    model_id = str(body.get("model_id") or "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01").strip()
+    sensitivity = float(body.get("sensitivity") if body.get("sensitivity") is not None else 0.6)
+    device_id = body.get("device_id")
+    model_dir = body.get("model_dir")
+    capture_mode = str(body.get("capture_mode") or "auto").strip()
+    try:
+        return await asyncio.to_thread(
+            get_wake_word_service().start,
+            phrase=phrase,
+            model_id=model_id,
+            sensitivity=sensitivity,
+            device_id=device_id,
+            custom_dir=model_dir,
+            capture_mode=capture_mode,
+        )
+    except VoiceRuntimeUnavailableError as exc:
+        raise HTTPException(status_code=503, detail={"message": str(exc), "code": exc.code})
+    except VoiceModelMissingError as exc:
+        raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+    except VoiceError as exc:
+        raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+
+
+@app.post("/api/voice/wake/stop")
+async def voice_wake_stop_endpoint():
+    return await asyncio.to_thread(get_wake_word_service().stop)
+
+
+@app.post("/api/voice/wake/suppress")
+async def voice_wake_suppress_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    suppressed = bool(body.get("suppressed")) if isinstance(body, dict) else False
+    return get_wake_word_service().set_suppressed(suppressed)
+
+
+@app.post("/api/voice/wake/feed")
+async def voice_wake_feed_endpoint(request: Request):
+    """Feed raw int16 PCM mono 16kHz bytes into the local wake-word detector (in-memory only)."""
+    import numpy as _np
+
+    raw = await request.body()
+    if len(raw) < 2:
+        return {"detected": None}
+    if len(raw) % 2 == 1:
+        raw = raw[:-1]
+    sample_rate = int(request.query_params.get("sample_rate") or 16000)
+    samples = _np.frombuffer(raw, dtype=_np.int16).astype(_np.float32) / 32768.0
+    matched = await asyncio.to_thread(get_wake_word_service().feed_pcm_chunk, samples, sample_rate)
+    return {"detected": matched}
+
+
+@app.websocket("/api/voice/wake/stream")
+async def voice_wake_stream_ws(websocket: WebSocket):
+    import numpy as _np
+
+    expected_token = os.environ.get("HIVE_DESKTOP_TOKEN", "").strip()
+    if expected_token:
+        supplied = (websocket.query_params.get("token") or "").strip()
+        if not supplied or not hmac.compare_digest(supplied, expected_token):
+            await websocket.close(code=1008)
+            return
+
+    await websocket.accept()
+    sample_rate = int(websocket.query_params.get("sample_rate") or 16000)
+    svc = get_wake_word_service()
+    try:
+        while True:
+            raw = await websocket.receive_bytes()
+            if len(raw) < 2:
+                continue
+            if len(raw) % 2 == 1:
+                raw = raw[:-1]
+            samples = _np.frombuffer(raw, dtype=_np.int16).astype(_np.float32) / 32768.0
+            matched = await asyncio.to_thread(svc.feed_pcm_chunk, samples, sample_rate)
+            if matched:
+                await websocket.send_json({"event": "wake_detected", "matched": matched})
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
+
+@app.get("/api/voice/wake/events")
+async def voice_wake_events_endpoint(request: Request):
+    """Stream wake-word detections & listener state changes via SSE."""
+    svc = get_wake_word_service()
+
+    async def _gen() -> AsyncGenerator[str, None]:
+        sub = svc.subscribe()
+        _, q = sub
+        try:
+            yield f"data: {json.dumps({'event': 'status', 'status': svc.get_status()})}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=15.0)
+                    yield f"data: {json.dumps(ev)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            svc.unsubscribe(sub)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "Content-Encoding": "none",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+class PrismVoiceTurnRequest(BaseModel):
+    transcript: str
+    model: str = "nvidia/nemotron-3.5-lightning-30b-a3b"
+    provider: str = "nvidia"
+    api_key: Optional[str] = None
+    ollama_base_url: Optional[str] = None
+    max_agents: int = 4
+    worker_mode: str = "auto"
+    human_in_loop: bool = False
+    chat_history: list[ChatContextMessage] = Field(default_factory=list)
+    user_id: Optional[str] = None
+    github_user_id: Optional[str] = None
+    worker_models: list[dict[str, str]] = Field(default_factory=list)
+    selected_skills: list[str] = Field(default_factory=list)
+    decision_config: Optional[dict] = None
+    answer_simple_in_floating: bool = True
+    open_complex_in_swarm: bool = True
+
+
+_PRISM_FLOATING_SYSTEM_PROMPT = (
+    "You are Prism, the concise voice assistant built into PrismSpace. "
+    "Answer the user's question clearly, accurately, and concisely in natural spoken prose "
+    "(aim for 2 to 4 crisp sentences unless more detail is explicitly requested)."
+)
+
+
+@app.post("/api/voice/prism-turn")
+async def voice_prism_turn_endpoint(
+    req: PrismVoiceTurnRequest,
+    background_tasks: BackgroundTasks,
+):
+    """
+    Route a recognized spoken request conservatively:
+    - Simple questions -> direct response via selected provider/model for floating Prism UI.
+    - Complex / coding / research / tool / ambiguous tasks -> single Agent Swarm run via create_agent.
+    """
+    transcript = (req.transcript or "").strip()
+    if not transcript:
+        raise HTTPException(status_code=400, detail="Transcript is empty.")
+
+    resolved_provider = (req.provider or "nvidia").strip().lower()
+    if req.model.startswith("openrouter/"):
+        resolved_provider = "openrouter"
+    elif req.model.startswith("ollama/"):
+        resolved_provider = "ollama"
+
+    history_dicts = [
+        {"role": m.role, "content": m.content}
+        for m in (req.chat_history or [])[-8:]
+    ]
+
+    decision: Optional[dict[str, Any]] = None
+    if _ML_AVAILABLE:
+        try:
+            decision = await asyncio.to_thread(
+                _evaluate_typed_decision,
+                transcript,
+                worker_mode=req.worker_mode or "auto",
+                requested_max_agents=req.max_agents,
+                human_in_loop=req.human_in_loop,
+                chat_history=history_dicts,
+                config=req.decision_config,
+            )
+        except Exception:
+            decision = None
+
+    routing = classify_prism_voice_route(
+        transcript,
+        decision,
+        answer_simple_in_floating=req.answer_simple_in_floating,
+        open_complex_in_swarm=req.open_complex_in_swarm,
+    )
+
+    if routing["route"] == "floating_answer":
+        try:
+            reply = await _call_llm_provider(
+                resolved_provider,
+                req.model,
+                transcript,
+                history_dicts,
+                api_key=None if resolved_provider == "ollama" else req.api_key,
+                system_prompt=_PRISM_FLOATING_SYSTEM_PROMPT,
+                base_url=req.ollama_base_url if resolved_provider == "ollama" else None,
+                requires_tools=False,
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Selected provider ({resolved_provider}/{req.model}) failed: {exc}",
+            )
+        return {
+            "route": "floating_answer",
+            "transcript": transcript,
+            "reply": (reply or "").strip(),
+            "provider": resolved_provider,
+            "model": req.model,
+            "local": resolved_provider == "ollama",
+            "decision": decision,
+            "routing": routing,
+        }
+
+    # Complex / tool / research / coding / uncertain -> hand off seamlessly to create_agent ONCE
+    agent_req = CreateAgentRequest(
+        objective=transcript,
+        model=req.model,
+        provider=resolved_provider,
+        api_key=None if resolved_provider == "ollama" else req.api_key,
+        ollama_base_url=req.ollama_base_url if resolved_provider == "ollama" else None,
+        max_agents=req.max_agents,
+        worker_mode=req.worker_mode or "auto",
+        human_in_loop=req.human_in_loop,
+        chat_history=req.chat_history,
+        user_id=req.user_id,
+        github_user_id=req.github_user_id,
+        worker_models=req.worker_models,
+        selected_skills=req.selected_skills,
+        decision_config=req.decision_config,
+    )
+    agent = await create_agent(agent_req, background_tasks)
+    return {
+        "route": "agent_swarm",
+        "transcript": transcript,
+        "agent_id": agent["id"],
+        "agent": agent,
+        "provider": resolved_provider,
+        "model": req.model,
+        "local": resolved_provider == "ollama",
+        "decision": decision,
+        "routing": routing,
+    }
+
+
 @app.on_event("shutdown")
 async def _on_shutdown() -> None:
+    try:
+        get_wake_word_service().stop()
+    except Exception:
+        pass
     shutdown_browser_engine()
 
 

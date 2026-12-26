@@ -29,8 +29,58 @@ export interface StartupSettings {
   enabled: boolean;
 }
 
+export interface BackgroundSettings {
+  run_in_background: boolean;
+}
+
 export interface ProvidersSettings {
   configured: string[];
+}
+
+export type VoiceLanguage = 'en' | 'es' | 'fr' | 'de';
+export type VoiceInputMode = 'push_to_talk' | 'toggle_to_talk';
+
+export interface OllamaSettings {
+  enabled: boolean;
+  base_url: string;
+  default_model: string | null;
+}
+
+export interface VoiceSettings {
+  enabled: boolean;
+  language: VoiceLanguage;
+  input_mode: VoiceInputMode;
+  asr_model: string;
+  tts_model: string;
+  voice: string;
+  model_dir: string | null;
+  save_recordings: boolean;
+  wake_word_enabled: boolean;
+  wake_phrase: string;
+  wake_word_model: string;
+  wake_word_sensitivity: number;
+  mic_device_id: string | null;
+  global_shortcut: string;
+  global_shortcut_enabled: boolean;
+  speak_responses: boolean;
+  auto_speak: boolean;
+  keep_conversation_active: boolean;
+  session_timeout_seconds: number;
+  auto_idle_return: boolean;
+  answer_simple_in_floating: boolean;
+  open_complex_in_swarm: boolean;
+  show_launch_indicator: boolean;
+}
+
+export interface DecisionEngineSettings {
+  enabled: boolean;
+  laya_enabled: boolean;
+  laya_checkpoint_path: string | null;
+  max_input_chars: number;
+  cpu_threads: number;
+  timeout_ms: number;
+  min_confidence: number;
+  cache_enabled: boolean;
 }
 
 export interface AppSettings {
@@ -39,7 +89,11 @@ export interface AppSettings {
   appearance: AppearanceSettings;
   updates: UpdatesSettings;
   startup: StartupSettings;
+  background: BackgroundSettings;
   providers: ProvidersSettings;
+  ollama: OllamaSettings;
+  voice: VoiceSettings;
+  decision_engine: DecisionEngineSettings;
 }
 
 export interface AppSettingsPatch {
@@ -47,7 +101,11 @@ export interface AppSettingsPatch {
   appearance?: AppearanceSettings;
   updates?: UpdatesSettings;
   startup?: StartupSettings;
+  background?: Partial<BackgroundSettings>;
   providers?: ProvidersSettings;
+  ollama?: OllamaSettings;
+  voice?: Partial<VoiceSettings>;
+  decision_engine?: Partial<DecisionEngineSettings>;
 }
 
 export interface AppMetaInfo {
@@ -115,9 +173,35 @@ export const AVAILABLE_ACCENT_COLORS: { name: string; value: string }[] = [
   { name: 'Monochrome', value: '#ffffff' },
 ];
 
+export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
+  enabled: false,
+  language: 'en',
+  input_mode: 'push_to_talk',
+  asr_model: 'sherpa-onnx-streaming-zipformer-en-20M-2023-02-17',
+  tts_model: 'vits-piper-en_US-kristin-medium',
+  voice: 'kristin',
+  model_dir: null,
+  save_recordings: false,
+  wake_word_enabled: false,
+  wake_phrase: 'Prism',
+  wake_word_model: 'sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01',
+  wake_word_sensitivity: 0.6,
+  mic_device_id: null,
+  global_shortcut: 'CommandOrControl+Shift+Space',
+  global_shortcut_enabled: true,
+  speak_responses: true,
+  auto_speak: true,
+  keep_conversation_active: true,
+  session_timeout_seconds: 30,
+  auto_idle_return: true,
+  answer_simple_in_floating: true,
+  open_complex_in_swarm: true,
+  show_launch_indicator: true,
+};
+
 function defaultSettings(): AppSettings {
   return {
-    schema_version: 1,
+    schema_version: 2,
     onboarding: {
       completed: false,
       completed_at: null,
@@ -137,8 +221,27 @@ function defaultSettings(): AppSettings {
     startup: {
       enabled: false,
     },
+    background: {
+      run_in_background: false,
+    },
     providers: {
       configured: [],
+    },
+    ollama: {
+      enabled: false,
+      base_url: 'http://localhost:11434',
+      default_model: null,
+    },
+    voice: { ...DEFAULT_VOICE_SETTINGS },
+    decision_engine: {
+      enabled: true,
+      laya_enabled: false,
+      laya_checkpoint_path: null,
+      max_input_chars: 2000,
+      cpu_threads: 2,
+      timeout_ms: 800,
+      min_confidence: 0.58,
+      cache_enabled: true,
     },
   };
 }
@@ -166,11 +269,16 @@ function readWebSettings(): AppSettings {
     return {
       ...base,
       ...parsed,
+      schema_version: Math.max(2, Number(parsed.schema_version) || 2),
       onboarding: { ...base.onboarding, ...(parsed.onboarding || {}) },
       appearance: { ...base.appearance, ...(parsed.appearance || {}) },
       updates: { ...base.updates, ...(parsed.updates || {}) },
       startup: { ...base.startup, ...(parsed.startup || {}) },
+      background: { ...base.background, ...(parsed.background || {}) },
       providers: { ...base.providers, ...(parsed.providers || {}) },
+      ollama: { ...base.ollama, ...(parsed.ollama || {}) },
+      voice: { ...base.voice, ...(parsed.voice || {}) },
+      decision_engine: { ...base.decision_engine, ...(parsed.decision_engine || {}) },
     };
   } catch {
     return defaultSettings();
@@ -228,21 +336,50 @@ export async function getAppSettings(): Promise<AppSettings> {
 
 export async function updateAppSettings(patch: AppSettingsPatch): Promise<AppSettings> {
   if (isTauri()) {
-    const next = await invoke<AppSettings>('update_app_settings', { patch });
+    let resolvedPatch: Record<string, unknown> = { ...patch };
+    if (patch.voice || patch.background || patch.decision_engine) {
+      const current = await invoke<AppSettings>('get_app_settings');
+      if (patch.voice) {
+        resolvedPatch.voice = { ...current.voice, ...patch.voice };
+      }
+      if (patch.background) {
+        resolvedPatch.background = { ...current.background, ...patch.background };
+      }
+      if (patch.decision_engine) {
+        resolvedPatch.decision_engine = {
+          ...current.decision_engine,
+          ...patch.decision_engine,
+        };
+      }
+    }
+    const next = await invoke<AppSettings>('update_app_settings', { patch: resolvedPatch });
     applyAppearancePreferences(next.appearance);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('prism:settings-updated', { detail: next }));
+    }
     return next;
   }
   const current = readWebSettings();
   const next: AppSettings = {
     ...current,
+    schema_version: Math.max(2, current.schema_version || 2),
     onboarding: patch.onboarding ? { ...current.onboarding, ...patch.onboarding } : current.onboarding,
     appearance: patch.appearance ? { ...current.appearance, ...patch.appearance } : current.appearance,
     updates: patch.updates ? { ...current.updates, ...patch.updates } : current.updates,
     startup: patch.startup ? { ...current.startup, ...patch.startup } : current.startup,
+    background: patch.background ? { ...current.background, ...patch.background } : current.background,
     providers: patch.providers ? { ...current.providers, ...patch.providers } : current.providers,
+    ollama: patch.ollama ? { ...current.ollama, ...patch.ollama } : current.ollama,
+    voice: patch.voice ? { ...current.voice, ...patch.voice } : current.voice,
+    decision_engine: patch.decision_engine
+      ? { ...current.decision_engine, ...patch.decision_engine }
+      : current.decision_engine,
   };
   writeWebSettings(next);
   applyAppearancePreferences(next.appearance);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('prism:settings-updated', { detail: next }));
+  }
   return next;
 }
 
@@ -256,7 +393,7 @@ export async function completeOnboarding(skipped: boolean): Promise<AppSettings>
       completed: true,
       completed_at: new Date().toISOString(),
       skipped,
-      current_step: 4,
+      current_step: 5,
     },
   });
 }

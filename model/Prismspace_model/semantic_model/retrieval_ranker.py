@@ -7,10 +7,10 @@ import threading
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer
-
-from ...data.feature_engineering import FeatureEngineer
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover
+    np = None  # type: ignore[assignment]
 
 ARTIFACTS_DIR = Path(__file__).resolve().parent / "artifacts"
 _URL_RE = re.compile(r"https?://[^\s,)>\"']+", re.IGNORECASE)
@@ -151,6 +151,9 @@ class RetrievalRanker:
     """Builds and queries the PrismSpace semantic retrieval index (FAISS + TF-IDF)."""
 
     def fit(self, frame, output: Path, max_samples: int = 20_000) -> dict:
+        from sklearn.feature_extraction.text import TfidfVectorizer
+        from ...data.feature_engineering import FeatureEngineer
+
         texts = FeatureEngineer().texts(frame)
         if len(texts) > max_samples:
             rng = np.random.RandomState(42)

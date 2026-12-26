@@ -6,6 +6,7 @@
 
 import { useEffect, useState } from 'react';
 import Image from 'next/image';
+import { usePathname } from 'next/navigation';
 import { db } from '@/lib/db';
 
 type BackgroundMediaType = 'image' | 'video';
@@ -51,11 +52,26 @@ function getLegacyBackgroundSetting(value: string | null): StoredBackgroundSetti
 }
 
 export function BackgroundManager() {
+  const pathname = usePathname();
+  const isFloatingOverlay = pathname?.startsWith('/prism-assistant') ?? false;
   const [bgType, setBgType] = useState<BackgroundMediaType>('image');
   const [bgUrl, setBgUrl] = useState<string>(DEFAULT_BACKGROUND.path!);
   const [opacity, setOpacity] = useState<number>(100);
 
   useEffect(() => {
+    if (isFloatingOverlay) {
+      document.documentElement.dataset.prismOverlay = 'true';
+      document.body.dataset.prismOverlay = 'true';
+      return () => {
+        delete document.documentElement.dataset.prismOverlay;
+        delete document.body.dataset.prismOverlay;
+      };
+    }
+    return undefined;
+  }, [isFloatingOverlay]);
+
+  useEffect(() => {
+    if (isFloatingOverlay) return;
     let blobUrl: string | null = null;
 
     const loadBackground = async () => {
@@ -127,7 +143,11 @@ export function BackgroundManager() {
         URL.revokeObjectURL(blobUrl);
       }
     };
-  }, []);
+  }, [isFloatingOverlay]);
+
+  if (isFloatingOverlay) {
+    return null;
+  }
 
   return (
     <div className="fixed inset-0 z-0 overflow-hidden pointer-events-none bg-[#090c12]">

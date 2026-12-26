@@ -36,7 +36,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useAutoResizeTextarea } from "@/hooks/use-auto-resize-textarea";
 import { cn } from "@/lib/utils";
-import { BYOK_PROVIDERS, getProviderForModel } from "@/lib/byok-storage";
+import { BYOK_PROVIDERS, OLLAMA_LOCAL_PROVIDER, getProviderForModel } from "@/lib/byok-storage";
 
 // ── Model Provider Icons (Authentic Vector Brand Marks) ─────────────────────
 export const NVIDIA_ICON = (
@@ -98,6 +98,15 @@ export const DEEPSEEK_ICON = (
   </svg>
 );
 
+export const OLLAMA_ICON = (
+  <svg className="size-3.5 flex-none" viewBox="0 0 24 24" fill="none" stroke="#00df81" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <title>Ollama (Local)</title>
+    <rect x="4" y="4" width="16" height="16" rx="3" />
+    <path d="M9 9h6v6H9z" />
+    <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" />
+  </svg>
+);
+
 export const OPENROUTER_ICON = (
   <svg className="size-3.5 flex-none" viewBox="0 0 24 24" fill="#6366F1" fillRule="evenodd">
     <title>OpenRouter</title>
@@ -112,6 +121,8 @@ export interface AIPromptModel {
   badge?: string;
   icon?: React.ReactNode;
   hasCustomKey?: boolean;
+  isLocal?: boolean;
+  requiresApiKey?: boolean;
 }
 
 export interface AIPromptTemplate {
@@ -162,6 +173,7 @@ const DEFAULT_MODELS: AIPromptModel[] = [
 export function getModelIcon(modelId: string, provider?: string): React.ReactNode {
   const p = (provider || "").toLowerCase();
   const id = modelId.toLowerCase();
+  if (p === "ollama" || id.startsWith("ollama/")) return OLLAMA_ICON;
   if (p === "openrouter" || id.startsWith("openrouter/")) return OPENROUTER_ICON;
   if (p === "nvidia" || id.includes("nvidia") || id.includes("nemotron")) return NVIDIA_ICON;
   if (p === "groq" || id.includes("llama") || id.includes("mixtral") || id.includes("gemma")) return GROQ_ICON;
@@ -502,6 +514,7 @@ export function AIPrompt({
                 >
                   {[
                     { id: "all", label: "All", color: "#00df81" },
+                    { id: "ollama", label: "Ollama", color: "#00df81", icon: OLLAMA_ICON },
                     { id: "nvidia", label: "NVIDIA", color: "#76B900", icon: NVIDIA_ICON },
                     { id: "groq", label: "Groq", color: "#F55036", icon: GROQ_ICON },
                     { id: "openai", label: "OpenAI", color: "#10A37F", icon: OPENAI_ICON },
@@ -584,11 +597,14 @@ export function AIPrompt({
                   filteredNormalizedModels.map((m) => {
                     const isSelected = m.id === selectedModelId;
                     const provId = m.provider || getProviderForModel(m.id);
-                    const provConfig = BYOK_PROVIDERS.find((p) => p.id === provId);
+                    const provConfig =
+                      provId === "ollama"
+                        ? OLLAMA_LOCAL_PROVIDER
+                        : BYOK_PROVIDERS.find((p) => p.id === provId);
 
                     return (
                       <DropdownMenuItem
-                        key={m.id}
+                        key={`${provId}:${m.id}`}
                         onClick={() => handleSelectModel(m)}
                         onSelect={() => handleSelectModel(m)}
                         className={cn(
@@ -610,7 +626,14 @@ export function AIPrompt({
                               )}>
                                 {m.name}
                               </span>
-                              {m.hasCustomKey && (
+                              {(m.isLocal || provId === "ollama") ? (
+                                <span
+                                  title="Runs locally via Ollama — no API key required"
+                                  className="inline-flex flex-shrink-0 items-center gap-0.5 rounded border border-emerald-400/35 bg-emerald-400/15 px-1 py-[0.5px] font-mono text-[7.5px] font-bold text-emerald-300 leading-none"
+                                >
+                                  LOCAL
+                                </span>
+                              ) : m.hasCustomKey && (
                                 <span
                                   title="Custom BYOK key configured"
                                   className="inline-flex flex-shrink-0 items-center gap-0.5 rounded border border-[#00df81]/30 bg-[#00df81]/15 px-1 py-[0.5px] font-mono text-[7.5px] font-bold text-[#00df81] leading-none"

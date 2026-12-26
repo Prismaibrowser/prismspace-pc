@@ -11,7 +11,7 @@ python -m pip install -r backend/requirements-desktop-build.txt
 python scripts/package-desktop-backend.py --target linux-x64
 ```
 
-On Windows, use `--target windows-x64`. The script downloads and SHA-256-verifies the pinned Obscura release (`v0.2.9`) into `desktop/obscura/` and writes the Tauri-compatible target-triple binary under `src-tauri/binaries/`. It clears secret environment variables before starting PyInstaller and only includes a non-secret MCP template. It does not include `.env`, SQLite databases, virtual environments, training datasets, or model files.
+On Windows, use `--target windows-x64`. The script downloads and SHA-256-verifies the pinned Obscura release (`v0.2.9`) into `desktop/obscura/`, bundles the `sherpa-onnx` Python runtime for local speech processing, and writes the Tauri-compatible target-triple binary under `src-tauri/binaries/`. It clears secret environment variables before starting PyInstaller and only includes a non-secret MCP template. It does not include `.env`, SQLite databases, virtual environments, training datasets, or large ASR/TTS speech models (users download those explicitly into per-user app data via Settings or Onboarding).
 
 For standalone backend or test runs outside Tauri packaging, stage Obscura first with:
 
