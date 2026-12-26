@@ -26,6 +26,8 @@ const eslintConfig = defineConfig([
     'backend/**',
     '.desktop-build/**',
     '.desktop-python/**',
+    '.typed-decision-venv/**',
+    '.typed-decision-checkpoints/**',
     'desktop/**',
     'src-tauri/**',
   ]),
