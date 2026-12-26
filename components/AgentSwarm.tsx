@@ -16,7 +16,6 @@ import { useState, useEffect, useRef, useCallback, useMemo, type ReactNode } fro
 import { motion, AnimatePresence } from 'motion/react';
 import { BorderBeam } from 'border-beam';
 import { AgentSwarmIcon } from '@/components/tools/ToolIcons';
-import { DesktopDataMigration } from '@/components/DesktopDataMigration';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { prismFetch } from '@/lib/desktop-api';
 import {
@@ -551,7 +550,7 @@ type InspectorTab = 'dag' | 'browser' | 'workspace' | 'logs' | 'checkpoints' | '
 const VIEW_TABS: { id: SwarmView; label: string; icon: typeof Send }[] = [
   { id: 'launch', label: 'Mission', icon: Send },
   { id: 'runs', label: 'Runs', icon: Radio },
-  { id: 'improvements', label: 'Eval & ORPO', icon: Sparkles },
+  { id: 'improvements', label: 'Evaluate', icon: Sparkles },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -2650,7 +2649,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                   {launchRightTab === 'byok' && (
                     <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5">
                       <p className="text-[11px] text-white/45 px-0.5">
-                        Cloud keys stored in OS credential storage. Local Ollama requires no API key.
+                        API keys are saved securely on this device. Local Ollama works without an API key.
                       </p>
 
                       <div className="flex items-center justify-between rounded-lg border border-emerald-400/25 bg-emerald-400/10 px-3 py-2 text-xs">
@@ -3810,7 +3809,6 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
           }`}
           style={{ willChange: 'transform, opacity' }}
         >
-          <DesktopDataMigration />
           {/* Top Row: Primary 5 MCP Servers */}
           <div className="flex-shrink-0">
             <div className="mb-2.5 flex items-center justify-between">
@@ -3866,7 +3864,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
 
                     <div className="mt-2.5 flex items-center justify-between text-[11px] text-white/40 tabular-nums">
                       <span>{server.tools.length} tools</span>
-                      <span>{configured ? (server.isBuiltIn ? 'Active' : 'Ready') : 'Setup'}</span>
+                      {!configured && <span className="text-amber-300/80">Setup</span>}
                     </div>
                   </div>
                 );
@@ -4245,15 +4243,11 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                                   </div>
                                 </div>
                               </div>
-                              <span
-                                className="rounded-full px-1.5 py-0.2 text-[9px] font-mono"
-                                style={{
-                                  background: configured ? 'rgba(0,223,129,0.1)' : 'rgba(255,255,255,0.06)',
-                                  color: configured ? 'var(--prism-primary)' : 'rgba(255,255,255,0.4)',
-                                }}
-                              >
-                                {configured ? 'Ready' : 'Setup'}
-                              </span>
+                              {!configured && (
+                                <span className="font-mono text-[10px] text-white/45">
+                                  Setup
+                                </span>
+                              )}
                             </button>
                           );
                         })}
@@ -4277,15 +4271,15 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           Google Workspace OAuth
                         </span>
                         {isGoogleConnected && (
-                          <span className="text-[10px] font-mono text-[#00df81] bg-[#00df81]/10 px-2 py-0.5 rounded-full">
+                          <span className="text-[11px] font-mono text-[#00df81]">
                             Connected
                           </span>
                         )}
                       </div>
                       <p className="text-[11px] text-slate-400 mb-2.5 leading-relaxed">
                         {isGoogleConnected
-                          ? `Signed in${gmailEmail ? ` as ${gmailEmail}` : ''}. Shared access is active for Gmail, Drive, Docs, Sheets & Calendar.`
-                          : 'One sign-in grants shared access to Gmail, Drive, Docs, Sheets & Calendar.'}
+                          ? `Signed in${gmailEmail ? ` as ${gmailEmail}` : ''} for Gmail, Drive, Docs, Sheets & Calendar.`
+                          : 'Sign in once for Gmail, Drive, Docs, Sheets & Calendar.'}
                       </p>
                       <div className="flex items-center gap-2">
                         <button
@@ -4343,15 +4337,15 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           GitHub OAuth
                         </span>
                         {isGithubConnected && (
-                          <span className="text-[10px] font-mono text-[#00df81] bg-[#00df81]/10 px-2 py-0.5 rounded-full">
+                          <span className="text-[11px] font-mono text-[#00df81]">
                             Connected
                           </span>
                         )}
                       </div>
                       <p className="text-[11px] text-slate-400 mb-2.5 leading-relaxed">
                         {isGithubConnected
-                          ? `Signed in${githubLogin ? ` as @${githubLogin}` : ''}. Access is active for repositories, issues & code search.`
-                          : 'Sign in with your GitHub account — no personal access token required.'}
+                          ? `Signed in${githubLogin ? ` as @${githubLogin}` : ''}.`
+                          : 'Sign in with GitHub without creating a personal token.'}
                       </p>
                       <div className="flex items-center gap-2">
                         <button

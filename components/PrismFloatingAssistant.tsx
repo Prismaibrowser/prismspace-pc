@@ -12,15 +12,12 @@ import {
   ArrowUpRight,
   ChevronDown,
   ChevronUp,
-  Cpu,
   Mic,
   MicOff,
   Send,
   Settings,
-  ShieldCheck,
   Sparkles,
   Square,
-  Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
@@ -685,9 +682,7 @@ export function PrismFloatingAssistant({
       teardownCapture();
       const mapped = mapMicrophoneError(err);
       setPhaseSync(mapped.code === 'permission_denied' ? 'permission_denied' : 'error');
-      setErrorMessage(
-        `${mapped.message} You can type below or open Voice Settings.`,
-      );
+      setErrorMessage(mapped.message);
     }
   }, [
     clearTimers,
@@ -874,7 +869,6 @@ export function PrismFloatingAssistant({
     return null;
   }
 
-  const isOllama = modelMeta.provider.toLowerCase() === 'ollama';
   const isLongAnswer = answerText.length > LONG_ANSWER_CHAR_LIMIT;
   const displayedAnswer =
     isLongAnswer && !answerExpanded
@@ -883,24 +877,20 @@ export function PrismFloatingAssistant({
   const isBusy =
     phase === 'transcribing' || phase === 'processing' || phase === 'agent_working';
 
-  const statusLabel =
+  const activeStatusLabel =
     phase === 'wake_detected'
       ? 'Prism activated…'
       : phase === 'listening'
       ? 'Listening…'
       : phase === 'transcribing'
-      ? 'Transcribing locally…'
+      ? 'Transcribing…'
       : phase === 'processing'
       ? 'Thinking…'
       : phase === 'agent_working'
       ? 'Opening Agent Swarm…'
       : phase === 'speaking'
       ? 'Speaking…'
-      : phase === 'permission_denied'
-      ? 'Microphone blocked'
-      : phase === 'error'
-      ? 'Attention needed'
-      : 'Ready';
+      : null;
 
   const handleOpenConversationInPrismSpace = () => {
     void suppressWakeWordListener(false).catch(() => undefined);
@@ -948,21 +938,21 @@ export function PrismFloatingAssistant({
               <Sparkles className="size-3.5 text-[#00df81]" />
               Prism
             </span>
-            <span
-              className={cn(
-                'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px]',
-                phase === 'listening'
-                  ? 'border-[#00df81]/45 bg-[#00df81]/15 text-[#00df81]'
-                  : phase === 'error' || phase === 'permission_denied'
-                  ? 'border-rose-400/40 bg-rose-500/15 text-rose-200'
-                  : 'border-white/10 bg-white/[0.05] text-slate-300',
-              )}
-            >
-              {phase === 'listening' && (
-                <span className="size-1.5 animate-pulse rounded-full bg-[#00df81]" />
-              )}
-              {statusLabel}
-            </span>
+            {activeStatusLabel && (
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px]',
+                  phase === 'listening'
+                    ? 'border-[#00df81]/45 bg-[#00df81]/15 text-[#00df81]'
+                    : 'border-white/10 bg-white/[0.05] text-slate-300',
+                )}
+              >
+                {phase === 'listening' && (
+                  <span className="size-1.5 animate-pulse rounded-full bg-[#00df81]" />
+                )}
+                {activeStatusLabel}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-1">
@@ -1010,7 +1000,7 @@ export function PrismFloatingAssistant({
                 void startListening();
               }
             }}
-            ariaLabel={`Prism assistant orb (${statusLabel})`}
+            ariaLabel={`Prism assistant orb${activeStatusLabel ? ` (${activeStatusLabel})` : ''}`}
           />
 
           {transcript && (
@@ -1200,26 +1190,6 @@ export function PrismFloatingAssistant({
               </button>
             )}
           </form>
-
-          {/* Subtle Privacy & Model Strip */}
-          <div className="flex items-center justify-between px-1 text-[10.5px] text-slate-400">
-            <span className="inline-flex items-center gap-1 truncate">
-              {isOllama ? (
-                <Cpu className="size-3 text-[#00df81] shrink-0" />
-              ) : (
-                <ShieldCheck className="size-3 text-amber-300 shrink-0" />
-              )}
-              <span className="truncate">
-                {isOllama
-                  ? `Local · Ollama (${modelMeta.model})`
-                  : `${modelMeta.provider}/${modelMeta.model}`}
-              </span>
-            </span>
-            <span className="inline-flex items-center gap-1 shrink-0 text-slate-500">
-              <Volume2 className="size-3" />
-              Turn-based local voice
-            </span>
-          </div>
         </div>
       </div>
     </div>

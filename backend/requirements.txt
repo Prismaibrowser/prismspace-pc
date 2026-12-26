@@ -21,4 +21,4 @@ xgboost>=2.0.0          # Curated ModelRouter classifier
 langgraph>=1.0.0        # Stateful multi-agent graph & time-travel orchestration
 langgraph-checkpoint-sqlite>=3.0.0  # Persistent SQLite checkpoints for resume/replay
 aiosqlite>=0.20.0       # Async SQLite driver for LangGraph checkpointer
-sherpa-onnx>=1.10.0     # Local offline/streaming speech recognition (ASR) and synthesis (TTS)
+sherpa-onnx>=1.12.0,<2.0.0  # Local offline/streaming speech recognition (ASR) and synthesis (TTS); 2.x drops built-in espeak-ng phonemization for Piper VITS

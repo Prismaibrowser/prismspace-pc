@@ -278,7 +278,7 @@ export function ByokModal({ isOpen, onClose, defaultProvider, initialProvider }:
               <span>
                 {keyringWarning
                   ? keyringWarning
-                  : 'API keys are stored in OS credential storage and never kept in plaintext in browser storage or SQLite.'}
+                  : 'API keys are encrypted and stored securely on this device.'}
               </span>
             </div>
 
