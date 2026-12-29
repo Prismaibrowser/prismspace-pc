@@ -4,8 +4,7 @@
  */
 'use client';
 
-import { useState, useEffect, useRef, useMemo } from 'react';
-import dynamic from 'next/dynamic';
+import { Component, useState, useEffect, useRef, useMemo, type ReactNode } from 'react';
 import Image from 'next/image';
 import { motion, AnimatePresence } from 'motion/react';
 import {
@@ -17,6 +16,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Globe,
   KeyRound,
   Loader2,
   Mic,
@@ -44,11 +44,7 @@ import { AvatarPicker } from './AvatarPicker';
 import { AppleSwitch } from '@/components/unlumen-ui/apple-switch';
 import ExposureSlider from '@/components/ui/smoothui/exposure-slider';
 import { db } from '@/lib/db';
-import {
-  generateLanyardTexture,
-  generateLanyardTextureAsync,
-  generateLanyardBackTexture,
-} from '@/lib/generateLanyardTexture';
+import ProfileCard from '@/components/ProfileCard';
 import {
   BYOK_PROVIDERS,
   getConfiguredProvidersSnapshot,
@@ -65,6 +61,7 @@ import {
   applyAppearancePreferences,
   checkForAppUpdate,
   downloadAppUpdate,
+  formatReleaseDate,
   getAppMeta,
   getAppSettings,
   getStartupState,
@@ -78,23 +75,40 @@ import {
   type UpdateCheckResult,
   type UpdateProgressEvent,
 } from '@/lib/desktop-settings';
+import { ReleaseNotesView } from './ReleaseNotesView';
 import { getTodoStats } from '@/lib/indexeddb/todo-db';
 import { OllamaSettingsPanel, VoiceSettingsPanel } from '@/components/LocalAiPanels';
 import { DecisionEngineSettingsPanel } from '@/components/DecisionEnginePanel';
+import { SearchSettingsPanel } from '@/components/SearchSettingsPanel';
 
-const Lanyard = dynamic(() => import('@/components/Lanyard'), {
-  ssr: false,
-  loading: () => (
-    <div className="flex h-full min-h-[480px] w-full flex-col items-center justify-center gap-3 rounded-xl bg-[#070a0f]">
-      <div className="h-5 w-5 animate-spin rounded-full border-2 border-white/15 border-t-[#00df81]" />
-      <span className="text-xs text-slate-400">Loading 3D badge…</span>
-    </div>
-  ),
-});
+class ProfileCardErrorBoundary extends Component<
+  { children: ReactNode; fallbackName: string },
+  { hasError: boolean }
+> {
+  constructor(props: { children: ReactNode; fallbackName: string }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex h-full min-h-[360px] w-full flex-col items-center justify-center gap-2 rounded-xl border border-white/[0.08] bg-[#090d14] p-6 text-center">
+          <div className="text-sm font-semibold text-white">{this.props.fallbackName}</div>
+          <div className="text-xs text-slate-400">Profile badge preview unavailable</div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 type SettingsSection =
   | 'general'
   | 'appearance'
+  | 'search'
   | 'providers'
   | 'ollama'
   | 'voice'
@@ -170,6 +184,7 @@ const navItems: {
 }[] = [
   { id: 'general', label: 'General', description: 'Startup, updates, greetings, and local storage', icon: SlidersHorizontal },
   { id: 'appearance', label: 'Appearance', description: 'Theme, accent color, wallpaper, and opacity', icon: Palette },
+  { id: 'search', label: 'Search Engine', description: 'Obscura default search engine, region, and fallback', icon: Globe },
   { id: 'providers', label: 'Cloud AI (BYOK)', description: 'Connect your AI provider API keys securely', icon: KeyRound },
   { id: 'ollama', label: 'Local AI (Ollama)', description: 'Connect local models downloaded via Ollama', icon: Cpu },
   { id: 'voice', label: 'Voice & Prism', description: 'Prism wake word, floating overlay, and local voice', icon: Mic },
@@ -224,6 +239,15 @@ export function SettingsModal({
       setActiveSection(initialSection);
     }
   }, [initialSection]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const isUpdates = activeSection === 'updates';
+    window.dispatchEvent(new CustomEvent('prism:settings-updates-visible', { detail: isUpdates }));
+    return () => {
+      window.dispatchEvent(new CustomEvent('prism:settings-updates-visible', { detail: false }));
+    };
+  }, [activeSection]);
   const [clockFormat, setClockFormat] = useState<'12' | '24'>('24');
   const [clockStyle, setClockStyle] = useState<ClockStyle>('default');
   const [clockColor, setClockColor] = useState('#ffffff');
@@ -331,45 +355,6 @@ export function SettingsModal({
 
   const resolvedCardAvatar = cardAvatarUrl || avatar || 'modern:zenith';
   const resolvedCardHandle = cardHandle || username.toLowerCase().replace(/\s+/g, '');
-
-  const lanyardFrontSync = useMemo(() => {
-    if (activeSection !== 'profile' || typeof window === 'undefined') return '';
-    return generateLanyardTexture({
-      name: username,
-      title: cardTitle,
-      tagline: cardTagline,
-      tags: cardTags,
-      handle: resolvedCardHandle,
-      avatar: resolvedCardAvatar,
-    });
-  }, [activeSection, username, cardTitle, cardTagline, cardTags, resolvedCardHandle, resolvedCardAvatar]);
-
-  const [lanyardFrontAsync, setLanyardFrontAsync] = useState('');
-
-  useEffect(() => {
-    if (activeSection !== 'profile' || typeof window === 'undefined') return;
-    let cancelled = false;
-    generateLanyardTextureAsync({
-      name: username,
-      title: cardTitle,
-      tagline: cardTagline,
-      tags: cardTags,
-      handle: resolvedCardHandle,
-      avatar: resolvedCardAvatar,
-    }).then((dataUrl) => {
-      if (!cancelled && dataUrl) setLanyardFrontAsync(dataUrl);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeSection, username, cardTitle, cardTagline, cardTags, resolvedCardHandle, resolvedCardAvatar]);
-
-  const lanyardFrontImage = lanyardFrontAsync || lanyardFrontSync;
-
-  const lanyardBackImage = useMemo(() => {
-    if (activeSection !== 'profile' || typeof window === 'undefined') return '';
-    return generateLanyardBackTexture(resolvedCardHandle);
-  }, [activeSection, resolvedCardHandle]);
 
   const contentRef = useRef<HTMLDivElement>(null);
 
@@ -1689,6 +1674,23 @@ export function SettingsModal({
                   </div>
                 )}
 
+                {/* ═══════ SEARCH ENGINE (OBSCURA) ═══════ */}
+                {activeSection === 'search' && (
+                  <div className="max-w-[680px]">
+                    {appSettings ? (
+                      <SearchSettingsPanel
+                        settings={appSettings}
+                        onSettingsUpdated={setAppSettings}
+                      />
+                    ) : (
+                      <div className="flex items-center gap-2 text-xs text-slate-400">
+                        <Loader2 className="size-4 animate-spin" />
+                        Loading search settings…
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* ═══════ AI PROVIDERS (CLOUD BYOK) ═══════ */}
                 {activeSection === 'providers' && (
                   <div className="max-w-[680px] space-y-5">
@@ -1977,9 +1979,10 @@ export function SettingsModal({
                               PrismSpace {updateCheck.version} Available
                             </div>
                             <div className="mt-0.5 text-xs text-slate-400">
-                              {updateCheck.date
-                                ? `Published ${new Date(updateCheck.date).toLocaleDateString()}`
-                                : 'Signed GitHub Release'}
+                              {(() => {
+                                const published = formatReleaseDate(updateCheck.date);
+                                return published ? `Published ${published}` : 'Signed GitHub Release';
+                              })()}
                               {updateCheck.target ? ` · Target ${updateCheck.target}` : ''}
                             </div>
                           </div>
@@ -1993,8 +1996,11 @@ export function SettingsModal({
                           </button>
                         </div>
 
-                        <div className="max-h-48 overflow-y-auto rounded-lg border border-white/[0.07] bg-black/35 p-3 text-xs leading-relaxed text-slate-300 whitespace-pre-wrap">
-                          {updateCheck.body?.trim() || 'No release notes provided.'}
+                        <div className="max-h-52 overflow-y-auto rounded-lg bg-black/30 p-3.5">
+                          <ReleaseNotesView
+                            notes={updateCheck.body}
+                            emptyText="No release notes provided."
+                          />
                         </div>
 
                         {(downloadingUpdate || updateProgress?.phase === 'downloading' || updateProgress?.phase === 'verifying' || updateProgress?.phase === 'installing') && (
@@ -2370,20 +2376,28 @@ export function SettingsModal({
                       </section>
                     </div>
 
-                    {/* Right Column: Live 3D Lanyard Preview */}
+                    {/* Right Column: Live Interactive ID Badge Preview */}
                     <div className="flex flex-col lg:sticky lg:top-0">
                       <div className="mb-2 flex items-center justify-between text-xs text-slate-400">
-                        <span>3D ID Badge</span>
+                        <span>ID Badge Preview</span>
                       </div>
-                      <div className="relative h-[520px] w-full overflow-hidden rounded-xl border border-white/[0.08] bg-[#070a0f]">
-                        <Lanyard
-                          frontImage={lanyardFrontImage}
-                          backImage={lanyardBackImage}
-                          transparent={true}
-                          position={[0, -1.25, 15.5]}
-                          cardScale={2.75}
-                          lanyardWidth={1.3}
-                        />
+                      <div className="flex min-h-[420px] w-full items-center justify-center rounded-xl border border-white/[0.08] bg-[#070a0f] p-4">
+                        <ProfileCardErrorBoundary fallbackName={username || 'User'}>
+                          <ProfileCard
+                            avatarUrl={resolvedCardAvatar}
+                            name={username}
+                            title={cardTitle}
+                            tagline={cardTagline}
+                            handle={resolvedCardHandle}
+                            skills={cardTags}
+                            links={[]}
+                            stats={[
+                              { label: 'Tasks Done', value: workspaceStats.todosDone },
+                              { label: 'Notes', value: workspaceStats.notes },
+                              { label: 'Bookmarks', value: workspaceStats.bookmarks },
+                            ]}
+                          />
+                        </ProfileCardErrorBoundary>
                       </div>
                     </div>
                   </div>

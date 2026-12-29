@@ -20,12 +20,14 @@ import {
 import {
   dismissUpdateVersion,
   downloadAppUpdate,
+  formatReleaseDate,
   getAppSettings,
   installDownloadedUpdate,
   openExternalUrl,
   type UpdateCheckResult,
   type UpdateProgressEvent,
 } from '@/lib/desktop-settings';
+import { ReleaseNotesView } from './ReleaseNotesView';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -37,11 +39,23 @@ export function UpdateManagerUI() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [progress, setProgress] = useState<UpdateProgressEvent | null>(null);
   const [visible, setVisible] = useState(false);
+  const [settingsUpdatesOpen, setSettingsUpdatesOpen] = useState(false);
   const [showNotes, setShowNotes] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeWorkflowsWarning, setActiveWorkflowsWarning] = useState<string | null>(null);
+
+  useEffect(() => {
+    const onSettingsUpdatesVisible = (evt: Event) => {
+      const open = Boolean((evt as CustomEvent<boolean>).detail);
+      setSettingsUpdatesOpen(open);
+    };
+    window.addEventListener('prism:settings-updates-visible', onSettingsUpdatesVisible);
+    return () => {
+      window.removeEventListener('prism:settings-updates-visible', onSettingsUpdatesVisible);
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTauri()) return;
@@ -69,6 +83,10 @@ export function UpdateManagerUI() {
           if (event.payload.phase === 'ready') {
             setDownloading(false);
             setUpdateInfo((prev) => (prev ? { ...prev, downloaded: true } : prev));
+          } else if (event.payload.phase === 'downloading' || event.payload.phase === 'verifying') {
+            setDownloading(true);
+          } else if (event.payload.phase === 'installing') {
+            setInstalling(true);
           }
         },
       );
@@ -81,7 +99,7 @@ export function UpdateManagerUI() {
     };
   }, []);
 
-  if (!visible || !updateInfo?.available || !updateInfo.version) return null;
+  if (!visible || settingsUpdatesOpen || !updateInfo?.available || !updateInfo.version) return null;
 
   const handleDownload = async () => {
     setError(null);
@@ -108,7 +126,7 @@ export function UpdateManagerUI() {
         const parts = msg.split(':');
         setActiveWorkflowsWarning(
           parts.slice(2).join(':') ||
-            'Active AI workflows are currently running. Confirm to stop them and install.',
+            'Active workflows are running. Confirm to stop them and install.',
         );
       } else {
         setError(msg);
@@ -125,40 +143,40 @@ export function UpdateManagerUI() {
   };
 
   const isDownloaded = Boolean(updateInfo.downloaded || progress?.phase === 'ready');
+  const isActivelyDownloading =
+    downloading || progress?.phase === 'downloading' || progress?.phase === 'verifying';
+  const formattedDate = formatReleaseDate(updateInfo.date);
 
   return (
     <AnimatePresence>
       <motion.aside
-        initial={{ opacity: 0, y: 18, scale: 0.96 }}
+        initial={{ opacity: 0, y: 14, scale: 0.98 }}
         animate={{ opacity: 1, y: 0, scale: 1 }}
-        exit={{ opacity: 0, y: 12, scale: 0.96 }}
-        transition={{ type: 'spring', stiffness: 360, damping: 28 }}
+        exit={{ opacity: 0, y: 10, scale: 0.98 }}
+        transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
         aria-live="polite"
-        className="fixed bottom-5 right-5 z-[1150] w-[min(92vw,390px)] rounded-2xl border border-white/[0.12] bg-[#0b0f17]/95 p-4 text-slate-100 shadow-[0_24px_70px_rgba(0,0,0,0.85)] backdrop-blur-xl"
+        className="fixed bottom-5 right-5 z-[1150] w-[min(92vw,392px)] rounded-2xl border border-white/[0.1] bg-[#10141d]/95 p-4 text-slate-100 shadow-[0_24px_64px_rgba(0,0,0,0.75)] backdrop-blur-xl"
       >
         <div className="flex items-start justify-between gap-3">
-          <div className="flex items-start gap-2.5">
-            <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-[#00df81]/30 bg-[#00df81]/10 text-[#00df81]">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-white/[0.05] text-[#00df81]">
               {isDownloaded ? (
                 <CheckCircle2 className="size-4" />
               ) : (
                 <Download className="size-4" />
               )}
             </div>
-            <div>
-              <h3 className="text-sm font-semibold text-white">
-                {isDownloaded ? 'Update downloaded successfully' : 'PrismSpace Update Available'}
-              </h3>
-              <p className="mt-0.5 text-xs text-slate-300">
+            <div className="min-w-0">
+              <h3 className="text-[13.5px] font-semibold tracking-[-0.01em] text-white leading-snug">
                 {isDownloaded
-                  ? `Version ${updateInfo.version} is verified and ready to install.`
-                  : `Version ${updateInfo.version} is available (currently using ${updateInfo.currentVersion}).`}
+                  ? `PrismSpace ${updateInfo.version} ready to install`
+                  : `PrismSpace ${updateInfo.version} available`}
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-400">
+                {isDownloaded
+                  ? 'Verified and ready for restart.'
+                  : `Currently on ${updateInfo.currentVersion}${formattedDate ? ` · ${formattedDate}` : ''}`}
               </p>
-              {updateInfo.date && (
-                <p className="mt-0.5 font-mono text-[10.5px] text-slate-500">
-                  Published {new Date(updateInfo.date).toLocaleDateString()}
-                </p>
-              )}
             </div>
           </div>
 
@@ -166,7 +184,7 @@ export function UpdateManagerUI() {
             type="button"
             onClick={() => setVisible(false)}
             aria-label="Hide update notification"
-            className="rounded-lg p-1 text-slate-400 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+            className="flex size-7 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-white/[0.07] hover:text-white cursor-pointer"
           >
             <X className="size-3.5" />
           </button>
@@ -174,21 +192,21 @@ export function UpdateManagerUI() {
 
         {/* Release Notes Preview */}
         {showNotes && (
-          <div className="mt-3 max-h-36 overflow-y-auto rounded-lg border border-white/[0.07] bg-black/35 p-2.5 text-xs leading-relaxed text-slate-300 whitespace-pre-wrap">
-            {updateInfo.body?.trim() || 'No release notes provided for this release.'}
+          <div className="mt-3 max-h-40 overflow-y-auto rounded-xl bg-black/30 p-3">
+            <ReleaseNotesView notes={updateInfo.body} />
           </div>
         )}
 
         {/* Download / Verification Progress */}
-        {(downloading || progress?.phase === 'downloading' || progress?.phase === 'verifying') && (
+        {isActivelyDownloading && (
           <div className="mt-3 space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] text-slate-300">
+            <div className="flex items-center justify-between text-xs text-slate-300">
               <span>
                 {progress?.phase === 'verifying'
                   ? 'Verifying signature…'
-                  : 'Downloading signed update…'}
+                  : 'Downloading update…'}
               </span>
-              <span className="font-mono tabular-nums">
+              <span className="font-mono text-[11px] text-slate-400 tabular-nums">
                 {progress?.percent != null
                   ? `${progress.percent}%`
                   : formatBytes(progress?.downloadedBytes || 0)}
@@ -205,7 +223,7 @@ export function UpdateManagerUI() {
 
         {/* Active Workflows Warning */}
         {activeWorkflowsWarning && (
-          <div className="mt-3 space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-200">
+          <div className="mt-3 space-y-2 rounded-xl border border-amber-500/25 bg-amber-500/10 p-3 text-xs text-amber-200">
             <div className="flex items-start gap-2">
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
               <span>{activeWorkflowsWarning}</span>
@@ -214,14 +232,14 @@ export function UpdateManagerUI() {
               <button
                 type="button"
                 onClick={() => setActiveWorkflowsWarning(null)}
-                className="rounded-md bg-white/[0.08] px-2.5 py-1 text-[11px] text-white hover:bg-white/[0.14] cursor-pointer"
+                className="rounded-lg bg-white/[0.08] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-white/[0.14] cursor-pointer"
               >
                 Keep running
               </button>
               <button
                 type="button"
                 onClick={() => void handleInstall(true)}
-                className="rounded-md bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-black hover:opacity-90 cursor-pointer"
+                className="rounded-lg bg-amber-400 px-2.5 py-1 text-[11.5px] font-semibold text-black hover:opacity-90 cursor-pointer"
               >
                 Stop &amp; Install
               </button>
@@ -231,13 +249,13 @@ export function UpdateManagerUI() {
 
         {/* Error & Retry / Manual fallback */}
         {error && (
-          <div className="mt-3 space-y-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-xs text-rose-200">
+          <div className="mt-3 space-y-2 rounded-xl border border-rose-500/25 bg-rose-500/10 p-3 text-xs text-rose-200">
             <p>{error}</p>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-3">
               <button
                 type="button"
                 onClick={() => void handleDownload()}
-                className="inline-flex items-center gap-1 rounded-md bg-white/[0.1] px-2.5 py-1 text-[11px] text-white hover:bg-white/[0.16] cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-lg bg-white/[0.1] px-2.5 py-1 text-[11.5px] font-medium text-white hover:bg-white/[0.16] cursor-pointer"
               >
                 <RefreshCw className="size-3" />
                 Retry
@@ -245,7 +263,7 @@ export function UpdateManagerUI() {
               <button
                 type="button"
                 onClick={() => void openExternalUrl(updateInfo.releaseUrl)}
-                className="inline-flex items-center gap-1 text-[11px] text-[#00df81] hover:underline cursor-pointer"
+                className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[#00df81] hover:underline cursor-pointer"
               >
                 Download manually
                 <ExternalLink className="size-3" />
@@ -255,31 +273,31 @@ export function UpdateManagerUI() {
         )}
 
         {/* Primary Actions */}
-        <div className="mt-3.5 flex flex-wrap items-center gap-2">
+        <div className="mt-3.5 flex items-center gap-2">
           {!isDownloaded ? (
             <>
               <button
                 type="button"
-                disabled={downloading}
+                disabled={isActivelyDownloading}
                 onClick={() => void handleDownload()}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#00df81] px-3 py-1.5 text-xs font-semibold text-[#06190e] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                className="inline-flex h-8 items-center justify-center gap-1.5 rounded-lg bg-[#00df81] px-3 text-xs font-semibold whitespace-nowrap text-[#05180d] transition-colors hover:bg-[#19e891] cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed"
               >
-                <Download className="size-3.5" />
-                {downloading ? 'Downloading…' : 'Download Update'}
+                <Download className="size-3.5 shrink-0" />
+                <span>{isActivelyDownloading ? 'Downloading…' : 'Download'}</span>
               </button>
               <button
                 type="button"
                 onClick={() => setShowNotes((v) => !v)}
-                className="rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/[0.08] cursor-pointer"
+                className="inline-flex h-8 items-center rounded-lg bg-white/[0.06] px-2.5 text-xs font-medium whitespace-nowrap text-slate-200 transition-colors hover:bg-white/[0.1] cursor-pointer"
               >
                 {showNotes ? 'Hide Notes' : 'Release Notes'}
               </button>
               <button
                 type="button"
                 onClick={() => void handleDismiss()}
-                className="rounded-lg px-2.5 py-1.5 text-xs text-slate-400 hover:text-white cursor-pointer"
+                className="ml-auto inline-flex h-8 items-center rounded-lg px-2 text-xs font-medium whitespace-nowrap text-slate-400 transition-colors hover:text-white cursor-pointer"
               >
-                Remind Me Later
+                Later
               </button>
             </>
           ) : (
@@ -288,16 +306,16 @@ export function UpdateManagerUI() {
                 type="button"
                 disabled={installing}
                 onClick={() => void handleInstall(false)}
-                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#00df81] px-3 py-1.5 text-xs font-semibold text-[#06190e] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                className="inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#00df81] px-3 text-xs font-semibold whitespace-nowrap text-[#05180d] transition-colors hover:bg-[#19e891] cursor-pointer disabled:opacity-55"
               >
-                <RotateCcw className="size-3.5" />
-                {installing ? 'Installing…' : 'Restart and Install'}
+                <RotateCcw className="size-3.5 shrink-0" />
+                <span>{installing ? 'Installing…' : 'Restart & Install'}</span>
               </button>
               <button
                 type="button"
                 disabled={installing}
                 onClick={() => setVisible(false)}
-                className="rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 py-1.5 text-xs text-slate-200 hover:bg-white/[0.08] cursor-pointer"
+                className="inline-flex h-8 items-center rounded-lg bg-white/[0.06] px-3 text-xs font-medium whitespace-nowrap text-slate-200 transition-colors hover:bg-white/[0.1] cursor-pointer"
               >
                 Later
               </button>

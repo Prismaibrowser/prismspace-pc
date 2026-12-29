@@ -4,6 +4,7 @@
  */
 import React, { useEffect, useRef, useCallback, useMemo } from 'react';
 import Image from 'next/image';
+import { ModernUserIcon } from '@/components/ui/ModernUserIcon';
 import './ProfileCard.css';
 
 const DEFAULT_INNER_GRADIENT = 'radial-gradient(circle at 50% 8%, rgba(0, 223, 129, 0.12) 0%, rgba(11, 16, 24, 0.94) 65%)';
@@ -38,15 +39,15 @@ const ProfileCardComponent = ({
   avatarUrl = '',
   iconUrl = '',
   grainUrl = '',
-  innerGradient,
+  innerGradient = undefined,
   behindGlowEnabled = true,
-  behindGlowColor,
-  behindGlowSize,
+  behindGlowColor = undefined,
+  behindGlowSize = undefined,
   className = '',
   enableTilt = true,
   enableMobileTilt = false,
   mobileTiltSensitivity = 5,
-  miniAvatarUrl,
+  miniAvatarUrl = undefined,
   name = 'Nobin',
   title = 'PrismSpace User',
   tagline = 'You code it. Now orchestrate.',
@@ -408,7 +409,16 @@ const ProfileCardComponent = ({
                 }}
               >
                 <div className="pc-avatar-inner">
-                  {avatarUrl && avatarUrl !== '🔥' ? (
+                  {avatarUrl && avatarUrl.startsWith('modern:') ? (
+                    <ModernUserIcon
+                      variant={avatarUrl.replace('modern:', '')}
+                      className="h-full w-full"
+                    />
+                  ) : avatarUrl &&
+                    (avatarUrl.startsWith('data:') ||
+                      avatarUrl.startsWith('/') ||
+                      avatarUrl.startsWith('http://') ||
+                      avatarUrl.startsWith('https://')) ? (
                     <Image
                       className="pc-avatar-img"
                       src={avatarUrl}
@@ -423,7 +433,7 @@ const ProfileCardComponent = ({
                       }}
                     />
                   ) : (
-                    <span className="pc-avatar-emoji">🔥</span>
+                    <span className="pc-avatar-emoji">{avatarUrl || '🔥'}</span>
                   )}
                 </div>
               </div>

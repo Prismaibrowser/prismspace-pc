@@ -667,8 +667,8 @@ def build_swarm_graph(
                 role_title="Navigator",
                 role_instructions=(
                     "You share a SINGLE browser tab (`shared-tab`) with your peer agents. "
-                    "Perform your assigned initial step first (e.g. `browser_navigate` to the target URL or "
-                    "`https://www.bing.com/search?q=<query>` for web searches — use ONLY Bing search, never Google or DuckDuckGo — `browser_type`, or `browser_click`) "
+                    "For web searches without an explicit URL, prefer `search_web(query)` (Google default with automatic fallback) "
+                    "or `browser_navigate` to the target URL (`https://www.google.com/search?q=<query>`), `browser_type`, or `browser_click` "
                     "so the shared page is left in the right state for Agent-B."
                 ),
                 worker_objective=(
@@ -809,15 +809,15 @@ def build_swarm_graph(
                         if coding_mode
                         else (
                             "You own Browser Tab 1 (`Agent-A`). Conduct an INDEPENDENT search specifically for your assigned side/angle only. "
-                            "Use `browser_navigate` (e.g. target URL or `https://www.bing.com/search?q=<specific query for your side>` — use ONLY Bing search, never Google or DuckDuckGo), `browser_click`, "
-                            "`browser_extract`, or `browser_screenshot` to gather primary evidence with citations. Do NOT duplicate Agent-B's side. "
-                            "If a site returns `[BLOCKED_BY_CAPTCHA]`, skip it immediately and pick another accessible result (e.g., official spec pages, Wikipedia, or Bing snippets)."
+                            "Use `search_web(query, engine?)` for structured Google/multi-engine SERPs, then `browser_navigate` / `extract_page(url)` / "
+                            "`browser_extract` to gather primary evidence with citations. Do NOT duplicate Agent-B's side. "
+                            "If a site returns `[BLOCKED_BY_CAPTCHA]`, skip it immediately and pick another accessible result (e.g., official spec pages, Wikipedia, or alternative engine results)."
                             if comp_mode
                             else (
                                 "You own Browser Tab 1 (`Agent-A`). Work independently in your own isolated browser tab. "
                                 "If your subtask involves a URL, website, or web search/research (even without an explicit URL), "
-                                "use `browser_navigate` (e.g. target URL or `https://www.bing.com/search?q=<query>` — use ONLY Bing search, never Google or DuckDuckGo), `browser_click`, "
-                                "`browser_extract`, or `browser_screenshot` to inspect real web results. "
+                                "use `search_web(query)` (Google default) or `browser_navigate` (`https://www.google.com/search?q=<query>` or target URL), "
+                                "`browser_click`, `browser_extract`, or `extract_page(url)` to inspect real web results. "
                                 "Otherwise use the relevant MCP/workspace tools."
                             )
                         )
@@ -867,9 +867,9 @@ def build_swarm_graph(
                         if coding_mode
                         else (
                             "You own Browser Tab 2 (`Agent-B`). Search your assigned side/angle SEPARATELY from Agent-A using your own independent queries "
-                            "(`https://www.bing.com/search?q=<distinct query for your side/angle>` — use ONLY Bing search, `browser_extract`, `browser_scroll`) and MCP tools. "
+                            "via `search_web(query, engine?)` or `browser_navigate` (`https://www.google.com/search?q=<query>`), `browser_extract`, and `extract_page(url)`. "
                             "Do NOT continue or repeat Agent-A's search path. "
-                            "If a site returns `[BLOCKED_BY_CAPTCHA]`, skip it immediately and pick another accessible result (e.g., official spec pages, Wikipedia, or Bing snippets)."
+                            "If a site returns `[BLOCKED_BY_CAPTCHA]`, skip it immediately and pick another accessible result (e.g., official spec pages, Wikipedia, or alternative engine results)."
                             if comp_mode
                             else (
                                 "You own Browser Tab 2 (`Agent-B`). Work concurrently in your own isolated browser tab. "
@@ -921,7 +921,7 @@ def build_swarm_graph(
                         + (
                             "handle complex distributed helper modules or edge-case tests inside the isolated Code Workspace via `workspace_write_file` / `workspace_run` without overwriting Agent-B's main entry files."
                             if coding_mode
-                            else "when the task is complex for Agent-A and Agent-B, execute your distributed overflow search/research subtask in Browser Tab 3 (ONLY Bing search `https://www.bing.com/search?q=<query>`, `browser_extract`)."
+                            else "when the task is complex for Agent-A and Agent-B, execute your distributed overflow search/research subtask via `search_web` or Browser Tab 3 (`https://www.google.com/search?q=<query>`, `browser_extract`)."
                         )
                     ),
                     worker_objective=(

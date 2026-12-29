@@ -178,7 +178,13 @@ _CODING_RE = re.compile(
     re.IGNORECASE,
 )
 _TOOL_RE = re.compile(
-    r"\b(browser|navigate|click|scrape|crawl|screenshot|extract|gmail|email|gdrive|google\s*drive|gdocs|gsheets|calendar|github|sqlite|terminal|shell|command|read_file|write_file|search_files|mcp)\b",
+    r"\b(browser|navigate|click|scrape|crawl|screenshot|extract|gmail|email|gdrive|google\s*drive|gdocs|gsheets|calendar|github|sqlite|terminal|shell|command|read_file|write_file|search_files|mcp|"
+    r"play\s+(?:[\w'&.-]+\s+){0,4}(?:song|music|track|video|audio|playlist|youtube|spotify|vimeo|mp3|mp4|wav|webm|flac|file)|"
+    r"listen\s+to\b|watch\s+(?:[\w'&.-]+\s+){0,4}(?:video|clip|youtube)|"
+    r"on\s+(?:youtube|spotify|netflix|soundcloud|twitch|vimeo)|"
+    r"pause\s+(?:music|song|video|playback|media)|resume\s+(?:music|song|video|playback|media)|"
+    r"(?:next|previous)\s+(?:song|track)|mute\s+(?:audio|volume|media)|unmute|"
+    r"open\s+.+\s+in\s+(?:the\s+)?browser)\b",
     re.IGNORECASE,
 )
 _RESEARCH_RE = re.compile(

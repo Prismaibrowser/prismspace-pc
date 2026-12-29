@@ -443,6 +443,47 @@ class OrpoImprovementLoopTests(unittest.TestCase):
             )
             self.assertEqual(promote_bad.status_code, 400)
 
+    def test_fastapi_orpo_feedback_good_and_bad(self):
+        good_res = self.client.post(
+            "/api/orpo/feedback",
+            json={
+                "prompt": "Summarize release notes clearly",
+                "rating": "good",
+                "run_id": "fb-run-good-1",
+                "chosen": "Concise bulleted summary",
+                "task_mode": "general",
+                "provider": "openai",
+                "model": "gpt-4o",
+            },
+        )
+        self.assertEqual(good_res.status_code, 200)
+        self.assertTrue(good_res.json()["ok"])
+        self.assertEqual(good_res.json()["rating"], "good")
+
+        bad_res = self.client.post(
+            "/api/orpo/feedback",
+            json={
+                "prompt": "Summarize release notes clearly",
+                "rating": "bad",
+                "run_id": "fb-run-bad-1",
+                "note": "Skipped breaking changes section",
+                "rejected": "Partial draft output",
+                "task_mode": "general",
+                "provider": "openai",
+                "model": "gpt-4o",
+            },
+        )
+        self.assertEqual(bad_res.status_code, 200)
+        body = bad_res.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["rating"], "bad")
+        self.assertIsNotNone(body.get("mistake_id"))
+
+        mistakes_res = self.client.get("/api/orpo/mistakes?limit=5")
+        self.assertEqual(mistakes_res.status_code, 200)
+        mistakes = mistakes_res.json().get("mistakes", [])
+        self.assertTrue(any("Skipped breaking changes section" in m.get("error_summary", "") for m in mistakes))
+
 
 if __name__ == "__main__":
     unittest.main()

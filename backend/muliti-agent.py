@@ -72,12 +72,15 @@ from voice_service import (
     VoiceModelMissingError,
     VoiceRuntimeUnavailableError,
     cancel_voice_model_install,
+    check_personaplex_status,
     classify_prism_voice_route,
     delete_voice_model,
+    get_turn_recorder,
     get_voice_install_job,
     get_voice_status,
     get_wake_word_service,
     list_audio_input_devices,
+    play_wav_native,
     start_voice_model_install,
     synthesize_speech_wav,
     transcribe_audio_bytes,
@@ -88,12 +91,21 @@ from browser_agent import (
     delete_browser_session,
     execute_browser_tool,
     get_browser_state,
+    get_search_runtime_config,
     init_browser_session,
     mark_browser_run_finished,
     shutdown_browser_engine,
     subscribe_browser_updates,
     unsubscribe_browser_updates,
+    update_search_runtime_config,
     update_worker_cursor,
+)
+from search_adapter import (
+    SearchRequest,
+    execute_multi_engine_search,
+    execute_structured_search,
+    extract_structured_page,
+    get_search_provider_status,
 )
 from workspace_agent import (
     WORKSPACE_TOOLS,
@@ -114,6 +126,33 @@ from runtime_paths import data_dir, resource_dir
 from desktop_scraper import ScrapeError, scrape_docs as scrape_desktop_docs, scrape_result_to_csv
 from desktop_mcp_config import normalize_desktop_mcp_servers
 from legacy_data_migration import MigrationError, import_legacy_directory
+from media_tools import (
+    MEDIA_TOOLS,
+    classify_media_source,
+    enqueue_media_event,
+    execute_os_media_control,
+    list_media_events,
+    resolve_media_ticket,
+    subscribe_media_events,
+    unsubscribe_media_events,
+)
+from document_pipeline import (
+    DOCUMENT_TOOLS,
+    detect_document_generation_type,
+    get_document_state,
+    regenerate_document_artifact,
+    run_document_pipeline,
+    subscribe_document_updates,
+    unsubscribe_document_updates,
+)
+from research_engine import (
+    assemble_research_dossier,
+    build_research_plan,
+    extract_uploaded_file_to_source,
+    format_dossier_for_llm,
+    recover_json_object,
+    run_obscura_research,
+)
 import user_secrets
 
 # ML Model Inference
@@ -245,11 +284,17 @@ async def require_desktop_session_token(request: Request, call_next):
         and request.method == "GET"
         and request.url.path == "/api/auth/google/callback"
     )
+    is_valid_media_stream = (
+        request.method == "GET"
+        and request.url.path == "/api/media/stream"
+        and bool(resolve_media_ticket(request.query_params.get("ticket", "")))
+    )
     if (
         expected_token
         and request.method != "OPTIONS"
         and request.url.path.startswith("/api/")
         and not is_desktop_oauth_callback
+        and not is_valid_media_stream
     ):
         supplied_token = request.headers.get("authorization", "")
         if not supplied_token.startswith("Bearer ") or not hmac.compare_digest(
@@ -458,6 +503,16 @@ class ChatContextMessage(BaseModel):
     content: str
 
 
+class AttachmentPayload(BaseModel):
+    name: str
+    mime_type: str = "application/octet-stream"
+    size: int = 0
+    kind: str = "text"  # "image" | "text" | "binary"
+    data_url: Optional[str] = None
+    text_content: Optional[str] = None
+    base64: Optional[str] = None
+
+
 class CreateAgentRequest(BaseModel):
     objective: str
     model: str = "nvidia/nemotron-3.5-lightning-30b-a3b"  # NVIDIA NIM
@@ -473,21 +528,14 @@ class CreateAgentRequest(BaseModel):
     worker_models: list[dict[str, str]] = Field(default_factory=list)
     selected_skills: list[str] = Field(default_factory=list)
     decision_config: Optional[dict] = None
+    search_config: Optional[dict] = None
+    attachments: list[AttachmentPayload] = Field(default_factory=list)
+    document_template: Optional[str] = None
 
 
 class ApproveAgentRequest(BaseModel):
     approved: bool
     message: Optional[str] = None
-
-
-class AttachmentPayload(BaseModel):
-    name: str
-    mime_type: str = "application/octet-stream"
-    size: int = 0
-    kind: str = "text"  # "image" | "text" | "binary"
-    data_url: Optional[str] = None
-    text_content: Optional[str] = None
-    base64: Optional[str] = None
 
 
 class ReplyAgentRequest(BaseModel):
@@ -807,8 +855,15 @@ def _build_system_prompt(
                         "- **browser** (Obscura CDP): `browser_navigate(url)`, `browser_click(selector?, text?, x?, y?)`, "
                         "`browser_type(selector, text, submit?)`, `browser_scroll(direction, amount?)`, "
                         "`browser_extract(selector?, include_links?)`, `browser_screenshot(full_page?)`, `browser_close()`. "
-                        "Use ONLY Bing search URL `https://www.bing.com/search?q=<query>` (never Google or DuckDuckGo) when web search has no explicit URL. "
-                        "If any page returns `[BLOCKED_BY_CAPTCHA]`, never try to solve, click through, wait out, or bypass it — immediately skip to another search result or open source (e.g., official manufacturer spec pages, Wikipedia, or Bing snippets).\n"
+                        "Default web search engine is Google (`search_web(query, engine?, search_type?, time_range?, region?, language?, result_limit?)`, "
+                        "`multi_engine_search(queries, engines?)`, `extract_page(url)`). Prefer `search_web` over manually scraping SERP pages. "
+                        "Note: Obscura is headless and cannot play audio/video itself—use it to find media URLs, then call `play_media`.\n"
+                        "- **media** (In-App Player + System Browser + OS Controls): "
+                        "`play_media(source, title?, media_type?, open_externally?)` plays local audio/video files, direct streams, and non-DRM embeds inside PrismSpace's built-in Media Player, and automatically opens YouTube / Spotify / Netflix / DRM platforms in the user's system browser; "
+                        "`open_in_browser(url, title?)` opens any web page in the system browser; "
+                        "`media_control(command, target?)` controls playback (`play_pause`, `play`, `pause`, `next`, `previous`, `stop`, `volume_up`, `volume_down`, `mute`) across PrismSpace or OS media keys. "
+                        "If asked to play a song/video by name without a URL/path, first search via `search_web` (or `browser_navigate` on Google) to get the real watch/media URL, then call `play_media`.\n"
+                        "If any page returns `[BLOCKED_BY_CAPTCHA]`, never try to solve, click through, wait out, or bypass it — immediately skip to another search result or open source.\n"
                     )
             base += "\n"
     except (FileNotFoundError, json.JSONDecodeError):
@@ -821,6 +876,10 @@ def _build_system_prompt(
         "- **Docs/Sheets/Cal**: `gdocs_read(document_id)`, `gdocs_create(title, content?)`, `gdocs_append(document_id, text)`, "
         "`gsheets_read(spreadsheet_id, range?)`, `gsheets_write(spreadsheet_id, range, values)`, `gsheets_append(spreadsheet_id, range, values)`, `gsheets_create(title)`, "
         "`gcal_list_events(max_results?, time_min?, time_max?, query?)`, `gcal_create_event(summary, start, end, ...)`, `gcal_delete_event(event_id)`\n"
+        "- **Document Intelligence & Research**: `research_web(topic, output_format?)` (runs Obscura search/extract/verification dossier), "
+        "`create_pdf_report(spec)` (renders & inspects PDF via ReportLab + PDFium), "
+        "`create_excel_workbook(spec)` (builds & validates XLSX with real formulas/charts), "
+        "`inspect_document(doc_id?)`.\n"
         "- **Skills**: `read_skill(name)` to load the full `SKILL.md` guide for any listed skill.\n\n"
     )
 
@@ -1121,6 +1180,18 @@ def _materialize_reply_attachments(
                         context_parts.append(f"- PDF `{safe_name}` extracted text:\n```\n{extracted[:8000]}\n```")
                     else:
                         context_parts.append(f"- PDF saved to `{target_rel}` ({len(raw_bytes)} bytes).")
+                elif safe_name.lower().endswith((".xlsx", ".xlsm", ".docx", ".csv", ".tsv")):
+                    src_doc = extract_uploaded_file_to_source(target_path, source_id="U")
+                    summary_lines = src_doc.relevant_passages[:6]
+                    tbl_note = f", {len(src_doc.tables)} table(s)" if src_doc.tables else ""
+                    if summary_lines:
+                        context_parts.append(
+                            f"- Document `{safe_name}` extracted ({len(raw_bytes)} bytes{tbl_note}):\n```\n"
+                            + "\n".join(summary_lines)[:6000]
+                            + "\n```"
+                        )
+                    else:
+                        context_parts.append(f"- Document saved to `{target_rel}` ({att.mime_type}, {len(raw_bytes)} bytes).")
                 else:
                     context_parts.append(f"- Binary file saved to `{target_rel}` ({att.mime_type}, {len(raw_bytes)} bytes).")
             except Exception as exc:
@@ -3087,6 +3158,70 @@ def _dispatch_tool(
             parts.append("(no output)")
         return "\n\n".join(parts)
 
+    # Structured Search & Extraction tools (Google default + configurable fallback)
+    if tool in ("web_search", "search_web"):
+        rid = agent_id or "default"
+        try:
+            q = str(args.get("query") or args.get("q") or "").strip()
+            if not q:
+                return "search_web error: `query` is required."
+            s_req = SearchRequest(
+                query=q,
+                engine=args.get("engine"),
+                language=args.get("language"),
+                region=args.get("region"),
+                result_limit=int(args.get("result_limit") or 10),
+                time_range=args.get("time_range"),
+                search_type=str(args.get("search_type") or "web"),  # type: ignore[arg-type]
+                page=int(args.get("page") or 1),
+            )
+            resp = execute_structured_search(s_req, run_id=rid, worker=worker, log_fn=_log)
+            return json.dumps(resp.model_dump(), ensure_ascii=False)
+        except Exception as exc:
+            return f"search_web error: {exc}"
+
+    if tool == "multi_engine_search":
+        rid = agent_id or "default"
+        try:
+            queries_arg = args.get("queries")
+            if isinstance(queries_arg, str):
+                queries_list = [queries_arg]
+            elif isinstance(queries_arg, list):
+                queries_list = [str(x) for x in queries_arg]
+            else:
+                queries_list = [str(args.get("query") or "")]
+            engines_arg = args.get("engines") if isinstance(args.get("engines"), list) else None
+            res = execute_multi_engine_search(
+                queries_list,
+                engines=engines_arg,
+                result_limit=int(args.get("result_limit") or 10),
+                language=args.get("language"),
+                region=args.get("region"),
+                search_type=str(args.get("search_type") or "web"),  # type: ignore[arg-type]
+                run_id=rid,
+                log_fn=_log,
+            )
+            return json.dumps(res, ensure_ascii=False)
+        except Exception as exc:
+            return f"multi_engine_search error: {exc}"
+
+    if tool == "extract_page":
+        rid = agent_id or "default"
+        try:
+            url_arg = str(args.get("url") or "").strip()
+            if not url_arg:
+                return "extract_page error: `url` is required."
+            res = extract_structured_page(
+                url_arg,
+                run_id=rid,
+                worker=worker,
+                selector=str(args.get("selector") or ""),
+                log_fn=_log,
+            )
+            return json.dumps(res, ensure_ascii=False)
+        except Exception as exc:
+            return f"extract_page error: {exc}"
+
     # Playwright Multi-Agent Browser MCP tools
     if tool in BROWSER_TOOLS:
         return execute_browser_tool(
@@ -3096,6 +3231,133 @@ def _dispatch_tool(
             worker=worker,
             log_fn=_log,
         )
+
+    # Document Intelligence & Obscura Research tools
+    if tool in DOCUMENT_TOOLS:
+        rid = agent_id or "default"
+        try:
+            if tool == "research_web":
+                topic = str(args.get("topic") or args.get("query") or "").strip()
+                fmt = "excel" if str(args.get("output_format") or "").lower() == "excel" else "pdf"
+                plan = build_research_plan(topic, output_format=fmt, force_web_research=True)
+                srcs, lims = run_obscura_research(plan, run_id=rid, log_fn=_log)
+                dossier = assemble_research_dossier(plan, srcs, lims)
+                return format_dossier_for_llm(dossier, max_chars=7500)
+            if tool == "create_pdf_report":
+                from pdf_engine import PdfDocumentSpec, render_and_inspect_pdf
+                from workspace_agent import get_workspace_dir
+
+                spec_dict = args.get("spec") if isinstance(args.get("spec"), dict) else args
+                spec = PdfDocumentSpec.model_validate(spec_dict)
+                docs_dir = get_workspace_dir(rid) / "documents"
+                out_path = docs_dir / (re.sub(r"[^A-Za-z0-9_-]+", "_", spec.title.lower())[:48] + ".pdf")
+                res = render_and_inspect_pdf(spec, output_path=out_path, preview_dir=docs_dir / "tool_pages")
+                return json.dumps({k: v for k, v in res.items() if k != "preview_pages"}, ensure_ascii=False)
+            if tool == "create_excel_workbook":
+                from excel_engine import ExcelWorkbookSpec, render_and_validate_workbook
+                from workspace_agent import get_workspace_dir
+
+                spec_dict = args.get("spec") if isinstance(args.get("spec"), dict) else args
+                spec = ExcelWorkbookSpec.model_validate(spec_dict)
+                docs_dir = get_workspace_dir(rid) / "documents"
+                out_path = docs_dir / (re.sub(r"[^A-Za-z0-9_-]+", "_", spec.title.lower())[:48] + ".xlsx")
+                res = render_and_validate_workbook(spec, output_path=out_path)
+                return json.dumps({k: v for k, v in res.items() if k != "preview"}, ensure_ascii=False)
+            if tool == "inspect_document":
+                st = get_document_state(rid)
+                return json.dumps({"artifacts": [{k: v for k, v in a.items() if k not in ("spec", "workbook_preview")} for a in st.get("artifacts", [])]}, ensure_ascii=False)
+        except Exception as exc:
+            return f"Document tool `{tool}` error: {exc}"
+
+    # Media playback & OS media control tools
+    if tool in MEDIA_TOOLS:
+        try:
+            if tool == "play_media":
+                src = str(args.get("source") or args.get("url") or args.get("path") or "").strip()
+                classified = classify_media_source(
+                    src,
+                    title=str(args.get("title") or ""),
+                    media_type_hint=args.get("media_type"),
+                    open_externally=bool(args.get("open_externally", False)),
+                    workspace_root=pathlib.Path(WORKSPACE_ROOT),
+                )
+                ev = enqueue_media_event({
+                    **classified,
+                    "run_id": agent_id or "",
+                    "worker": worker,
+                })
+                if agent_id and agent_id in _agents:
+                    _agents[agent_id].setdefault("media_actions", []).append(ev)
+                if classified["mode"] == "external_browser":
+                    return json.dumps({
+                        "ok": True,
+                        "mode": "external_browser",
+                        "url": classified["external_url"],
+                        "title": classified["title"],
+                        "message": f"Opened '{classified['title']}' in the system browser ({classified.get('reason', 'DRM / external site')}).",
+                    })
+                return json.dumps({
+                    "ok": True,
+                    "mode": "in_app",
+                    "media_type": classified["media_type"],
+                    "title": classified["title"],
+                    "stream_url": classified["stream_url"],
+                    "message": f"Now playing '{classified['title']}' ({classified['media_type']}) inside PrismSpace's Media Player.",
+                })
+
+            if tool == "open_in_browser":
+                url_arg = str(args.get("url") or args.get("source") or "").strip()
+                classified = classify_media_source(
+                    url_arg,
+                    title=str(args.get("title") or ""),
+                    open_externally=True,
+                    workspace_root=pathlib.Path(WORKSPACE_ROOT),
+                )
+                ev = enqueue_media_event({
+                    **classified,
+                    "run_id": agent_id or "",
+                    "worker": worker,
+                })
+                if agent_id and agent_id in _agents:
+                    _agents[agent_id].setdefault("media_actions", []).append(ev)
+                return json.dumps({
+                    "ok": True,
+                    "mode": "external_browser",
+                    "url": classified["external_url"],
+                    "title": classified["title"],
+                    "message": f"Dispatched '{classified['external_url']}' to open in the user's system browser.",
+                })
+
+            if tool == "media_control":
+                cmd = str(args.get("command") or args.get("action") or "play_pause").strip()
+                target = str(args.get("target") or "auto").strip().lower()
+                in_app_ev = None
+                if target != "os":
+                    in_app_ev = enqueue_media_event({
+                        "action": "control",
+                        "command": cmd,
+                        "target": target,
+                        "run_id": agent_id or "",
+                        "worker": worker,
+                    })
+                os_res = None
+                if target == "os" or cmd in ("volume_up", "volume_down", "mute"):
+                    os_res = execute_os_media_control(cmd)
+                elif target == "auto":
+                    # Best-effort OS dispatch only if no in-app track has been queued in this session.
+                    recent = list_media_events(0).get("events") or []
+                    has_in_app_play = any(e.get("action") == "play" for e in recent)
+                    if not has_in_app_play:
+                        os_res = execute_os_media_control(cmd)
+                return json.dumps({
+                    "ok": True,
+                    "command": cmd,
+                    "target": target,
+                    "in_app_dispatched": bool(in_app_ev),
+                    "os_result": os_res,
+                })
+        except Exception as exc:
+            return f"Media tool error ({tool}): {exc}"
 
     # Update live MCP worker telemetry cursor for non-browser MCP tools too
     if agent_id:
@@ -3336,6 +3598,9 @@ async def _tool_use_loop(
                         "- browser_scroll: Scroll page (direction, amount)\n"
                         "- browser_extract: Extract page headings, links, and text (selector, include_links)\n"
                         "- browser_screenshot: Capture live viewport screenshot (full_page)\n"
+                        "- play_media: Play local media files/direct URLs in PrismSpace or open YouTube/DRM sites in system browser (source, title?, open_externally?)\n"
+                        "- open_in_browser: Open a URL in the user's system browser (url, title?)\n"
+                        "- media_control: Control PrismSpace/OS media playback (command: play_pause|play|pause|next|previous|stop|volume_up|volume_down|mute, target?)\n"
                         "- search_files / read_file / write_file / list_directory_tree: Workspace files\n"
                         "- terminal: Run a shell command in the workspace (command, cwd, timeout)\n"
                         "- set_memory / get_memory / list_memory: Persistent MCP memory store\n"
@@ -4037,6 +4302,78 @@ async def _execute_swarm_graph(
 
     telemetry_token = _ACTIVE_TELEMETRY_AGENT_ID.set(agent_id)
     try:
+        doc_gen_type = detect_document_generation_type(request.objective)
+        if doc_gen_type and is_fresh and not getattr(request, "_is_followup", False):
+            # Dedicated fast, deterministic Research + PDF/Excel Document Pipeline
+            _log(agent_id, f"📄 Document Intelligence pipeline active (format={doc_gen_type}, model={request.provider}/{request.model})")
+            agent["status"] = "running"
+            agent["graph_node"] = "document_pipeline"
+            agent.setdefault("semantic_plan", {})["tab_mode"] = f"document_{doc_gen_type}"
+            agent["updated_at"] = datetime.utcnow().isoformat()
+            save_run_record(agent)
+
+            async def _llm_draft_spec(sys_msg: str, user_msg: str) -> str:
+                return await _call_llm_provider(
+                    request.provider,
+                    request.model,
+                    user_msg,
+                    request.chat_history,
+                    api_key=request.api_key,
+                    system_prompt=sys_msg,
+                    base_url=getattr(request, "ollama_base_url", None),
+                    requires_tools=False,
+                )
+
+            doc_state = await run_document_pipeline(
+                run_id=agent_id,
+                objective=request.objective,
+                generation_type=doc_gen_type,
+                llm_draft_fn=_llm_draft_spec,
+                log_fn=_log,
+                cancel_check=lambda: agent_id in _cancelled_runs,
+                template_override=getattr(request, "document_template", None),
+            )
+            if agent_id in _cancelled_runs:
+                agent["status"] = "cancelled"
+                agent["resumable"] = True
+                agent["updated_at"] = datetime.utcnow().isoformat()
+                save_run_record(agent)
+                mark_browser_run_finished(agent_id)
+                return
+
+            artifacts = doc_state.get("artifacts") or []
+            latest_art = artifacts[-1] if artifacts else None
+            sources_list = (doc_state.get("research") or {}).get("sources") or []
+            extracted_src_n = sum(1 for s in sources_list if s.get("extraction_status") == "extracted")
+            agent["status"] = "completed"
+            agent["graph_node"] = "document_pipeline"
+            agent["resumable"] = False
+            agent["execution_plan"] = finalize_plan_steps(agent.get("execution_plan"), "completed")
+            agent["updated_at"] = datetime.utcnow().isoformat()
+            if latest_art:
+                agent["result"] = (
+                    f"Generated **{latest_art['file_name']}** ({latest_art['format'].upper()}, "
+                    f"{latest_art['file_size']:,} bytes, {latest_art.get('page_count', 1)} "
+                    f"{'page(s)' if doc_gen_type == 'pdf' else 'worksheet(s)'}).\n\n"
+                    f"- Verified sources used: {extracted_src_n}/{len(sources_list)}\n"
+                    f"- Open the **Documents** tab to inspect Preview, Generation Steps, Research Sources, and Download."
+                )
+            else:
+                agent["result"] = "Document pipeline finished without producing an artifact."
+            _orpo_record_outcome(
+                agent_id,
+                request.objective,
+                "completed",
+                agent["result"],
+                task_mode=f"document_{doc_gen_type}",
+                provider=request.provider,
+                model=request.model,
+            )
+            save_run_record(agent)
+            mark_browser_run_finished(agent_id)
+            _record_runtime_event(agent, request, started)
+            return
+
         if is_fresh:
             _log(agent_id, f"Initialising LangGraph Hive runtime ({request.provider}/{request.model})")
             try:
@@ -4744,8 +5081,25 @@ async def create_agent(
         "execution_plan": initial_plan,
     }
 
+    if getattr(request, "search_config", None):
+        try:
+            update_search_runtime_config(request.search_config)
+        except Exception:
+            pass
     _agents[agent_id] = agent
     _logs[agent_id] = []
+    if request.attachments:
+        att_ctx, image_urls = await asyncio.to_thread(
+            _materialize_reply_attachments,
+            agent_id,
+            request.attachments,
+        )
+        if att_ctx and "User-Attached Files" not in request.objective:
+            request.objective = f"{request.objective}\n\n{att_ctx}"
+        if image_urls:
+            _run_images[agent_id] = image_urls
+            setattr(_call_openai, "_pending_images", image_urls)
+            setattr(_call_nvidia, "_pending_images", image_urls)
     save_run_record(agent, request.model_dump())
 
     # Log typed decision results
@@ -4876,6 +5230,139 @@ async def save_agent_workspace_file(agent_id: str, body: WorkspaceFileSaveReques
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error", "Save failed"))
     return {"ok": True, "workspace": get_workspace_state(agent_id)}
+
+
+class RegenerateDocumentRequest(BaseModel):
+    template: Optional[str] = None
+
+
+@app.get("/api/agents/{agent_id}/documents")
+async def get_agent_documents(agent_id: str):
+    """Get document generation workspace state: stages, research sources, artifacts & Excel preview."""
+    if agent_id not in _agents:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    return get_document_state(agent_id)
+
+
+@app.get("/api/agents/{agent_id}/documents/stream")
+async def stream_agent_documents(agent_id: str, request: Request):
+    """Stream real-time document generation stage events, research sources, and output updates via SSE."""
+    if agent_id not in _agents:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    async def _event_generator() -> AsyncGenerator[str, None]:
+        sub_token = subscribe_document_updates(agent_id)
+        _, event = sub_token
+        last_seq = -1
+        last_status = ""
+        try:
+            yield ": connected\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                state = get_document_state(agent_id)
+                seq = int(state.get("state_seq", 0))
+                status = _agents.get(agent_id, {}).get("status", "")
+                if seq != last_seq or status != last_status:
+                    last_seq = seq
+                    last_status = status
+                    yield f"data: {json.dumps({'type': 'state', 'state': state}, default=str)}\n\n"
+                    await asyncio.sleep(0.08)
+                if status in ("completed", "failed", "cancelled") and not state.get("active"):
+                    yield f"data: {json.dumps({'type': 'done', 'done': True, 'state': state}, default=str)}\n\n"
+                    break
+                event.clear()
+                if int(get_document_state(agent_id).get("state_seq", 0)) != last_seq:
+                    continue
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            unsubscribe_document_updates(agent_id, sub_token)
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "Content-Encoding": "none",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/agents/{agent_id}/documents/{doc_id}/pages/{page_num}")
+async def get_agent_document_page_image(agent_id: str, doc_id: str, page_num: int):
+    """Serve rendered PNG page preview for a generated PDF document."""
+    if agent_id not in _agents:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    state = get_document_state(agent_id)
+    art = next((a for a in state.get("artifacts") or [] if a.get("doc_id") == doc_id), None)
+    if not art or art.get("format") != "pdf":
+        raise HTTPException(status_code=404, detail="PDF document not found")
+    from workspace_agent import get_workspace_dir
+
+    page_path = (get_workspace_dir(agent_id) / "documents" / f"{doc_id}_pages" / f"page_{page_num}.png").resolve()
+    if not page_path.is_file():
+        raise HTTPException(status_code=404, detail="Rendered page not found")
+    return Response(
+        content=page_path.read_bytes(),
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
+@app.get("/api/agents/{agent_id}/documents/{doc_id}/download")
+async def download_agent_document(agent_id: str, doc_id: str):
+    """Download the generated PDF or Excel artifact."""
+    if agent_id not in _agents:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    state = get_document_state(agent_id)
+    art = next((a for a in state.get("artifacts") or [] if a.get("doc_id") == doc_id), None)
+    if not art:
+        raise HTTPException(status_code=404, detail="Document not found")
+    fp = pathlib.Path(str(art.get("file_path") or "")).resolve()
+    from workspace_agent import get_workspace_dir
+
+    ws_root = get_workspace_dir(agent_id).resolve()
+    if not str(fp).startswith(str(ws_root)) or not fp.is_file():
+        raise HTTPException(status_code=404, detail="Document file is missing")
+    media_type = (
+        "application/pdf"
+        if art.get("format") == "pdf"
+        else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+    fname = str(art.get("file_name") or fp.name)
+    return Response(
+        content=fp.read_bytes(),
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.post("/api/agents/{agent_id}/documents/{doc_id}/regenerate")
+async def regenerate_agent_document(
+    agent_id: str,
+    doc_id: str,
+    body: Optional[RegenerateDocumentRequest] = None,
+):
+    """Re-render an existing document artifact (optionally switching PDF template)."""
+    if agent_id not in _agents:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    try:
+        new_art = await asyncio.to_thread(
+            regenerate_document_artifact,
+            agent_id,
+            doc_id,
+            template_override=body.template if body else None,
+        )
+        return {"ok": True, "artifact": new_art, "state": get_document_state(agent_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 @app.post("/api/agents/{agent_id}/approve")
@@ -5282,6 +5769,49 @@ async def decision_engine_evaluate_endpoint(req: DecisionEngineRequest):
 # ORPO Reward Model & Mistake-Avoidance Memory API
 # ---------------------------------------------------------------------------
 
+@app.get("/api/search/providers")
+async def search_providers_endpoint():
+    """Return configured search providers, runtime defaults, and backend-only optional API status."""
+    return await asyncio.to_thread(get_search_provider_status)
+
+
+@app.get("/api/search/config")
+async def search_config_get_endpoint():
+    """Return current runtime Obscura search engine configuration."""
+    return get_search_runtime_config()
+
+
+@app.post("/api/search/config")
+async def search_config_update_endpoint(req: dict):
+    """Update Obscura search engine settings immediately without restarting."""
+    return update_search_runtime_config(req or {})
+
+
+@app.post("/api/search/query")
+async def search_query_endpoint(req: SearchRequest):
+    """Execute a structured SERP search (Google default + automatic fallback)."""
+    resp = await asyncio.to_thread(execute_structured_search, req)
+    return resp.model_dump()
+
+
+@app.post("/api/search/multi")
+async def search_multi_endpoint(req: dict):
+    """Execute bounded concurrent multi-engine/multi-query structured search."""
+    queries = [str(q) for q in (req.get("queries") or [])]
+    if not queries and req.get("query"):
+        queries = [str(req["query"])]
+    engines = req.get("engines") if isinstance(req.get("engines"), list) else None
+    return await asyncio.to_thread(
+        execute_multi_engine_search,
+        queries,
+        engines=engines,
+        result_limit=int(req.get("result_limit") or 10),
+        language=req.get("language"),
+        region=req.get("region"),
+        search_type=str(req.get("search_type") or "web"),
+    )
+
+
 class OrpoFeedbackRequest(BaseModel):
     prompt: str
     rating: str  # "good" | "bad"
@@ -5458,6 +5988,11 @@ async def orpo_feedback_endpoint(req: OrpoFeedbackRequest):
             provider=req.provider or "",
             model=req.model or "",
         )
+        if isinstance(res, dict) and res.get("ok") is False:
+            raise HTTPException(
+                status_code=500,
+                detail=str(res.get("error") or "ORPO feedback unavailable"),
+            )
         return res
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -5804,8 +6339,27 @@ async def ollama_pull_cancel_endpoint(job_id: str):
 
 
 @app.get("/api/voice/status")
-async def voice_status_endpoint(model_dir: Optional[str] = None):
-    return await asyncio.to_thread(get_voice_status, model_dir)
+async def voice_status_endpoint(
+    model_dir: Optional[str] = None,
+    personaplex_url: Optional[str] = None,
+):
+    return await asyncio.to_thread(
+        get_voice_status,
+        model_dir,
+        personaplex_url=personaplex_url,
+    )
+
+
+@app.get("/api/voice/personaplex/status")
+async def voice_personaplex_status_endpoint(
+    server_url: Optional[str] = None,
+    model_dir: Optional[str] = None,
+):
+    return await asyncio.to_thread(
+        check_personaplex_status,
+        server_url=server_url,
+        custom_dir=model_dir,
+    )
 
 
 @app.post("/api/voice/models/install")
@@ -5817,8 +6371,14 @@ async def voice_install_start_endpoint(request: Request):
     kind = str(body.get("kind") or "").strip() if isinstance(body, dict) else ""
     item_id = str(body.get("id") or "").strip() if isinstance(body, dict) else ""
     model_dir = body.get("model_dir") if isinstance(body, dict) else None
+    hf_token = body.get("hf_token") if isinstance(body, dict) else None
     try:
-        return await start_voice_model_install(kind, item_id, custom_dir=model_dir)
+        return await start_voice_model_install(
+            kind,
+            item_id,
+            custom_dir=model_dir,
+            hf_token=hf_token,
+        )
     except VoiceError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -6242,8 +6802,192 @@ async def voice_prism_turn_endpoint(
     }
 
 
+@app.post("/api/voice/capture/start")
+async def voice_capture_start_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    device_id = body.get("device_id") if isinstance(body, dict) else None
+    try:
+        return await asyncio.to_thread(get_turn_recorder().start, device_id=device_id)
+    except VoiceError as exc:
+        raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+
+
+@app.get("/api/voice/capture/status")
+async def voice_capture_status_endpoint():
+    return get_turn_recorder().get_status()
+
+
+@app.post("/api/voice/capture/stop")
+async def voice_capture_stop_endpoint():
+    try:
+        wav_bytes = await asyncio.to_thread(get_turn_recorder().stop_wav_bytes)
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={"Cache-Control": "no-store"},
+        )
+    except VoiceError as exc:
+        raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+
+
+@app.post("/api/voice/capture/cancel")
+async def voice_capture_cancel_endpoint():
+    return await asyncio.to_thread(get_turn_recorder().cancel)
+
+
+@app.post("/api/voice/play")
+async def voice_play_native_endpoint(request: Request):
+    wav_bytes = await request.body()
+    try:
+        return await asyncio.to_thread(play_wav_native, wav_bytes)
+    except VoiceError as exc:
+        raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+
+
+@app.get("/api/media/events")
+async def media_events_endpoint(after_seq: int = 0):
+    return list_media_events(after_seq=after_seq)
+
+
+@app.get("/api/media/events/stream")
+async def media_events_stream_endpoint(request: Request, after_seq: int = 0):
+    async def _gen() -> AsyncGenerator[str, None]:
+        cursor = max(0, int(after_seq))
+        token = subscribe_media_events()
+        _, ev = token
+        try:
+            initial = list_media_events(after_seq=cursor)
+            if initial["events"]:
+                cursor = int(initial["latest_seq"])
+                yield f"data: {json.dumps(initial)}\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=20.0)
+                    ev.clear()
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
+                batch = list_media_events(after_seq=cursor)
+                if batch["events"]:
+                    cursor = int(batch["latest_seq"])
+                    yield f"data: {json.dumps(batch)}\n\n"
+        finally:
+            unsubscribe_media_events(token)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    )
+
+
+@app.get("/api/media/stream")
+async def media_stream_endpoint(request: Request, ticket: str = ""):
+    entry = resolve_media_ticket(ticket)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Media stream ticket not found or expired")
+    file_path = pathlib.Path(entry["path"])
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Media file is no longer available")
+
+    file_size = file_path.stat().st_size
+    mime_type = entry["mime_type"]
+    range_header = request.headers.get("range")
+    if range_header and range_header.startswith("bytes="):
+        spec = range_header[6:].split(",", 1)[0].strip()
+        start_str, _, end_str = spec.partition("-")
+        try:
+            start = int(start_str) if start_str else 0
+            end = int(end_str) if end_str else file_size - 1
+        except ValueError:
+            raise HTTPException(status_code=416, detail="Invalid range header")
+        if start < 0 or end >= file_size or start > end:
+            raise HTTPException(status_code=416, detail="Requested range not satisfiable")
+        length = end - start + 1
+        with file_path.open("rb") as fh:
+            fh.seek(start)
+            data = fh.read(length)
+        return Response(
+            content=data,
+            status_code=206,
+            media_type=mime_type,
+            headers={
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(length),
+                "Cache-Control": "no-store",
+            },
+        )
+
+    data = await asyncio.to_thread(file_path.read_bytes)
+    return Response(
+        content=data,
+        media_type=mime_type,
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(file_size),
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.post("/api/media/open")
+async def media_open_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON body")
+    src = str(body.get("source") or body.get("url") or body.get("path") or "").strip()
+    if not src:
+        raise HTTPException(status_code=400, detail="Missing 'source' URL or path")
+    try:
+        classified = classify_media_source(
+            src,
+            title=str(body.get("title") or ""),
+            media_type_hint=body.get("media_type"),
+            open_externally=bool(body.get("open_externally", False)),
+            workspace_root=pathlib.Path(WORKSPACE_ROOT),
+        )
+        ev = enqueue_media_event(classified)
+        return {"ok": True, "event": ev}
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/media/control")
+async def media_control_endpoint(request: Request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON body")
+    cmd = str(body.get("command") or "play_pause").strip()
+    target = str(body.get("target") or "os").strip().lower()
+    try:
+        if target in ("in_app", "auto"):
+            enqueue_media_event({"action": "control", "command": cmd, "target": target})
+        os_res = None
+        if target in ("os", "auto"):
+            os_res = await asyncio.to_thread(execute_os_media_control, cmd)
+        return {"ok": True, "command": cmd, "target": target, "os_result": os_res}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.on_event("shutdown")
 async def _on_shutdown() -> None:
+    try:
+        get_turn_recorder().cancel()
+    except Exception:
+        pass
     try:
         get_wake_word_service().stop()
     except Exception:

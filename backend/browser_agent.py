@@ -163,33 +163,178 @@ def unsubscribe_browser_updates(
             _SUBSCRIBERS.pop(run_id, None)
 
 
+_SEARCH_CONFIG_LOCK = threading.RLock()
+_SEARCH_RUNTIME_CONFIG: dict[str, Any] = {
+    "default_engine": "google",
+    "alternative_engines": ["brave", "duckduckgo", "bing"],
+    "auto_fallback": True,
+    "multi_engine_enabled": True,
+    "max_concurrent_searches": 3,
+    "language": "en",
+    "region": "us",
+    "safe_search": "moderate",
+    "result_limit": 10,
+}
+
+_GOOGLE_REGION_DOMAINS: dict[str, str] = {
+    "us": "www.google.com",
+    "in": "www.google.co.in",
+    "uk": "www.google.co.uk",
+    "gb": "www.google.co.uk",
+    "ca": "www.google.ca",
+    "au": "www.google.com.au",
+    "de": "www.google.de",
+    "fr": "www.google.fr",
+    "jp": "www.google.co.jp",
+    "sg": "www.google.com.sg",
+}
+
+
+def get_search_runtime_config() -> dict[str, Any]:
+    with _SEARCH_CONFIG_LOCK:
+        return dict(_SEARCH_RUNTIME_CONFIG)
+
+
+def update_search_runtime_config(patch: dict[str, Any]) -> dict[str, Any]:
+    valid_engines = {
+        "google", "brave", "duckduckgo", "bing", "yahoo", "yandex", "baidu", "startpage",
+        "google_scholar", "google_news", "google_images", "google_patents", "google_books",
+        "bing_news", "serpapi",
+    }
+    with _SEARCH_CONFIG_LOCK:
+        if isinstance(patch.get("default_engine"), str):
+            eng = patch["default_engine"].strip().lower()
+            if eng in valid_engines:
+                _SEARCH_RUNTIME_CONFIG["default_engine"] = eng
+        if isinstance(patch.get("alternative_engines"), list):
+            _SEARCH_RUNTIME_CONFIG["alternative_engines"] = [
+                str(e).strip().lower()
+                for e in patch["alternative_engines"]
+                if str(e).strip().lower() in valid_engines
+            ]
+        if "auto_fallback" in patch:
+            _SEARCH_RUNTIME_CONFIG["auto_fallback"] = bool(patch["auto_fallback"])
+        if "multi_engine_enabled" in patch:
+            _SEARCH_RUNTIME_CONFIG["multi_engine_enabled"] = bool(patch["multi_engine_enabled"])
+        if "max_concurrent_searches" in patch:
+            try:
+                _SEARCH_RUNTIME_CONFIG["max_concurrent_searches"] = max(1, min(6, int(patch["max_concurrent_searches"])))
+            except Exception:
+                pass
+        if isinstance(patch.get("language"), str) and patch["language"].strip():
+            _SEARCH_RUNTIME_CONFIG["language"] = patch["language"].strip().lower()
+        if isinstance(patch.get("region"), str):
+            _SEARCH_RUNTIME_CONFIG["region"] = patch["region"].strip().lower()
+        if patch.get("safe_search") in ("off", "moderate", "strict"):
+            _SEARCH_RUNTIME_CONFIG["safe_search"] = patch["safe_search"]
+        if "result_limit" in patch:
+            try:
+                _SEARCH_RUNTIME_CONFIG["result_limit"] = max(3, min(30, int(patch["result_limit"])))
+            except Exception:
+                pass
+        return dict(_SEARCH_RUNTIME_CONFIG)
+
+
+def build_search_engine_url(
+    query: str,
+    *,
+    engine: Optional[str] = None,
+    language: Optional[str] = None,
+    region: Optional[str] = None,
+    safe_search: Optional[str] = None,
+    time_range: Optional[str] = None,
+    result_limit: Optional[int] = None,
+    page: int = 1,
+) -> str:
+    """Build a search URL for the configured engine (Google by default)."""
+    cfg = get_search_runtime_config()
+    eng = (engine or cfg.get("default_engine") or "google").strip().lower()
+    lang = (language or cfg.get("language") or "en").strip().lower()
+    reg = (region if region is not None else cfg.get("region") or "us").strip().lower()
+    safe = (safe_search or cfg.get("safe_search") or "moderate").strip().lower()
+    limit = max(3, min(30, int(result_limit or cfg.get("result_limit") or 10)))
+    q = (query or "").strip()
+    start_offset = max(0, (max(1, page) - 1) * limit)
+
+    tbs_map = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
+    tbs_val = tbs_map.get((time_range or "").lower())
+
+    if eng == "google_scholar":
+        params = {"q": q, "hl": lang}
+        if start_offset:
+            params["start"] = str(start_offset)
+        return f"https://scholar.google.com/scholar?{urlencode(params)}"
+
+    if eng in ("google", "google_news", "google_images", "google_patents", "google_books"):
+        if eng == "google_patents":
+            return f"https://patents.google.com/?{urlencode({'q': q, 'oq': q})}"
+        domain = _GOOGLE_REGION_DOMAINS.get(reg, "www.google.com")
+        params: dict[str, str] = {"q": q, "hl": lang}
+        if reg and len(reg) == 2:
+            params["gl"] = reg
+        if safe == "strict":
+            params["safe"] = "active"
+        elif safe == "off":
+            params["safe"] = "off"
+        if eng == "google_news":
+            params["tbm"] = "nws"
+        elif eng == "google_images":
+            params["tbm"] = "isch"
+        elif eng == "google_books":
+            params["tbm"] = "bks"
+        if tbs_val:
+            params["tbs"] = tbs_val
+        if start_offset:
+            params["start"] = str(start_offset)
+        return f"https://{domain}/search?{urlencode(params)}"
+
+    if eng == "brave":
+        params = {"q": q, "source": "web"}
+        if safe == "strict":
+            params["safesearch"] = "strict"
+        elif safe == "off":
+            params["safesearch"] = "off"
+        return f"https://search.brave.com/search?{urlencode(params)}"
+
+    if eng == "duckduckgo":
+        params = {"q": q}
+        if reg and len(reg) == 2:
+            params["kl"] = f"{reg}-{lang}"
+        return f"https://duckduckgo.com/?{urlencode(params)}"
+
+    if eng in ("bing", "bing_news"):
+        params = {"q": q, "setlang": lang}
+        if start_offset:
+            params["first"] = str(start_offset + 1)
+        path = "/news/search" if eng == "bing_news" else "/search"
+        return f"https://www.bing.com{path}?{urlencode(params)}"
+
+    if eng == "yahoo":
+        return f"https://search.yahoo.com/search?{urlencode({'p': q})}"
+
+    if eng == "yandex":
+        return f"https://yandex.com/search/?{urlencode({'text': q, 'lang': lang})}"
+
+    if eng == "baidu":
+        return f"https://www.baidu.com/s?{urlencode({'wd': q})}"
+
+    if eng == "startpage":
+        return f"https://www.startpage.com/sp/search?{urlencode({'query': q, 'language': lang})}"
+
+    return f"https://www.google.com/search?{urlencode({'q': q, 'hl': lang})}"
+
+
 def _normalize_url(raw_url: str) -> str:
     url = (raw_url or "").strip()
     if not url:
         raise ValueError("URL is required for browser_navigate.")
+    if url.startswith("search://"):
+        q = url[len("search://"):].strip()
+        return build_search_engine_url(q)
     if not url.startswith(("http://", "https://", "about:", "data:")):
+        if " " in url or ("." not in url and not url.startswith("localhost")):
+            return build_search_engine_url(url)
         url = f"https://{url}"
-
-    # Force all web search engine navigations to Bing for fast, reliable results
-    try:
-        parsed = urlparse(url)
-        host = (parsed.hostname or "").lower()
-        is_search_host = (
-            host == "duckduckgo.com"
-            or host.endswith(".duckduckgo.com")
-            or host in ("www.google.com", "google.com", "search.brave.com", "search.yahoo.com")
-            or (host.startswith("www.google.") and parsed.path.startswith("/search"))
-        )
-        if is_search_host:
-            qs = parse_qs(parsed.query)
-            q_vals = qs.get("q") or qs.get("p") or qs.get("query") or []
-            query_text = (q_vals[0] if q_vals else "").strip()
-            if query_text:
-                return f"https://www.bing.com/search?{urlencode({'q': query_text})}"
-            return "https://www.bing.com"
-    except Exception:
-        pass
-
     return url
 
 
@@ -724,6 +869,7 @@ class _ObscuraWorkerThread:
 
         self._pw: Any = None
         self._browser: Any = None
+        self._browser_lock: Optional[asyncio.Lock] = None
         # (run_id, tab_key) -> {"context": BrowserContext, "page": Page, "cdp": CDPSession}
         self._pages: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -747,6 +893,7 @@ class _ObscuraWorkerThread:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         self._loop = loop
+        self._browser_lock = asyncio.Lock()
         self._ready_event.set()
         try:
             loop.run_forever()
@@ -905,27 +1052,30 @@ class _ObscuraWorkerThread:
         return self._cdp_ws_url
 
     async def _ensure_browser(self) -> Any:
-        proc_alive = self._obscura_proc is not None and self._obscura_proc.poll() is None
-        if proc_alive and self._browser is not None and self._browser.is_connected():
-            return self._browser
+        if self._browser_lock is None:
+            self._browser_lock = asyncio.Lock()
+        async with self._browser_lock:
+            proc_alive = self._obscura_proc is not None and self._obscura_proc.poll() is None
+            if proc_alive and self._browser is not None and self._browser.is_connected():
+                return self._browser
 
-        # Reset stale references if Obscura exited or disconnected
-        await self._close_browser_only()
-        ws_url = await self._ensure_obscura_server()
+            # Reset stale references if Obscura exited or disconnected
+            await self._close_browser_only()
+            ws_url = await self._ensure_obscura_server()
 
-        from playwright.async_api import async_playwright
+            from playwright.async_api import async_playwright
 
-        if self._pw is None:
-            self._pw = await async_playwright().start()
+            if self._pw is None:
+                self._pw = await async_playwright().start()
 
-        try:
-            self._browser = await self._pw.chromium.connect_over_cdp(ws_url, timeout=15000)
-            return self._browser
-        except Exception as exc:
-            self._stop_obscura_process()
-            raise RuntimeError(
-                f"Unable to connect Playwright over CDP to Obscura at {ws_url}: {exc}"
-            ) from exc
+            try:
+                self._browser = await self._pw.chromium.connect_over_cdp(ws_url, timeout=15000)
+                return self._browser
+            except Exception as exc:
+                self._stop_obscura_process()
+                raise RuntimeError(
+                    f"Unable to connect Playwright over CDP to Obscura at {ws_url}: {exc}"
+                ) from exc
 
     async def _start_screencast(
         self, run_id: str, tab_key: str, context: Any, page: Any
@@ -1192,6 +1342,436 @@ async def _locate_target(page: Any, selector: str = "", text: str = "") -> tuple
     return locator, VIEWPORT_WIDTH / 2.0, VIEWPORT_HEIGHT / 2.0
 
 
+_STRUCTURED_EXTRACT_JS = """({ selector, includeLinks, selectors, maxTextChars }) => {
+    let domHit = '';
+    for (const sel of selectors) {
+        if (document.querySelector(sel)) { domHit = sel; break; }
+    }
+    const cleanText = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+    const metaContent = (names) => {
+        for (const name of names) {
+            const el = document.querySelector(`meta[name="${name}"], meta[property="${name}"], meta[itemprop="${name}"]`);
+            const val = el?.getAttribute('content');
+            if (val && val.trim()) return val.trim();
+        }
+        return '';
+    };
+    const canonical = document.querySelector('link[rel="canonical"]')?.getAttribute('href') || '';
+    const nextRel = document.querySelector('link[rel="next"]')?.getAttribute('href')
+        || Array.from(document.querySelectorAll('a[href]')).find((a) => /^(next|older|page\\s*2|›|»)$/i.test(cleanText(a.innerText)))?.getAttribute('href')
+        || '';
+    const timeEl = document.querySelector('article time[datetime], time[datetime]');
+    const metadata = {
+        author: metaContent(['author', 'article:author', 'dc.creator', 'twitter:creator']),
+        organization: metaContent(['og:site_name', 'publisher', 'application-name']),
+        published_at: metaContent(['article:published_time', 'datePublished', 'publishdate', 'date', 'og:updated_time'])
+            || timeEl?.getAttribute('datetime')
+            || cleanText(timeEl?.innerText || '').slice(0, 60),
+        description: metaContent(['description', 'og:description']),
+        canonical_url: canonical,
+        next_page_url: nextRel ? new URL(nextRel, location.href).href : '',
+    };
+
+    const host = location.hostname.toLowerCase();
+    const path = location.pathname.toLowerCase();
+    let serpEngine = null;
+    if (!selector) {
+        if (host.includes('scholar.google.')) serpEngine = 'google_scholar';
+        else if (host.includes('google.') && path.startsWith('/search')) serpEngine = 'google';
+        else if (host.includes('search.brave.com')) serpEngine = 'brave';
+        else if (host.includes('duckduckgo.com') && location.search.includes('q=')) serpEngine = 'duckduckgo';
+        else if (host.includes('bing.com') && (path.startsWith('/search') || path.startsWith('/news/search'))) serpEngine = 'bing';
+        else if (host.includes('search.yahoo.com')) serpEngine = 'yahoo';
+        else if (host.includes('yandex.')) serpEngine = 'yandex';
+        else if (host.includes('baidu.com')) serpEngine = 'baidu';
+        else if (host.includes('startpage.com')) serpEngine = 'startpage';
+    }
+
+    if (serpEngine) {
+        let results = [];
+        let answerBox = null;
+        let knowledgeGraph = null;
+        let relatedQuestions = [];
+        let nextPageAvailable = Boolean(document.querySelector('#pnnext, a.sb_pagN, a[aria-label="Next page"], a.next'));
+
+        const pushItem = (title, href, snippet, displayed, extra = {}) => {
+            if (!href || href.startsWith('javascript:')) return;
+            if (!title && !snippet) return;
+            if (results.some(r => r.href === href)) return;
+            results.push({
+                position: results.length + 1,
+                text: cleanText(title).slice(0, 160),
+                href,
+                displayed_link: cleanText(displayed || href).slice(0, 140),
+                snippet: cleanText(snippet).slice(0, 320),
+                ...extra,
+            });
+        };
+
+        if (serpEngine === 'google') {
+            for (const block of Array.from(document.querySelectorAll('#search div.g, #rso > div')).slice(0, 20)) {
+                const h3 = block.querySelector('h3');
+                const a = (h3 && h3.closest('a[href]')) || block.querySelector('a[href]');
+                const href = a?.href || '';
+                if (!href || href.includes('google.com/search')) continue;
+                const sn = block.querySelector('.VwiC3b, [data-sncf], .IsZvec, .st');
+                const cite = block.querySelector('cite');
+                pushItem(h3?.innerText || a?.innerText || '', href, sn?.innerText || '', cite?.innerText || '');
+                if (results.length >= 12) break;
+            }
+            const abEl = document.querySelector('[data-attrid="wa:/description"], .IZ6rdc, .hgKElc, .Z0LcW');
+            if (abEl && cleanText(abEl.innerText)) {
+                answerBox = { answer: cleanText(abEl.innerText).slice(0, 500) };
+            }
+            const kgTitle = document.querySelector('[data-attrid="title"], .kp-header h2, .qrShPb');
+            if (kgTitle && cleanText(kgTitle.innerText)) {
+                const kgDesc = document.querySelector('[data-attrid="description"] span, .kno-rdesc span');
+                knowledgeGraph = {
+                    title: cleanText(kgTitle.innerText).slice(0, 120),
+                    description: cleanText(kgDesc?.innerText || '').slice(0, 360),
+                };
+            }
+            for (const pq of Array.from(document.querySelectorAll('.related-question-pair, [jsname="yEVEwb"]')).slice(0, 6)) {
+                const qText = cleanText(pq.querySelector('span, [role="button"]')?.innerText || pq.innerText || '');
+                if (qText && qText.length > 8 && qText.length < 180) {
+                    relatedQuestions.push({ question: qText });
+                }
+            }
+        } else if (serpEngine === 'google_scholar') {
+            for (const item of Array.from(document.querySelectorAll('.gs_r.gs_or.gs_scl')).slice(0, 12)) {
+                const a = item.querySelector('.gs_rt a[href]');
+                const metaLine = cleanText(item.querySelector('.gs_a')?.innerText || '');
+                const sn = cleanText(item.querySelector('.gs_rs')?.innerText || '');
+                pushItem(a?.innerText || item.querySelector('.gs_rt')?.innerText || '', a?.href || '', sn, metaLine, { source: metaLine });
+            }
+        } else if (serpEngine === 'brave') {
+            for (const item of Array.from(document.querySelectorAll('#results .snippet[data-type="web"], #results .fdb')).slice(0, 12)) {
+                const a = item.querySelector('a.result-header, a[href]');
+                const sn = item.querySelector('.snippet-description, .snippet-content');
+                const cite = item.querySelector('cite, .netloc');
+                pushItem(item.querySelector('.title, .snippet-title')?.innerText || a?.innerText || '', a?.href || '', sn?.innerText || '', cite?.innerText || '');
+            }
+        } else if (serpEngine === 'duckduckgo') {
+            for (const item of Array.from(document.querySelectorAll('article[data-testid="result"], .result')).slice(0, 12)) {
+                const a = item.querySelector('a[data-testid="result-title-a"], a.result__a, h2 a[href]');
+                const sn = item.querySelector('[data-result="snippet"], .result__snippet');
+                pushItem(a?.innerText || '', a?.href || '', sn?.innerText || '', a?.href || '');
+            }
+        } else if (serpEngine === 'bing') {
+            for (const li of Array.from(document.querySelectorAll('#b_results li.b_algo, .news-card')).slice(0, 12)) {
+                const a = li.querySelector('h2 a[href], a.title[href]');
+                const desc = li.querySelector('.b_caption p, p, .snippet');
+                const cite = li.querySelector('cite, .b_attribution');
+                pushItem(a?.innerText || '', a?.href || '', desc?.innerText || '', cite?.innerText || '');
+            }
+        } else if (serpEngine === 'yahoo') {
+            for (const li of Array.from(document.querySelectorAll('#web ol li .algo, .dd.algo')).slice(0, 12)) {
+                const a = li.querySelector('h3 a[href], a[href]');
+                const sn = li.querySelector('.compText, p');
+                pushItem(a?.innerText || '', a?.href || '', sn?.innerText || '', a?.href || '');
+            }
+        } else if (serpEngine === 'yandex') {
+            for (const li of Array.from(document.querySelectorAll('li.serp-item')).slice(0, 12)) {
+                const a = li.querySelector('a.OrganicTitle-Link, h2 a[href]');
+                const sn = li.querySelector('.OrganicTextContentSpan, .text-container');
+                pushItem(a?.innerText || '', a?.href || '', sn?.innerText || '', a?.href || '');
+            }
+        } else if (serpEngine === 'baidu') {
+            for (const el of Array.from(document.querySelectorAll('#content_left .result, #content_left .c-container')).slice(0, 12)) {
+                const a = el.querySelector('h3 a[href]');
+                const sn = el.querySelector('.c-abstract, .content-right_8Zs40, p');
+                pushItem(a?.innerText || '', a?.href || '', sn?.innerText || '', a?.href || '');
+            }
+        } else if (serpEngine === 'startpage') {
+            for (const el of Array.from(document.querySelectorAll('.w-gl__result')).slice(0, 12)) {
+                const a = el.querySelector('a.w-gl__result-title, a[href]');
+                const sn = el.querySelector('.w-gl__description');
+                pushItem(a?.innerText || '', a?.href || '', sn?.innerText || '', a?.href || '');
+            }
+        }
+
+        const headings = results.map(r => `RESULT: ${r.text}`);
+        const text = results.map((r, i) => `${i + 1}. ${r.text}\\n   URL: ${r.href}\\n   Snippet: ${r.snippet}`).join('\\n\\n').slice(0, maxTextChars || 5000);
+        return {
+            url: location.href,
+            title: document.title,
+            serp_engine: serpEngine,
+            headings,
+            text: text || cleanText(document.body?.innerText || '').slice(0, maxTextChars || 4000),
+            links: includeLinks ? results.map(r => ({ text: r.text, href: r.href, snippet: r.snippet })) : [],
+            search_results: results,
+            answer_box: answerBox,
+            knowledge_graph: knowledgeGraph,
+            related_questions: relatedQuestions,
+            next_page_available: nextPageAvailable,
+            tables: [],
+            paragraphs: [],
+            sections: [],
+            metadata,
+            domHit,
+        };
+    }
+
+    const extractTables = (rootEl) => {
+        const tableEls = Array.from((rootEl || document).querySelectorAll('table')).slice(0, 8);
+        const out = [];
+        for (const tbl of tableEls) {
+            const caption = cleanText(tbl.querySelector('caption')?.innerText || '');
+            let headers = [];
+            const rows = [];
+            const trs = Array.from(tbl.querySelectorAll('tr')).slice(0, 40);
+            for (let idx = 0; idx < trs.length; idx++) {
+                const tr = trs[idx];
+                const thCells = Array.from(tr.querySelectorAll('th'));
+                const cells = Array.from(tr.querySelectorAll('th, td')).map(c => cleanText(c.innerText)).slice(0, 16);
+                if (cells.length === 0 || cells.every(c => !c)) continue;
+                if (idx === 0 && thCells.length >= Math.max(1, Math.floor(cells.length / 2)) && headers.length === 0) {
+                    headers = cells;
+                } else {
+                    rows.push(cells);
+                }
+            }
+            if (!headers.length && rows.length >= 2) {
+                headers = rows.shift();
+            }
+            const tfoot = cleanText(tbl.querySelector('tfoot')?.innerText || '');
+            if (headers.length || rows.length) {
+                out.push({ caption, headers, rows: rows.slice(0, 35), footnote: tfoot });
+            }
+        }
+        return out;
+    };
+
+    const chosenRoot = selector
+        ? document.querySelector(selector)
+        : (document.querySelector('article, main, [role="main"]') || document.body);
+
+    const tables = extractTables(chosenRoot || document);
+
+    let cleanParagraphs = [];
+    let mainText = '';
+    if (chosenRoot) {
+        const clone = chosenRoot.cloneNode(true);
+        for (const noise of clone.querySelectorAll('script, style, noscript, svg, nav, footer, aside, [role="navigation"], [aria-hidden="true"], .cookie-banner, #cookie-banner')) {
+            noise.remove();
+        }
+        const blockNodes = Array.from(clone.querySelectorAll('p, li, pre, blockquote, h1, h2, h3, h4'));
+        const seen = new Set();
+        for (const node of blockNodes) {
+            const t = cleanText(node.innerText);
+            if (t.length < 20 || seen.has(t)) continue;
+            seen.add(t);
+            cleanParagraphs.push(t);
+            if (cleanParagraphs.length >= 45) break;
+        }
+        mainText = cleanText(clone.innerText || '');
+    }
+    if (!mainText && document.body) {
+        mainText = cleanText(document.body.innerText || '');
+    }
+
+    const headings = Array.from((chosenRoot || document).querySelectorAll('h1,h2,h3'))
+      .slice(0, 16)
+      .map(h => `${h.tagName}: ${cleanText(h.innerText)}`);
+    const links = includeLinks
+      ? Array.from((chosenRoot || document).querySelectorAll('a[href]'))
+          .slice(0, 20)
+          .map(a => ({ text: cleanText(a.innerText).slice(0, 80), href: a.href }))
+          .filter(l => l.href && !l.href.startsWith('javascript:'))
+      : [];
+
+    return {
+        url: location.href,
+        title: document.title,
+        headings,
+        text: mainText.slice(0, maxTextChars || 6000),
+        paragraphs: cleanParagraphs,
+        tables,
+        links,
+        search_results: [],
+        metadata,
+        domHit,
+    };
+}"""
+
+
+def _format_tables_preview(tables: list[dict[str, Any]], max_tables: int = 3) -> str:
+    if not tables:
+        return ""
+    blocks: list[str] = ["Tables:"]
+    for idx, tbl in enumerate(tables[:max_tables], 1):
+        cap = tbl.get("caption")
+        headers = tbl.get("headers") or []
+        rows = tbl.get("rows") or []
+        blocks.append(f"  Table {idx}" + (f" ({cap})" if cap else "") + ":")
+        if headers:
+            blocks.append("    | " + " | ".join(str(h) for h in headers) + " |")
+        for row in rows[:10]:
+            blocks.append("    | " + " | ".join(str(c) for c in row) + " |")
+        if tbl.get("footnote"):
+            blocks.append(f"    Footnote: {tbl['footnote']}")
+    return "\n".join(blocks)
+
+
+def execute_browser_extract_structured(
+    args: dict[str, Any],
+    *,
+    run_id: str,
+    worker: str = "Agent-A",
+    log_fn: Optional[Callable[[str, str], None]] = None,
+) -> dict[str, Any]:
+    """
+    Navigate (if `url` provided) and extract structured research data (text, tables,
+    links, metadata, pagination, challenge status) directly via Obscura CDP.
+    """
+    init_browser_session(run_id, max_agents=3)
+    target_worker = str(args.get("worker") or worker or "Agent-A")
+    raw_url = str(args.get("url") or "").strip()
+    selector = str(args.get("selector") or "").strip()
+    include_links = bool(args.get("include_links", True))
+    max_text_chars = int(args.get("max_text_chars", 7000) or 7000)
+    wait_until = str(args.get("wait_until") or "domcontentloaded")
+    if wait_until not in ("load", "domcontentloaded", "networkidle", "commit"):
+        wait_until = "domcontentloaded"
+
+    def _emit(msg: str) -> None:
+        if log_fn:
+            log_fn(run_id, msg)
+
+    async def _run_on_thread() -> dict[str, Any]:
+        tab_key = get_worker_tab_id(run_id, target_worker)
+        page = await _OBSCURA_THREAD.get_page(run_id, tab_key)
+        page_entry = _OBSCURA_THREAD.get_page_entry(run_id, tab_key)
+        action_started_at = time.monotonic()
+        http_status: Optional[int] = None
+
+        if raw_url:
+            url = _normalize_url(raw_url)
+            update_worker_cursor(
+                run_id,
+                target_worker,
+                "navigate",
+                url,
+                x=VIEWPORT_WIDTH * 0.45,
+                y=56.0,
+                url=url,
+                active=True,
+                increment_click=True,
+                browser_used=True,
+            )
+            try:
+                resp = await page.goto(url, wait_until=wait_until, timeout=14000)
+                if resp is not None:
+                    http_status = int(resp.status)
+            except Exception as nav_exc:
+                if "timeout" not in str(nav_exc).lower():
+                    raise
+            if "bing.com/search" in (page.url or "").lower():
+                try:
+                    await page.wait_for_selector("#b_results li.b_algo, #b_results", timeout=2500)
+                except Exception:
+                    pass
+            elif "google." in (page.url or "").lower() and "/search" in (page.url or "").lower():
+                try:
+                    await page.wait_for_selector("#search div.g, #rso", timeout=2500)
+                except Exception:
+                    pass
+
+        data = await page.evaluate(
+            _STRUCTURED_EXTRACT_JS,
+            {
+                "selector": selector,
+                "includeLinks": include_links,
+                "selectors": list(_CHALLENGE_SELECTORS),
+                "maxTextChars": max_text_chars,
+            },
+        )
+        shot = await _capture_screenshot_data_url(
+            page, entry=page_entry, action_started_at=action_started_at
+        )
+        update_worker_cursor(
+            run_id,
+            target_worker,
+            "extract",
+            str(data.get("url") or page.url),
+            x=VIEWPORT_WIDTH * 0.5,
+            y=VIEWPORT_HEIGHT * 0.42,
+            url=page.url,
+            title=str(data.get("title") or page.url),
+            screenshot=shot,
+            active=True,
+            browser_used=True,
+        )
+
+        cur_url = str(data.get("url") or page.url)
+        title = str(data.get("title") or cur_url)
+        text = str(data.get("text") or "")
+        dom_hit = str(data.get("domHit") or "")
+        challenge_reason = _detect_bot_challenge(cur_url, title, text, dom_hit)
+        inaccessible_reason = None
+        if challenge_reason:
+            inaccessible_reason = f"blocked_captcha:{challenge_reason}"
+        elif http_status is not None and http_status >= 400:
+            inaccessible_reason = f"http_{http_status}"
+        elif not text.strip() and not data.get("tables") and not data.get("search_results"):
+            inaccessible_reason = "empty_content"
+
+        _emit(
+            f"[BROWSER] {target_worker} extracted {cur_url} "
+            f"(tables={len(data.get('tables') or [])}, status={inaccessible_reason or 'ok'})"
+        )
+        return {
+            "ok": inaccessible_reason is None,
+            "status": "blocked_captcha" if challenge_reason else ("inaccessible" if inaccessible_reason else "extracted"),
+            "reason": inaccessible_reason,
+            "http_status": http_status,
+            "url": cur_url,
+            "title": title,
+            "headings": list(data.get("headings") or []),
+            "text": text,
+            "paragraphs": list(data.get("paragraphs") or []),
+            "tables": list(data.get("tables") or []),
+            "links": list(data.get("links") or []),
+            "search_results": list(data.get("search_results") or []),
+            "serp_engine": data.get("serp_engine"),
+            "answer_box": data.get("answer_box"),
+            "knowledge_graph": data.get("knowledge_graph"),
+            "related_questions": list(data.get("related_questions") or []),
+            "next_page_available": bool(data.get("next_page_available", False)),
+            "metadata": dict(data.get("metadata") or {}),
+            "accessed_at": _now_iso(),
+        }
+
+    try:
+        return _OBSCURA_THREAD.submit(_run_on_thread, timeout=45.0)
+    except Exception as exc:
+        update_worker_cursor(
+            run_id,
+            target_worker,
+            "error",
+            str(exc)[:100],
+            active=False,
+            browser_used=True,
+        )
+        _emit(f"[BROWSER] {target_worker} extract error on {raw_url or 'page'}: {exc}")
+        return {
+            "ok": False,
+            "status": "timeout" if "timeout" in str(exc).lower() else "inaccessible",
+            "reason": str(exc),
+            "http_status": None,
+            "url": raw_url or "",
+            "title": raw_url or "Error",
+            "headings": [],
+            "text": "",
+            "paragraphs": [],
+            "tables": [],
+            "links": [],
+            "search_results": [],
+            "metadata": {},
+            "accessed_at": _now_iso(),
+        }
+
+
 def execute_browser_tool(
     tool: str,
     args: dict[str, Any],
@@ -1256,6 +1836,11 @@ def execute_browser_tool(
             if "bing.com/search" in (page.url or "").lower():
                 try:
                     await page.wait_for_selector("#b_results li.b_algo, #b_results", timeout=2000)
+                except Exception:
+                    pass
+            elif "google." in (page.url or "").lower() and "/search" in (page.url or "").lower():
+                try:
+                    await page.wait_for_selector("#search div.g, #rso", timeout=2000)
                 except Exception:
                     pass
 
@@ -1447,50 +2032,12 @@ def execute_browser_tool(
                 _, cx, cy = await _locate_target(page, selector=selector)
 
             data = await page.evaluate(
-                """({ selector, includeLinks, selectors }) => {
-                    let domHit = '';
-                    for (const sel of selectors) {
-                        if (document.querySelector(sel)) { domHit = sel; break; }
-                    }
-                    const isBingSearch = location.hostname.includes('bing.com') && location.pathname.startsWith('/search');
-                    if (isBingSearch && !selector) {
-                        const items = Array.from(document.querySelectorAll('#b_results li.b_algo')).slice(0, 12);
-                        const results = items.map(li => {
-                            const a = li.querySelector('h2 a[href]');
-                            const desc = li.querySelector('.b_caption p, p');
-                            return {
-                                text: (a?.innerText || '').trim().slice(0, 120),
-                                href: a?.href || '',
-                                snippet: (desc?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 260),
-                            };
-                        }).filter(r => r.href);
-                        const headings = results.map(r => `RESULT: ${r.text}`);
-                        const text = results.map((r, i) => `${i + 1}. ${r.text}\\n   URL: ${r.href}\\n   Snippet: ${r.snippet}`).join('\\n\\n').slice(0, 4000);
-                        return {
-                            url: location.href,
-                            title: document.title,
-                            headings,
-                            text: text || (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 4000),
-                            links: includeLinks ? results.map(r => ({ text: r.text, href: r.href })) : [],
-                            domHit,
-                        };
-                    }
-                    const root = selector ? document.querySelector(selector) : document.body;
-                    const text = (root?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 4000);
-                    const headings = Array.from(document.querySelectorAll('h1,h2,h3'))
-                      .slice(0, 12)
-                      .map(h => `${h.tagName}: ${(h.innerText || '').trim()}`);
-                    const links = includeLinks
-                      ? Array.from(document.querySelectorAll('a[href]'))
-                          .slice(0, 15)
-                          .map(a => ({ text: (a.innerText || '').trim().slice(0, 80), href: a.href }))
-                      : [];
-                    return { url: location.href, title: document.title, headings, text, links, domHit };
-                }""",
+                _STRUCTURED_EXTRACT_JS,
                 {
                     "selector": selector,
                     "includeLinks": include_links,
                     "selectors": list(_CHALLENGE_SELECTORS),
+                    "maxTextChars": 5000,
                 },
             )
             shot = await _capture_screenshot_data_url(
@@ -1533,12 +2080,21 @@ def execute_browser_tool(
                 f"  - {l.get('text') or '(link)'}: {l.get('href')}"
                 for l in data.get("links", [])
             )
+            meta = data.get("metadata") or {}
+            meta_parts = [
+                f"{k}={meta[k]}"
+                for k in ("author", "organization", "published_at", "next_page_url")
+                if meta.get(k)
+            ]
+            tables_str = _format_tables_preview(data.get("tables") or [])
             return (
                 f"URL: {data.get('url')}\n"
                 f"Title: {data.get('title')}\n"
-                f"Headings:\n{headings_str or '  (none)'}\n\n"
-                f"Links:\n{links_str or '  (none)'}\n\n"
-                f"Text:\n{data.get('text', '')}"
+                + (f"Metadata: {', '.join(meta_parts)}\n" if meta_parts else "")
+                + f"Headings:\n{headings_str or '  (none)'}\n\n"
+                + (f"{tables_str}\n\n" if tables_str else "")
+                + f"Links:\n{links_str or '  (none)'}\n\n"
+                + f"Text:\n{data.get('text', '')}"
             )
 
         if normalized_tool == "browser_screenshot":

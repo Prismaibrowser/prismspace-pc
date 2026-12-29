@@ -50,7 +50,7 @@ def _seed_kws_files(models_dir: pathlib.Path) -> pathlib.Path:
     ):
         (kws_dir / fn).write_bytes(b"stub")
     (kws_dir / "tokens.txt").write_text(
-        "<blk> 0\n<sos/eos> 1\n<unk> 2\nS 3\nM 19\nR 24\nP 26\nRI 58\n\u2581P 76\nIS 187\n",
+        "<blk> 0\n<sos/eos> 1\n<unk> 2\nS 3\nM 19\nR 24\nP 26\nI 31\nRI 58\n\u2581P 76\nIS 187\n",
         encoding="utf-8",
     )
     return kws_dir
@@ -103,6 +103,7 @@ class PrismWakeWordTests(unittest.TestCase):
             kws_dir = _seed_kws_files(pathlib.Path(tmp))
             lines = voice_service.build_keywords_lines("Prism", kws_dir / "tokens.txt")
             self.assertTrue(any("\u2581P RI S M @Prism" in ln for ln in lines))
+            self.assertTrue(any("\u2581P R I S M @Prism" in ln for ln in lines))
             with self.assertRaises(voice_service.VoiceError):
                 voice_service.encode_wake_phrase_bpe("ZXQ", kws_dir / "tokens.txt")
 
@@ -220,6 +221,12 @@ class PrismRoutingAndEndToEndTests(unittest.TestCase):
 
     def test_conservative_routing_matrix(self) -> None:
         simple_queries = [
+            "hi",
+            "hello",
+            "hello prism",
+            "tell me a joke",
+            "write a haiku about rain",
+            "what is python used for?",
             "What is machine learning?",
             "Explain recursion.",
             "What does HTTP mean?",

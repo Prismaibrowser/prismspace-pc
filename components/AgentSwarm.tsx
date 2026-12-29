@@ -18,6 +18,8 @@ import { BorderBeam } from 'border-beam';
 import { AgentSwarmIcon } from '@/components/tools/ToolIcons';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { prismFetch } from '@/lib/desktop-api';
+import { openMediaUrl } from '@/lib/desktop-settings';
+import { processMediaActionEvent } from '@/lib/media-client';
 import {
   Activity,
   AlertCircle,
@@ -46,6 +48,8 @@ import {
   Lock,
   MessageSquare,
   Mic,
+  Music2,
+  Play,
   Plus,
   Radio,
   RefreshCw,
@@ -335,6 +339,8 @@ import {
   checkSwarmHealth,
   getAgentBrowserState,
   streamAgentBrowserState,
+  getAgentDocumentState,
+  streamAgentDocumentState,
   getAgentWorkspaceState,
   saveAgentWorkspaceFile,
   listMcpServers,
@@ -357,6 +363,7 @@ import {
   STATUS_LABELS,
   isTerminal,
   type AgentBrowserState,
+  type AgentDocumentState,
   type AgentWorkspaceState,
   type McpServerStatus,
   type McpTokenStatus,
@@ -371,7 +378,8 @@ import toast from 'react-hot-toast';
 import { AgentCard } from './AgentCard';
 import { AgentBotAvatar, getAgentPersona } from './AgentBotAvatar';
 import { CodeWorkspace, extractWorkspaceFilesFromMarkdown, type WorkspaceFile } from './CodeWorkspace';
-import { SwarmReplyBar } from './SwarmReplyBar';
+import { DocumentWorkspace } from './DocumentWorkspace';
+import { SwarmReplyBar, readAttachmentFile } from './SwarmReplyBar';
 import GridLoader from '@/components/ui/smoothui/grid-loader';
 import { SwarmDagGraph } from './SwarmDagGraph';
 import { SwarmBrowserWindow } from './SwarmBrowserWindow';
@@ -545,7 +553,7 @@ function TransferProgress({ status, onCancel }: { status: TransferStatus | null;
 
 // ── View types ──────────────────────────────────────────────────────────────
 type SwarmView = 'launch' | 'runs' | 'improvements' | 'settings';
-type InspectorTab = 'dag' | 'browser' | 'workspace' | 'logs' | 'checkpoints' | 'output';
+type InspectorTab = 'dag' | 'documents' | 'browser' | 'workspace' | 'logs' | 'checkpoints' | 'output';
 
 const VIEW_TABS: { id: SwarmView; label: string; icon: typeof Send }[] = [
   { id: 'launch', label: 'Mission', icon: Send },
@@ -625,6 +633,8 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   const [deletingSkillId, setDeletingSkillId] = useState<string | null>(null);
   const [expandedSkillPreviewId, setExpandedSkillPreviewId] = useState<string | null>(null);
   const skillFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [launchAttachments, setLaunchAttachments] = useState<SwarmAttachment[]>([]);
+  const launchFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshSkills = useCallback(async () => {
     setSkillsLoading(true);
@@ -903,7 +913,11 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   const syncedRunIdsRef = useRef<Set<string>>(new Set());
 
   const isPdfGenerationPrompt = useCallback((text?: string | null): boolean => {
-    return /\b(pdf|reportlab|pypdf|fpdf|weasyprint)\b|\.pdf\b/i.test(text || '');
+    const t = text || '';
+    if (/\b(react\s+app|next\.?js\s+app|web\s*app|website|landing\s*page|viewer\s+component|ui\s+component)\b/i.test(t)) {
+      return false;
+    }
+    return /(\.pdf|\.xlsx?)\b|\b(pdf|reportlab|pypdf|fpdf|weasyprint|excel|xlsx|spreadsheet|workbook|literature\s+review|research\s+paper|technical\s+report|study\s+guide|business\s+report|project\s+report|detailed\s+report|polished\s+report)\b/i.test(t);
   }, []);
 
   useEffect(() => {
@@ -1042,6 +1056,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('dag');
   const [planDrawerOpen, setPlanDrawerOpen] = useState(false);
   const [browserState, setBrowserState] = useState<AgentBrowserState | null>(null);
+  const [documentState, setDocumentState] = useState<AgentDocumentState | null>(null);
   const [workspaceState, setWorkspaceState] = useState<AgentWorkspaceState | null>(null);
   const [checkpoints, setCheckpoints] = useState<SwarmCheckpoint[]>([]);
   const [loadingCheckpoints, setLoadingCheckpoints] = useState(false);
@@ -1671,6 +1686,8 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
         worker_models: launchWorkerModels,
         selected_skills: selectedSkills.length > 0 ? selectedSkills : undefined,
         decision_config: appSettingsState?.decision_engine,
+        search_config: appSettingsState?.search,
+        attachments: launchAttachments.length > 0 ? launchAttachments : undefined,
       };
       const agent = await createAgent(payload);
       await db.agent_chat_messages.add({
@@ -1682,10 +1699,11 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
         createdAt: Date.now(),
       });
       setObjective('');
+      setLaunchAttachments([]);
       setSelectedId(agent.id);
       setActiveView('runs');
       if (isPdfGenerationPrompt(trimmedObjective)) {
-        setInspectorTab('logs');
+        setInspectorTab('documents');
       }
       await refresh();
       return agent.id;
@@ -1939,7 +1957,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
       const isPdfRun = isPdfGenerationPrompt(selectedAgent.objective);
 
       if (isPdfRun && (switchedAgent || justFinished || !isTerminal(selectedAgent.status))) {
-        setInspectorTab('logs');
+        setInspectorTab('documents');
         prevSelectedStatusRef.current = { id: selectedAgent.id, status: selectedAgent.status };
         return;
       }
@@ -2064,6 +2082,36 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
     return () => {
       cancelled = true;
       stopStream();
+    };
+  }, [selectedId, selectedAgent?.status]);
+
+  // Stream live Document Intelligence state (Preview, Generation Steps, Research Sources, Output)
+  useEffect(() => {
+    if (!selectedId || (selectedAgent && isCodeModeForRun(selectedAgent))) {
+      setDocumentState(null);
+      return;
+    }
+
+    let cancelled = false;
+    const isActiveRun = selectedAgent ? !isTerminal(selectedAgent.status) : true;
+    const applyDocState = (state: AgentDocumentState) => {
+      if (cancelled) return;
+      setDocumentState(state);
+    };
+
+    if (!isActiveRun) {
+      getAgentDocumentState(selectedId)
+        .then(applyDocState)
+        .catch(() => setDocumentState(null));
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const stopDocStream = streamAgentDocumentState(selectedId, applyDocState);
+    return () => {
+      cancelled = true;
+      stopDocStream();
     };
   }, [selectedId, selectedAgent?.status]);
 
@@ -2447,6 +2495,39 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                             <Upload className="size-3 text-[#30d158]" />
                             <span>{uploadingSkill ? 'Adding…' : 'Add Skill'}</span>
                           </button>
+                          <input
+                            ref={launchFileInputRef}
+                            type="file"
+                            multiple
+                            accept=".pdf,.xlsx,.xlsm,.docx,.csv,.tsv,.json,.md,.txt,.png,.jpg,.jpeg,.webp"
+                            className="hidden"
+                            onChange={async (e) => {
+                              const files = e.target.files;
+                              if (!files || files.length === 0) return;
+                              try {
+                                const parsed = await Promise.all(Array.from(files).slice(0, 6).map(readAttachmentFile));
+                                setLaunchAttachments((prev) => [...prev, ...parsed].slice(0, 8));
+                              } catch {
+                                toast.error('Could not read attached file');
+                              } finally {
+                                e.target.value = '';
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => launchFileInputRef.current?.click()}
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
+                              launchAttachments.length > 0
+                                ? 'border-[#30d158]/35 bg-[#30d158]/10 text-[#30d158]'
+                                : 'border-white/[0.08] bg-white/[0.04] text-white/75 hover:border-white/20 hover:text-white',
+                            )}
+                            title="Attach PDF, Excel, DOCX, CSV, or images"
+                          >
+                            <FolderOpen className="size-3 text-[#30d158]" />
+                            <span>{launchAttachments.length > 0 ? `Files (${launchAttachments.length})` : 'Attach'}</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => setShowByokModal(true)}
@@ -2467,6 +2548,29 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                       className="h-full w-full flex-1 overflow-hidden flex flex-col"
                     />
                   </BorderBeam>
+                  {launchAttachments.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 px-1">
+                      {launchAttachments.map((att, idx) => (
+                        <span
+                          key={`${att.name}-${idx}`}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-2.5 py-1 text-[11px] text-white/80"
+                        >
+                          <FileText className="size-3 text-[#00df81]" />
+                          <span className="max-w-[160px] truncate">{att.name}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLaunchAttachments((prev) => prev.filter((_, i) => i !== idx))
+                            }
+                            className="text-white/45 hover:text-white cursor-pointer"
+                            aria-label={`Remove ${att.name}`}
+                          >
+                            <X className="size-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {/* Right: Launch Page Hub with Chat History, BYOK & Config (lg:col-span-5) */}
@@ -3250,6 +3354,12 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           {([
                             { id: 'dag' as InspectorTab, label: 'Pipeline', icon: GitBranch },
                             {
+                              id: 'documents' as InspectorTab,
+                              label: 'Documents',
+                              icon: FileText,
+                              dot: Boolean(documentState?.enabled || documentState?.active || (documentState?.artifacts?.length ?? 0) > 0),
+                            },
+                            {
                               id: 'browser' as InspectorTab,
                               label: 'Browser',
                               icon: Globe,
@@ -3373,6 +3483,27 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           )}
                           <div ref={dagLogsEndRef} />
                         </div>
+                      </motion.div>
+
+                      {/* Documents Workspace Tab (PDF & Excel Preview, Generation Steps, Research Sources, Output) */}
+                      <motion.div
+                        aria-hidden={inspectorTab !== 'documents'}
+                        initial={false}
+                        animate={{
+                          opacity: inspectorTab === 'documents' ? 1 : 0,
+                          y: inspectorTab === 'documents' ? 0 : 6,
+                        }}
+                        transition={{ duration: 0.2, ease: [0.32, 0.72, 0, 1] }}
+                        className={`absolute inset-0 h-full min-h-0 ${
+                          inspectorTab === 'documents' ? 'pointer-events-auto z-10' : 'pointer-events-none z-0'
+                        }`}
+                        style={{ willChange: 'transform, opacity' }}
+                      >
+                        <DocumentWorkspace
+                          agent={selectedAgent}
+                          documentState={documentState}
+                          onStateUpdated={setDocumentState}
+                        />
                       </motion.div>
 
                       {/* Live Multi-Agent Browser Window Tab */}
@@ -3522,7 +3653,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                                       setSubmittingFeedback(true);
                                       try {
                                         await submitOrpoFeedback({
-                                          prompt: selectedAgent.objective,
+                                          prompt: selectedAgent.objective || 'Agent Swarm run',
                                           rating: 'good',
                                           run_id: selectedAgent.id,
                                           chosen: selectedAgent.result ?? '',
@@ -3534,8 +3665,8 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                                         setFlaggingRunId(null);
                                         toast.success('Feedback saved');
                                         void refreshRunMemory();
-                                      } catch {
-                                        toast.error('Could not save feedback');
+                                      } catch (err) {
+                                        toast.error(err instanceof Error ? err.message : 'Could not save feedback');
                                       } finally {
                                         setSubmittingFeedback(false);
                                       }
@@ -3587,7 +3718,7 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                                 setSubmittingFeedback(true);
                                 try {
                                   await submitOrpoFeedback({
-                                    prompt: selectedAgent.objective,
+                                    prompt: selectedAgent.objective || 'Agent Swarm run',
                                     rating: 'bad',
                                     run_id: selectedAgent.id,
                                     note: flagNote.trim(),
@@ -3601,8 +3732,8 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                                   setFlagNote('');
                                   toast.success('Issue saved for future runs');
                                   void refreshRunMemory();
-                                } catch {
-                                  toast.error('Could not save issue');
+                                } catch (err) {
+                                  toast.error(err instanceof Error ? err.message : 'Could not save issue');
                                 } finally {
                                   setSubmittingFeedback(false);
                                 }
@@ -3624,6 +3755,51 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                                 Save issue
                               </button>
                             </form>
+                          )}
+                          {selectedAgent.media_actions && selectedAgent.media_actions.length > 0 && (
+                            <div className="mb-4 space-y-2 rounded-xl border border-white/[0.08] bg-white/[0.02] p-3">
+                              <div className="text-xs font-medium text-slate-300">Media Playback</div>
+                              <div className="space-y-1.5">
+                                {selectedAgent.media_actions.map((m, idx) => (
+                                  <div
+                                    key={m.action_id || `${idx}-${m.title}`}
+                                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-black/30 px-3 py-2 text-xs"
+                                  >
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <Music2 className="size-3.5 shrink-0 text-[#00df81]" />
+                                      <span className="truncate font-medium text-white">
+                                        {m.title || 'Media'}
+                                      </span>
+                                      <span className="text-[11px] text-slate-400">
+                                        {m.mode === 'external_browser' ? 'System Browser' : 'In-App Player'}
+                                      </span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5">
+                                      {m.stream_url && (
+                                        <button
+                                          type="button"
+                                          onClick={() => void processMediaActionEvent({ ...m, action: 'play' })}
+                                          className="inline-flex h-7 items-center gap-1 rounded-md bg-[#00df81] px-2.5 text-[11px] font-semibold text-[#05180d] hover:bg-[#19e891] cursor-pointer"
+                                        >
+                                          <Play className="size-3 fill-current" />
+                                          Play in PrismSpace
+                                        </button>
+                                      )}
+                                      {(m.external_url || m.url) && (
+                                        <button
+                                          type="button"
+                                          onClick={() => void openMediaUrl(m.external_url || m.url || '')}
+                                          className="inline-flex h-7 items-center gap-1 rounded-md bg-white/[0.08] px-2.5 text-[11px] font-medium text-slate-200 hover:bg-white/[0.14] cursor-pointer"
+                                        >
+                                          <ExternalLink className="size-3" />
+                                          Open in Browser
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
                           )}
                           {selectedAgent.result ? (
                             selectedAgent.status === 'failed' || /^Error:/i.test(selectedAgent.result.trim()) ? (

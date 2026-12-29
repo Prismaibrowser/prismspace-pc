@@ -233,6 +233,44 @@ class VoiceServiceTests(unittest.TestCase):
                         voice_service.synthesize_speech_wav("Hello", voice="kristin", custom_dir=tmp)
                     self.assertEqual(ctx.exception.code, expected_code)
 
+    def test_personaplex_status_and_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = pathlib.Path(tmp)
+            st_missing = voice_service.check_personaplex_status(
+                server_url="http://127.0.0.1:9",
+                custom_dir=tmp,
+            )
+            self.assertEqual(st_missing["id"], "nvidia/personaplex-7b-v1")
+            self.assertFalse(st_missing["installed"])
+            self.assertFalse(st_missing["server_reachable"])
+
+            pplex_dir = models_dir / "personaplex" / voice_service.PERSONAPLEX_MODEL_SPEC["folder_name"]
+            pplex_dir.mkdir(parents=True, exist_ok=True)
+            (pplex_dir / "config.json").write_text("{}", encoding="utf-8")
+            (pplex_dir / "model.safetensors").write_bytes(b"weights")
+
+            st_present = voice_service.check_personaplex_status(
+                server_url="http://127.0.0.1:9",
+                custom_dir=tmp,
+            )
+            self.assertTrue(st_present["installed"])
+            self.assertTrue(voice_service.delete_voice_model("personaplex", "nvidia/personaplex-7b-v1", custom_dir=tmp))
+            self.assertFalse(pplex_dir.exists())
+
+    def test_turn_recorder_in_memory_wav_encoding_and_cancel(self) -> None:
+        rec = voice_service.VoiceTurnRecorder()
+        rec._capturing = True
+        rec._append_pcm(np.full(1600, 0.25, dtype=np.float32))
+        st = rec.get_status()
+        self.assertTrue(st["capturing"])
+        self.assertGreater(st["level"], 0.0)
+        wav_bytes = rec.stop_wav_bytes()
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            self.assertEqual(wf.getframerate(), 16000)
+            self.assertEqual(wf.getnframes(), 1600)
+        rec.cancel()
+        self.assertFalse(rec.get_status()["capturing"])
+
 
 if __name__ == "__main__":
     unittest.main()

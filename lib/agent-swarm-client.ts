@@ -5,6 +5,8 @@
 import { capturePrismEvent } from '@/lib/posthog-client';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { prismFetch } from '@/lib/desktop-api';
+import type { SearchSettings } from '@/lib/desktop-settings';
+import type { MediaActionEvent } from '@/lib/media-client';
 /**
  * lib/agent-swarm-client.ts
  * ─────────────────────────
@@ -129,6 +131,7 @@ export interface SwarmAgent {
   typed_decision?: TypedExecutionDecision | null;
   worker_models?: Array<{ model: string; provider: ModelProvider }>;
   execution_plan?: SwarmPlanStep[];
+  media_actions?: MediaActionEvent[];
   semantic_plan?: {
     tab_mode?: string;
     program_kind?: string;
@@ -211,6 +214,9 @@ export interface CreateAgentPayload {
     min_confidence?: number;
     cache_enabled?: boolean;
   };
+  search_config?: Partial<SearchSettings>;
+  attachments?: SwarmAttachment[];
+  document_template?: string;
 }
 
 export interface SwarmWorkerAssignment {
@@ -1547,4 +1553,323 @@ export async function validateOrpoTrainingDryRun(minTrainRows = 2): Promise<{
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail ?? data.error ?? `Dry-run validation failed: ${res.status}`);
   return data;
+}
+
+// ── Document Intelligence & Generation Workspace API ─────────────────────────
+
+export type DocumentStageStatus =
+  | 'waiting'
+  | 'running'
+  | 'completed'
+  | 'needs_attention'
+  | 'failed'
+  | 'skipped';
+
+export interface DocumentGenerationStage {
+  task_id: string;
+  generation_type: 'pdf' | 'excel';
+  stage_id: string;
+  stage_name: string;
+  description: string;
+  status: DocumentStageStatus;
+  started_at?: string | null;
+  completed_at?: string | null;
+  duration_ms?: number | null;
+  diagnostics?: string | null;
+  error_details?: string | null;
+}
+
+export interface DocumentResearchSource {
+  source_id: string;
+  title: string;
+  url: string;
+  domain: string;
+  source_type: string;
+  author?: string | null;
+  organization?: string | null;
+  publication_date?: string | null;
+  access_date: string;
+  extraction_status: 'extracted' | 'blocked_captcha' | 'inaccessible' | 'timeout' | 'empty' | 'snippet_only' | string;
+  verification_status: 'verified' | 'corroborated' | 'conflicting' | 'unverified' | 'unavailable' | string;
+  supporting_claims: number;
+  error_reason?: string | null;
+  relevant_passages?: string[];
+  from_cache?: boolean;
+}
+
+export interface DocumentEvidenceClaim {
+  claim_id: string;
+  statement: string;
+  topic: string;
+  source_id: string;
+  source_url: string;
+  source_title: string;
+  supporting_passage: string;
+  publication_date?: string | null;
+  extraction_status: string;
+  verification_status: string;
+  evidence_quality: string;
+  corroborating_source_ids?: string[];
+  conflict_note?: string | null;
+}
+
+export interface DocumentPreviewPage {
+  page: number;
+  width: number;
+  height: number;
+  file_name: string;
+}
+
+export interface ExcelCellPreview {
+  col: string;
+  row: number;
+  address: string;
+  raw: string;
+  display: string;
+  is_formula: boolean;
+  error?: string | null;
+  number_format: string;
+  bold: boolean;
+  is_header: boolean;
+}
+
+export interface ExcelSheetPreview {
+  name: string;
+  row_count: number;
+  col_count: number;
+  col_widths: number[];
+  rows: ExcelCellPreview[][];
+  charts: Array<{ title: string; type: string }>;
+}
+
+export interface DocumentValidationCheck {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface DocumentArtifact {
+  doc_id: string;
+  format: 'pdf' | 'excel';
+  title: string;
+  template: string;
+  file_name: string;
+  file_path: string;
+  file_size: number;
+  created_at: string;
+  page_count: number;
+  auto_repaired?: boolean;
+  formula_count?: number;
+  error_count?: number;
+  warnings: string[];
+  checks: DocumentValidationCheck[];
+  preview_pages: DocumentPreviewPage[];
+  workbook_preview?: {
+    title: string;
+    subtitle: string;
+    sheets: ExcelSheetPreview[];
+  } | null;
+}
+
+export interface AgentDocumentState {
+  run_id: string;
+  enabled: boolean;
+  active: boolean;
+  generation_type: 'pdf' | 'excel' | null;
+  state_seq: number;
+  stages: DocumentGenerationStage[];
+  research: {
+    required: boolean;
+    sources: DocumentResearchSource[];
+    claims: DocumentEvidenceClaim[];
+    conflicts: Array<{ claim_ids: string[]; source_ids: string[]; summary: string }>;
+    limitations: string[];
+    stats?: Record<string, number>;
+  };
+  artifacts: DocumentArtifact[];
+  active_document_id: string | null;
+  updated_at: string;
+}
+
+export async function getAgentDocumentState(agentId: string): Promise<AgentDocumentState> {
+  const res = await prismFetch(`${BASE}/agents/${encodeURIComponent(agentId)}/documents`, {
+    cache: 'no-store',
+  });
+  if (!res.ok) throw new Error(`Failed to fetch document state: ${res.status}`);
+  return (await res.json()) as AgentDocumentState;
+}
+
+export function streamAgentDocumentState(
+  agentId: string,
+  onState: (state: AgentDocumentState) => void,
+): () => void {
+  let closed = false;
+  let es: EventSource | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let streamAbort: AbortController | null = null;
+
+  const stopAll = () => {
+    if (es) {
+      es.close();
+      es = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (streamAbort) {
+      streamAbort.abort();
+      streamAbort = null;
+    }
+  };
+
+  const startPollingFallback = () => {
+    if (closed || pollTimer) return;
+    pollTimer = setInterval(async () => {
+      if (closed) return;
+      try {
+        const st = await getAgentDocumentState(agentId);
+        onState(st);
+        if (!st.active && (st.artifacts?.length ?? 0) > 0) {
+          stopAll();
+        }
+      } catch {
+        // retry on next tick
+      }
+    }, 1000);
+  };
+
+  if (isTauri()) {
+    const controller = new AbortController();
+    streamAbort = controller;
+    void (async () => {
+      try {
+        const response = await prismFetch(
+          `${BASE}/agents/${encodeURIComponent(agentId)}/documents/stream`,
+          {
+            headers: { Accept: 'text/event-stream' },
+            cache: 'no-store',
+            signal: controller.signal,
+          },
+        );
+        if (!response.ok || !response.body) throw new Error(`Document stream failed: ${response.status}`);
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!closed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split(/\r?\n\r?\n/);
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const data = frame
+              .split(/\r?\n/)
+              .filter((line) => line.startsWith('data:'))
+              .map((line) => line.slice(5).trimStart())
+              .join('\n');
+            if (!data) continue;
+            try {
+              const payload = JSON.parse(data) as { state?: AgentDocumentState; done?: boolean };
+              if (payload.state) onState(payload.state);
+              if (payload.done) {
+                stopAll();
+                return;
+              }
+            } catch {
+              // ignore malformed SSE chunk
+            }
+          }
+        }
+        if (!closed) startPollingFallback();
+      } catch {
+        if (!closed && !controller.signal.aborted) startPollingFallback();
+      }
+    })();
+  } else {
+    es = new EventSource(`${BASE}/agents/${encodeURIComponent(agentId)}/documents/stream`);
+    es.onmessage = (evt) => {
+      try {
+        const payload = JSON.parse(evt.data) as { state?: AgentDocumentState; done?: boolean };
+        if (payload.state) onState(payload.state);
+        if (payload.done) stopAll();
+      } catch {
+        // ignore malformed frame
+      }
+    };
+    es.onerror = () => {
+      es?.close();
+      es = null;
+      startPollingFallback();
+    };
+  }
+
+  getAgentDocumentState(agentId)
+    .then((st) => {
+      if (!closed) onState(st);
+    })
+    .catch(() => undefined);
+
+  return () => {
+    closed = true;
+    stopAll();
+  };
+}
+
+export async function fetchDocumentPageBlobUrl(
+  agentId: string,
+  docId: string,
+  pageNum: number,
+): Promise<string> {
+  const res = await prismFetch(
+    `${BASE}/agents/${encodeURIComponent(agentId)}/documents/${encodeURIComponent(docId)}/pages/${pageNum}`,
+    { cache: 'no-store' },
+  );
+  if (!res.ok) throw new Error(`Unable to render page ${pageNum}`);
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+export async function downloadAgentDocument(
+  agentId: string,
+  docId: string,
+  fileName: string,
+): Promise<void> {
+  const res = await prismFetch(
+    `${BASE}/agents/${encodeURIComponent(agentId)}/documents/${encodeURIComponent(docId)}/download`,
+    { cache: 'no-store' },
+  );
+  if (!res.ok) throw new Error(`Download failed (${res.status})`);
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+export async function regenerateAgentDocument(
+  agentId: string,
+  docId: string,
+  template?: string,
+): Promise<{ ok: boolean; artifact: DocumentArtifact; state: AgentDocumentState }> {
+  const res = await prismFetch(
+    `${BASE}/agents/${encodeURIComponent(agentId)}/documents/${encodeURIComponent(docId)}/regenerate`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(template ? { template } : {}),
+    },
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Regenerate failed (${res.status})`);
+  return data;
+}
+
+export async function revealDocumentLocation(filePath: string): Promise<void> {
+  if (!isTauri() || !filePath) return;
+  await invoke('reveal_in_file_manager', { path: filePath });
 }

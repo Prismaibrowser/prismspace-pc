@@ -5,7 +5,9 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, ShieldCheck, Sliders, Zap } from 'lucide-react';
+import { isTauri } from '@tauri-apps/api/core';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { ExternalLink, FolderOpen, RefreshCw, ShieldCheck, Sliders, Zap } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { AppleSwitch } from '@/components/unlumen-ui/apple-switch';
 import {
@@ -15,6 +17,7 @@ import {
   type TypedExecutionDecision,
 } from '@/lib/agent-swarm-client';
 import {
+  openExternalUrl,
   updateAppSettings,
   type AppSettings,
   type DecisionEngineSettings,
@@ -254,23 +257,82 @@ export function DecisionEngineSettingsPanel({
             <label htmlFor="laya-ckpt-input" className="text-xs font-medium text-slate-200">
               Local LAYA checkpoint directory (no automatic download)
             </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void openExternalUrl('https://nandhakishorm.github.io/laya/staged-adoption/')}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-[#00df81] hover:underline cursor-pointer"
+              >
+                LAYA Setup Guide
+                <ExternalLink className="size-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void openExternalUrl('https://github.com/NandhaKishorM/laya')}
+                className="inline-flex items-center gap-1 text-[11px] text-slate-300 hover:text-white hover:underline cursor-pointer"
+              >
+                GitHub
+                <ExternalLink className="size-3" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              id="laya-ckpt-input"
+              type="text"
+              value={ckptInput}
+              onChange={(e) => setCkptInput(e.target.value)}
+              placeholder="/path/to/local/laya-typed-decisions"
+              className="h-9 min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-[#070a0f] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-[#00df81] focus:outline-none"
+            />
+            {isTauri() && (
+              <button
+                type="button"
+                disabled={saving}
+                onClick={async () => {
+                  try {
+                    const selected = await openDialog({
+                      directory: true,
+                      multiple: false,
+                      title: 'Select Local LAYA Checkpoint Directory',
+                    });
+                    if (typeof selected === 'string' && selected.trim()) {
+                      setCkptInput(selected);
+                      await applyPatch({ laya_checkpoint_path: selected.trim() });
+                    }
+                  } catch {
+                    toast.error('Could not open folder picker');
+                  }
+                }}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 text-xs font-medium text-slate-200 hover:bg-white/[0.08] cursor-pointer"
+              >
+                <FolderOpen className="size-3.5 text-slate-400" />
+                Browse
+              </button>
+            )}
             <button
               type="button"
               disabled={saving}
               onClick={() => void applyPatch({ laya_checkpoint_path: ckptInput.trim() || null })}
-              className="rounded-md bg-white/[0.08] px-2.5 py-1 text-[11px] font-medium text-white hover:bg-white/[0.14] cursor-pointer"
+              className="h-9 rounded-lg bg-white/[0.08] px-3 text-xs font-medium text-white hover:bg-white/[0.14] cursor-pointer"
             >
               Save path
             </button>
           </div>
-          <input
-            id="laya-ckpt-input"
-            type="text"
-            value={ckptInput}
-            onChange={(e) => setCkptInput(e.target.value)}
-            placeholder="/path/to/local/laya-typed-decisions"
-            className="h-9 w-full rounded-lg border border-white/[0.1] bg-[#070a0f] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-[#00df81] focus:outline-none"
-          />
+
+          <div className="rounded-lg bg-white/[0.025] px-3 py-2 text-[11px] leading-relaxed text-slate-400">
+            Optional setup: install <code className="font-mono text-slate-300">laya==0.6.0</code> in your Python runtime, download a checkpoint folder (containing <code className="font-mono text-slate-300">config.json</code> and model weights) following the{' '}
+            <button
+              type="button"
+              onClick={() => void openExternalUrl('https://nandhakishorm.github.io/laya/staged-adoption/')}
+              className="text-[#00df81] hover:underline cursor-pointer"
+            >
+              LAYA documentation
+            </button>
+            , and select that directory above. Leave empty to use built-in deterministic routing.
+          </div>
+
           {status?.laya?.checkpoint_note && cfg.laya_enabled && (
             <p className="text-[11px] text-amber-300">{status.laya.checkpoint_note}</p>
           )}

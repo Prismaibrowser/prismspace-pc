@@ -20,9 +20,13 @@ import {
 } from 'lucide-react';
 import type { VoiceSettings } from '@/lib/desktop-settings';
 import {
+  cancelNativeVoiceCapture,
   encodeFloat32ChunksToWav,
   getVoiceStatus,
   mapMicrophoneError,
+  playWavNative,
+  startNativeVoiceCapture,
+  stopNativeVoiceCapture,
   synthesizeVoiceWav,
   transcribeWavAudio,
   type VoiceStatusSnapshot,
@@ -132,6 +136,7 @@ export function VoiceAssistantPanel({
   const abortControllerRef = useRef<AbortController | null>(null);
   const activeRunIdRef = useRef<string | null>(null);
   const spokenRunIdRef = useRef<string | null>(null);
+  const nativeCaptureRef = useRef<boolean>(false);
   const phaseRef = useRef<VoiceAssistantPhase>('idle');
 
   const setPhaseSync = useCallback((next: VoiceAssistantPhase) => {
@@ -168,6 +173,10 @@ export function VoiceAssistantPanel({
   }, [mic.state, setPhaseSync]);
 
   const teardownCaptureNodes = useCallback(() => {
+    if (nativeCaptureRef.current) {
+      nativeCaptureRef.current = false;
+      void cancelNativeVoiceCapture();
+    }
     try {
       processorRef.current?.disconnect();
       sourceNodeRef.current?.disconnect();
@@ -298,35 +307,44 @@ export function VoiceAssistantPanel({
         });
         if (controller.signal.aborted) return;
 
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (!playbackCtxRef.current || playbackCtxRef.current.state === 'closed') {
-          playbackCtxRef.current = new AudioCtx();
-        }
-        const ctx = playbackCtxRef.current;
-        if (ctx.state === 'suspended') {
-          await ctx.resume();
-        }
+        try {
+          const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          if (!playbackCtxRef.current || playbackCtxRef.current.state === 'closed') {
+            playbackCtxRef.current = new AudioCtx();
+          }
+          const ctx = playbackCtxRef.current;
+          if (ctx.state === 'suspended') {
+            await ctx.resume();
+          }
 
-        const audioBuffer = await ctx.decodeAudioData(wavBytes.slice(0));
-        if (controller.signal.aborted) return;
+          const audioBuffer = await ctx.decodeAudioData(wavBytes.slice(0));
+          if (controller.signal.aborted) return;
 
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        const src = ctx.createBufferSource();
-        src.buffer = audioBuffer;
-        src.connect(analyser);
-        analyser.connect(ctx.destination);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 256;
+          const src = ctx.createBufferSource();
+          src.buffer = audioBuffer;
+          src.connect(analyser);
+          analyser.connect(ctx.destination);
 
-        playbackSourceRef.current = src;
-        setPlaybackAnalyser(analyser);
-        src.onended = () => {
-          playbackSourceRef.current = null;
+          playbackSourceRef.current = src;
+          setPlaybackAnalyser(analyser);
+          src.onended = () => {
+            playbackSourceRef.current = null;
+            setPlaybackAnalyser(null);
+            if (phaseRef.current === 'speaking') {
+              setPhaseSync('idle');
+            }
+          };
+          src.start(0);
+        } catch {
+          if (controller.signal.aborted) return;
           setPlaybackAnalyser(null);
+          await playWavNative(wavBytes);
           if (phaseRef.current === 'speaking') {
             setPhaseSync('idle');
           }
-        };
-        src.start(0);
+        }
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') {
           setPhaseSync('stopped');
@@ -388,10 +406,17 @@ export function VoiceAssistantPanel({
 
     const stream = await mic.start();
     if (!stream) {
-      const mapped = mapMicrophoneError(mic.error || new Error('PermissionDeniedError'));
-      setPhaseSync(mapped.code === 'permission_denied' ? 'permission_denied' : 'error');
-      setErrorMessage(mapped.message);
-      return;
+      try {
+        await startNativeVoiceCapture(voiceSettings.mic_device_id);
+        nativeCaptureRef.current = true;
+        setPhaseSync('listening');
+        return;
+      } catch {
+        const mapped = mapMicrophoneError(mic.error || new Error('PermissionDeniedError'));
+        setPhaseSync(mapped.code === 'permission_denied' ? 'permission_denied' : 'error');
+        setErrorMessage(mapped.message);
+        return;
+      }
     }
 
     try {
@@ -427,16 +452,28 @@ export function VoiceAssistantPanel({
         err instanceof Error ? err.message : 'Unable to open browser audio capture pipeline.',
       );
     }
-  }, [mic, readinessIssues.message, readinessIssues.ready, setPhaseSync, stopPlayback, teardownCaptureNodes]);
+  }, [mic, readinessIssues.message, readinessIssues.ready, setPhaseSync, stopPlayback, teardownCaptureNodes, voiceSettings.mic_device_id]);
 
   const finishListeningAndRunTurn = useCallback(async () => {
     if (phaseRef.current !== 'listening') return;
-    const capturedChunks = chunksRef.current;
-    chunksRef.current = [];
-    const sr = sampleRateRef.current;
-    teardownCaptureNodes();
+    let wavBlob: Blob;
+    if (nativeCaptureRef.current) {
+      nativeCaptureRef.current = false;
+      try {
+        wavBlob = await stopNativeVoiceCapture();
+      } catch (err) {
+        setPhaseSync('error');
+        setErrorMessage(err instanceof Error ? err.message : 'No microphone audio was captured.');
+        return;
+      }
+    } else {
+      const capturedChunks = chunksRef.current;
+      chunksRef.current = [];
+      const sr = sampleRateRef.current;
+      teardownCaptureNodes();
+      wavBlob = encodeFloat32ChunksToWav(capturedChunks, sr, 16000);
+    }
 
-    const wavBlob = encodeFloat32ChunksToWav(capturedChunks, sr, 16000);
     if (wavBlob.size <= 44) {
       setPhaseSync('error');
       setErrorMessage('No microphone audio was captured. Hold and speak before releasing.');
