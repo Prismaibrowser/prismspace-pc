@@ -628,7 +628,7 @@ async def start_laya_model_download(
         try:
             models_dir.mkdir(parents=True, exist_ok=True)
             staging_dir.mkdir(parents=True, exist_ok=True)
-            headers = {"User-Agent": "PrismSpace/0.1.1"}
+            headers = {"User-Agent": "PrismSpace/0.1.2"}
             if clean_token:
                 headers["Authorization"] = f"Bearer {clean_token}"
 
