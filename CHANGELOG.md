@@ -2,6 +2,13 @@
 
 All notable changes to the PrismSpace desktop application are documented in this file.
 
+## [0.1.2] - 2026-12-29
+
+### Highlights
+- **Document, Media & Research Workflows**: Added document workspaces and PDF/Excel processing, media workflows, and expanded research and search capabilities.
+- **Voice & Local AI Improvements**: Improved voice assistant audio and routing, expanded the decision engine and ORPO evaluation flow, and added LAYA model setup and weights controls.
+- **Reliability & UI Fixes**: Addressed React 19 compatibility and 3D badge rendering issues, hardened Lanyard geometry against invalid values, and refined assistant and settings workflows.
+
 ## [0.1.1] - 2026-12-27
 
 ### Highlights
