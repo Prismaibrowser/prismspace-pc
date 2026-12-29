@@ -443,6 +443,71 @@ class OrpoImprovementLoopTests(unittest.TestCase):
             )
             self.assertEqual(promote_bad.status_code, 400)
 
+    def test_fastapi_orpo_feedback_good_and_bad(self):
+        good_res = self.client.post(
+            "/api/orpo/feedback",
+            json={
+                "prompt": "Summarize release notes clearly",
+                "rating": "good",
+                "run_id": "fb-run-good-1",
+                "chosen": "Concise bulleted summary",
+                "task_mode": "general",
+                "provider": "openai",
+                "model": "gpt-4o",
+            },
+        )
+        self.assertEqual(good_res.status_code, 200)
+        self.assertTrue(good_res.json()["ok"])
+        self.assertEqual(good_res.json()["rating"], "good")
+
+        bad_res = self.client.post(
+            "/api/orpo/feedback",
+            json={
+                "prompt": "Summarize release notes clearly",
+                "rating": "bad",
+                "run_id": "fb-run-bad-1",
+                "note": "Skipped breaking changes section",
+                "rejected": "Partial draft output",
+                "task_mode": "general",
+                "provider": "openai",
+                "model": "gpt-4o",
+            },
+        )
+        self.assertEqual(bad_res.status_code, 200)
+        body = bad_res.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["rating"], "bad")
+        self.assertIsNotNone(body.get("mistake_id"))
+
+        mistakes_res = self.client.get("/api/orpo/mistakes?limit=5")
+        self.assertEqual(mistakes_res.status_code, 200)
+        mistakes = mistakes_res.json().get("mistakes", [])
+        self.assertTrue(any("Skipped breaking changes section" in m.get("error_summary", "") for m in mistakes))
+
+        # Good feedback stores positive exemplar, links real bad attempt -> preference pair,
+        # and surfaces positive pattern guidance without crashing on null DB JSON.
+        good_pair_res = self.client.post(
+            "/api/orpo/feedback",
+            json={
+                "prompt": "Summarize release notes clearly",
+                "rating": "good",
+                "run_id": "fb-run-good-2",
+                "chosen": "Complete structured summary including breaking changes, migration steps, and fixes.",
+                "task_mode": "general",
+                "provider": "openai",
+                "model": "gpt-4o",
+            },
+        )
+        self.assertEqual(good_pair_res.status_code, 200)
+        self.assertTrue(good_pair_res.json()["positive_saved"])
+
+        dash_res = self.client.get("/api/orpo/dashboard")
+        self.assertEqual(dash_res.status_code, 200)
+        lc = dash_res.json()["lifecycle"]
+        self.assertGreaterEqual(lc.get("good_feedback_count", 0), 2)
+        self.assertGreaterEqual(lc.get("bad_feedback_count", 0), 1)
+        self.assertGreaterEqual(lc.get("positive_exemplars_count", 0), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

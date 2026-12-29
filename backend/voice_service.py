@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import importlib.util
 import io
 import os
 import re
@@ -279,6 +280,30 @@ _TTS_BY_ID = {spec.id: spec for spec in TTS_VOICE_CATALOG}
 _TTS_BY_MODEL_ID = {spec.model_id: spec for spec in TTS_VOICE_CATALOG}
 _KWS_BY_ID = {spec.id: spec for spec in KWS_MODEL_CATALOG}
 
+PERSONAPLEX_MODEL_SPEC: dict[str, Any] = {
+    "id": "nvidia/personaplex-7b-v1",
+    "folder_name": "nvidia--personaplex-7b-v1",
+    "name": "NVIDIA PersonaPlex-7B (Two-Way Full-Duplex)",
+    "repo_id": "nvidia/personaplex-7b-v1",
+    "hf_url": "https://huggingface.co/nvidia/personaplex-7b-v1",
+    "github_url": "https://github.com/NVIDIA/personaplex",
+    "size_mb": 15400,
+    "license": "NVIDIA Open Model License",
+    "requires_hf_license_acceptance": True,
+    "hardware_note": (
+        "Full-duplex two-way speech-to-speech (~15.4 GB weights). "
+        "Recommended: 16GB+ VRAM NVIDIA GPU with Moshi server (`python -m moshi.server`); CPU offload is significantly slower."
+    ),
+    "files": (
+        "config.json",
+        "tokenizer_spm_32k_3.model",
+        "tokenizer-e351c8d8-checkpoint125.safetensors",
+        "model.safetensors",
+        "voices.tgz",
+    ),
+    "default_url": "http://localhost:8998",
+}
+
 _recognizer_cache: dict[tuple[str, str, str], Any] = {}
 _tts_cache: dict[tuple[str, str], Any] = {}
 _install_jobs: dict[str, dict[str, Any]] = {}
@@ -445,14 +470,77 @@ def encode_wake_phrase_bpe(phrase: str, tokens_path: Path) -> list[str]:
     return pieces
 
 
+def find_personaplex_files(models_dir: Path) -> Optional[dict[str, Any]]:
+    root = models_dir / "personaplex" / PERSONAPLEX_MODEL_SPEC["folder_name"]
+    if not root.is_dir():
+        return None
+    weights = root / "model.safetensors"
+    config = root / "config.json"
+    if not (weights.is_file() and config.is_file()):
+        return None
+    if weights.stat().st_size <= 0:
+        return None
+    return {
+        "root": str(root),
+        "weights": str(weights),
+        "config": str(config),
+        "files_present": sorted(p.name for p in root.iterdir() if p.is_file()),
+    }
+
+
+def check_personaplex_status(
+    *,
+    server_url: Optional[str] = None,
+    custom_dir: Optional[str] = None,
+) -> dict[str, Any]:
+    """Return honest on-disk weight status, Python/GPU runtime readiness, and local Moshi server probe."""
+    models_dir = resolve_voice_models_dir(custom_dir)
+    installed_files = find_personaplex_files(models_dir)
+    base_url = (server_url or PERSONAPLEX_MODEL_SPEC["default_url"]).strip().rstrip("/") or PERSONAPLEX_MODEL_SPEC["default_url"]
+
+    moshi_installed = importlib.util.find_spec("moshi") is not None
+    torch_installed = importlib.util.find_spec("torch") is not None
+    cuda_available = False
+    if torch_installed:
+        try:
+            import torch  # type: ignore
+
+            cuda_available = bool(torch.cuda.is_available())
+        except Exception:
+            cuda_available = False
+
+    server_reachable = False
+    server_error: Optional[str] = None
+    try:
+        with httpx.Client(timeout=1.2) as client:
+            resp = client.get(base_url)
+            server_reachable = resp.status_code < 500
+    except Exception as exc:
+        server_error = str(exc)
+
+    return {
+        **PERSONAPLEX_MODEL_SPEC,
+        "files": list(PERSONAPLEX_MODEL_SPEC["files"]),
+        "installed": installed_files is not None,
+        "installed_path": installed_files["root"] if installed_files else None,
+        "files_present": installed_files["files_present"] if installed_files else [],
+        "moshi_installed": moshi_installed,
+        "torch_installed": torch_installed,
+        "cuda_available": cuda_available,
+        "server_url": base_url,
+        "server_reachable": server_reachable,
+        "server_error": None if server_reachable else server_error,
+    }
+
+
 def build_keywords_lines(phrase: str, tokens_path: Path) -> list[str]:
     """Build sherpa-onnx keywords.txt lines for the configured wake phrase."""
     clean = re.sub(r"\s+", " ", (phrase or "Prism").strip()) or "Prism"
     label = re.sub(r"[^A-Za-z0-9_-]+", "", clean) or "Prism"
     primary = encode_wake_phrase_bpe(clean, tokens_path)
     lines = [" ".join(primary) + f" @{label}"]
-    # For the default "Prism" wake word, also include alternate BPE segmentation
-    # so both crisp /z/ and softer pronunciations match reliably.
+    # For the default "Prism" wake word, include multiple BPE segmentations so
+    # standalone "Prism", "Hey Prism", "Hello Prism", and soft endings match reliably.
     if clean.lower() == "prism":
         vocab: set[str] = set()
         with open(tokens_path, "r", encoding="utf-8") as fh:
@@ -460,23 +548,35 @@ def build_keywords_lines(phrase: str, tokens_path: Path) -> list[str]:
                 parts = line.strip().split()
                 if parts:
                     vocab.add(parts[0])
-        alt = ["\u2581P", "R", "IS", "M"]
-        if all(tok in vocab for tok in alt):
-            alt_line = " ".join(alt) + f" @{label}"
-            if alt_line not in lines:
-                lines.append(alt_line)
+        candidates = (
+            ["\u2581P", "R", "IS", "M"],
+            ["\u2581P", "R", "I", "S", "M"],
+            ["\u2581P", "RI", "S", "M"],
+            ["\u2581PR", "IS", "M"],
+            ["\u2581P", "RI", "Z", "M"],
+            ["\u2581P", "R", "I", "Z", "M"],
+        )
+        for cand in candidates:
+            if all(tok in vocab for tok in cand):
+                alt_line = " ".join(cand) + f" @{label}"
+                if alt_line not in lines:
+                    lines.append(alt_line)
     return lines
 
 
 def sensitivity_to_kws_params(sensitivity: float) -> tuple[float, float]:
     """Map UI sensitivity [0.1..1.0] to (keywords_score, keywords_threshold)."""
     s = max(0.1, min(1.0, float(sensitivity if sensitivity is not None else 0.6)))
-    score = round(1.2 + s * 1.3, 2)
-    threshold = round(0.32 - s * 0.22, 3)
+    score = round(1.4 + s * 1.1, 2)
+    threshold = round(0.24 - s * 0.14, 3)
     return score, threshold
 
 
-def get_voice_status(custom_dir: Optional[str] = None) -> dict[str, Any]:
+def get_voice_status(
+    custom_dir: Optional[str] = None,
+    *,
+    personaplex_url: Optional[str] = None,
+) -> dict[str, Any]:
     """Return sherpa-onnx runtime availability, licenses, and installed model status."""
     models_dir = resolve_voice_models_dir(custom_dir)
     runtime_ok = True
@@ -535,6 +635,7 @@ def get_voice_status(custom_dir: Optional[str] = None) -> dict[str, Any]:
         "asr_models": asr_models,
         "tts_voices": tts_voices,
         "kws_models": kws_models,
+        "personaplex": check_personaplex_status(server_url=personaplex_url, custom_dir=custom_dir),
         "wake_word": get_wake_word_service().get_status(),
     }
 
@@ -587,9 +688,126 @@ async def start_voice_model_install(
     item_id: str,
     *,
     custom_dir: Optional[str] = None,
+    hf_token: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Start an explicit user-triggered download & extraction for a voice ASR or TTS model."""
+    """Start an explicit user-triggered download & extraction for voice/PersonaPlex models."""
     clean_kind = (kind or "").strip().lower()
+    if clean_kind == "personaplex":
+        models_dir = resolve_voice_models_dir(custom_dir)
+        target_dir = models_dir / "personaplex" / PERSONAPLEX_MODEL_SPEC["folder_name"]
+        label = PERSONAPLEX_MODEL_SPEC["name"]
+        job_id = f"voice-dl-{uuid.uuid4().hex[:12]}"
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "kind": "personaplex",
+            "item_id": PERSONAPLEX_MODEL_SPEC["id"],
+            "model_id": PERSONAPLEX_MODEL_SPEC["folder_name"],
+            "label": label,
+            "status": "starting",
+            "phase": f"Preparing {label} download...",
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "percent": 0,
+            "done": False,
+            "cancelled": False,
+            "error": None,
+        }
+        _install_jobs[job_id] = job
+        clean_token = (hf_token or "").strip()
+
+        async def _pplex_runner() -> None:
+            staging_dir = models_dir / "personaplex" / f".staging-pplex-{uuid.uuid4().hex[:6]}"
+            try:
+                models_dir.mkdir(parents=True, exist_ok=True)
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                headers = {"User-Agent": "PrismSpace/0.1.1"}
+                if clean_token:
+                    headers["Authorization"] = f"Bearer {clean_token}"
+
+                files: tuple[str, ...] = tuple(PERSONAPLEX_MODEL_SPEC["files"])
+                file_sizes: dict[str, int] = {}
+                async with httpx.AsyncClient(
+                    follow_redirects=True,
+                    timeout=httpx.Timeout(connect=20.0, read=180.0, write=30.0, pool=10.0),
+                ) as client:
+                    for fname in files:
+                        url = f"https://huggingface.co/{PERSONAPLEX_MODEL_SPEC['repo_id']}/resolve/main/{fname}"
+                        head = await client.head(url, headers=headers)
+                        if head.status_code in (401, 403):
+                            raise VoiceError(
+                                "NVIDIA PersonaPlex-7B requires accepting the license at "
+                                "https://huggingface.co/nvidia/personaplex-7b-v1 and providing a Hugging Face token.",
+                                code="hf_auth_required",
+                            )
+                        file_sizes[fname] = int(head.headers.get("content-length") or 0)
+
+                    total_all = sum(file_sizes.values())
+                    job["total_bytes"] = total_all
+                    job["status"] = "downloading"
+                    downloaded_all = 0
+
+                    for idx, fname in enumerate(files, start=1):
+                        if job.get("cancelled"):
+                            raise asyncio.CancelledError()
+                        job["phase"] = f"Downloading {fname} ({idx}/{len(files)})..."
+                        url = f"https://huggingface.co/{PERSONAPLEX_MODEL_SPEC['repo_id']}/resolve/main/{fname}"
+                        dest_file = staging_dir / fname
+                        async with client.stream("GET", url, headers=headers) as resp:
+                            if resp.status_code in (401, 403):
+                                raise VoiceError(
+                                    "NVIDIA PersonaPlex-7B requires accepting the license at "
+                                    "https://huggingface.co/nvidia/personaplex-7b-v1 and providing a Hugging Face token.",
+                                    code="hf_auth_required",
+                                )
+                            if not resp.is_success:
+                                raise VoiceError(
+                                    f"Failed to download {fname} (HTTP {resp.status_code}).",
+                                    code="download_failed",
+                                )
+                            with open(dest_file, "wb") as out_f:
+                                async for chunk in resp.aiter_bytes(chunk_size=262144):
+                                    if job.get("cancelled"):
+                                        raise asyncio.CancelledError()
+                                    out_f.write(chunk)
+                                    downloaded_all += len(chunk)
+                                    job["downloaded_bytes"] = downloaded_all
+                                    if total_all > 0:
+                                        job["percent"] = int(min(99, round((downloaded_all / total_all) * 99)))
+                                    else:
+                                        job["percent"] = int(min(99, round((idx / len(files)) * 95)))
+
+                if target_dir.exists():
+                    await asyncio.to_thread(shutil.rmtree, target_dir, True)
+                target_dir.parent.mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(shutil.move, str(staging_dir), str(target_dir))
+
+                if find_personaplex_files(models_dir) is None:
+                    raise VoiceError(
+                        "Downloaded PersonaPlex files are incomplete (missing model.safetensors or config.json).",
+                        code="invalid_archive",
+                    )
+                job["status"] = "completed"
+                job["phase"] = "Ready"
+                job["percent"] = 100
+                job["done"] = True
+            except asyncio.CancelledError:
+                job["cancelled"] = True
+                job["status"] = "cancelled"
+                job["phase"] = "Cancelled"
+                job["done"] = True
+            except Exception as exc:
+                job["status"] = "error"
+                job["phase"] = "Failed"
+                job["error"] = str(exc)
+                job["done"] = True
+            finally:
+                if staging_dir.exists():
+                    await asyncio.to_thread(shutil.rmtree, staging_dir, True)
+                _install_tasks.pop(job_id, None)
+
+        _install_tasks[job_id] = asyncio.create_task(_pplex_runner())
+        return dict(job)
+
     if clean_kind == "asr":
         spec = _ASR_BY_ID.get(item_id)
         if not spec:
@@ -736,6 +954,8 @@ def delete_voice_model(kind: str, item_id: str, *, custom_dir: Optional[str] = N
         get_wake_word_service().stop()
         spec = _KWS_BY_ID.get(item_id)
         folder_name = spec.id if spec else item_id
+    elif clean_kind == "personaplex":
+        folder_name = PERSONAPLEX_MODEL_SPEC["folder_name"]
     else:
         return False
 
@@ -1162,8 +1382,8 @@ class WakeWordService:
 
     SAMPLE_RATE = TARGET_ASR_SAMPLE_RATE
     CHUNK_SAMPLES = 1600  # 100ms at 16 kHz
-    RMS_SILENCE_GATE = 0.005
-    HANGOVER_SECONDS = 1.5
+    RMS_SILENCE_GATE = 0.0015
+    HANGOVER_SECONDS = 1.2
     DEFAULT_COOLDOWN_SECONDS = 2.5
 
     def __init__(self) -> None:
@@ -1492,11 +1712,39 @@ class WakeWordService:
                         self._hangover_until = now + self.HANGOVER_SECONDS
                     elif now > self._hangover_until:
                         if self._pre_roll_flushed:
+                            # Flush trailing silence into Zipformer KWS before resetting so
+                            # standalone utterances like "Prism" match before hangover reset.
+                            tail = np.zeros(int(self.SAMPLE_RATE * 0.66), dtype=np.float32)
+                            self._stream.accept_waveform(self.SAMPLE_RATE, tail)
+                            self._stream.input_finished()
+                            flushed_hit: Optional[str] = None
+                            while self._kws.is_ready(self._stream):
+                                self._kws.decode_stream(self._stream)
+                                raw_res = str(self._kws.get_result(self._stream) or "").strip()
+                                if raw_res and (now - self._last_wake_ts) >= self.DEFAULT_COOLDOWN_SECONDS:
+                                    self._last_wake_ts = now
+                                    wake_id = f"wake-{uuid.uuid4().hex[:10]}"
+                                    self._last_wake_id = wake_id
+                                    self._wake_count += 1
+                                    flushed_hit = raw_res
+                                    break
                             try:
                                 self._kws.reset_stream(self._stream)
                             except Exception:
                                 pass
+                            self._pre_roll.clear()
                             self._pre_roll_flushed = False
+                            if flushed_hit is not None:
+                                self._emit(
+                                    {
+                                        "event": "wake_detected",
+                                        "wake_id": self._last_wake_id,
+                                        "phrase": self._phrase,
+                                        "matched": flushed_hit,
+                                        "timestamp": time.time(),
+                                    }
+                                )
+                                return flushed_hit
                         self._pre_roll.append(arr)
                         self._frames_gated += 1
                         return None
@@ -1615,7 +1863,7 @@ class WakeWordService:
             return
 
         chunk_bytes = self.CHUNK_SAMPLES * 2
-        header_checked = not strip_wav_header
+        header_buf = bytearray() if strip_wav_header else None
         first_chunk_seen = False
 
         try:
@@ -1636,10 +1884,13 @@ class WakeWordService:
                     first_chunk_seen = True
                     ready_ev.set()
 
-                if not header_checked:
-                    header_checked = True
-                    if raw[:4] == b"RIFF" and len(raw) > 44:
-                        raw = raw[44:]
+                if header_buf is not None:
+                    header_buf.extend(raw)
+                    if len(header_buf) < 44:
+                        continue
+                    combined = bytes(header_buf)
+                    header_buf = None
+                    raw = combined[44:] if combined[:4] == b"RIFF" else combined
 
                 if len(raw) % 2 == 1:
                     raw = raw[:-1]
@@ -1779,6 +2030,424 @@ def get_wake_word_service() -> WakeWordService:
     return _WAKE_WORD_SERVICE
 
 
+class VoiceTurnRecorder:
+    """
+    In-memory native OS microphone turn recorder (parecord / pw-record / ALSA / winmm).
+    Used as an automatic fallback when WebView getUserMedia is blocked or unavailable.
+    Never writes recordings to disk.
+    """
+
+    SAMPLE_RATE = TARGET_ASR_SAMPLE_RATE
+    CHUNK_SAMPLES = 1600
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._capturing: bool = False
+        self._backend: str = "none"
+        self._device_id: Optional[str] = None
+        self._level: float = 0.0
+        self._error: Optional[str] = None
+        self._chunks: list[np.ndarray] = []
+        self._started_at: float = 0.0
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._max_chunks = int((MAX_AUDIO_SECONDS * self.SAMPLE_RATE) / self.CHUNK_SAMPLES)
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            n_samples = sum(len(c) for c in self._chunks)
+            return {
+                "capturing": self._capturing,
+                "backend": self._backend,
+                "level": round(self._level, 3),
+                "duration_seconds": round(n_samples / float(self.SAMPLE_RATE), 2),
+                "error": self._error,
+            }
+
+    def start(self, *, device_id: Optional[str] = None) -> dict[str, Any]:
+        self.cancel()
+        get_wake_word_service().set_suppressed(True)
+        with self._lock:
+            self._capturing = True
+            self._device_id = (device_id or "").strip() or None
+            self._chunks = []
+            self._level = 0.0
+            self._error = None
+            self._started_at = time.monotonic()
+            self._stop_event.clear()
+
+        ready_ev = threading.Event()
+        t = threading.Thread(
+            target=self._record_loop,
+            args=(ready_ev,),
+            name="prism-turn-recorder",
+            daemon=True,
+        )
+        with self._lock:
+            self._thread = t
+        t.start()
+        ready_ev.wait(timeout=1.0)
+        st = self.get_status()
+        if st["error"]:
+            self.cancel()
+            raise VoiceError(str(st["error"]), code="capture_error")
+        return st
+
+    def _append_pcm(self, samples: np.ndarray) -> None:
+        if samples.size == 0:
+            return
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        with self._lock:
+            if not self._capturing:
+                return
+            self._level = min(1.0, max(0.0, rms * 4.5))
+            if len(self._chunks) < self._max_chunks:
+                self._chunks.append(samples.copy())
+
+    def _stop_worker(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            thread = self._thread
+            self._thread = None
+            self._capturing = False
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.5)
+        get_wake_word_service().set_suppressed(False)
+
+    def stop_wav_bytes(self) -> bytes:
+        self._stop_worker()
+        with self._lock:
+            chunks = self._chunks
+            self._chunks = []
+            err = self._error
+            self._level = 0.0
+        if err and not chunks:
+            raise VoiceError(err, code="capture_error")
+        if not chunks:
+            raise VoiceError("No audio captured.", code="empty_audio")
+        audio = np.concatenate(chunks)
+        return encode_wav_mono_pcm16(audio, self.SAMPLE_RATE)
+
+    def cancel(self) -> dict[str, Any]:
+        self._stop_worker()
+        with self._lock:
+            self._chunks = []
+            self._level = 0.0
+            self._error = None
+        return self.get_status()
+
+    def _record_loop(self, ready_ev: threading.Event) -> None:
+        if sys.platform == "win32":
+            self._record_windows(ready_ev)
+        else:
+            self._record_linux(ready_ev)
+
+    def _record_linux(self, ready_ev: threading.Event) -> None:
+        parecord = shutil.which("parecord")
+        pw_record = shutil.which("pw-record")
+        device = self._device_id
+        if parecord:
+            cmd = [
+                parecord,
+                "--raw",
+                "--format=s16le",
+                f"--rate={self.SAMPLE_RATE}",
+                "--channels=1",
+                "--latency-msec=80",
+            ]
+            if device and device != "default":
+                cmd.append(f"--device={device}")
+            backend_name = "parecord"
+            strip_header = False
+        elif pw_record:
+            cmd = [
+                pw_record,
+                "--format=s16",
+                f"--rate={self.SAMPLE_RATE}",
+                "--channels=1",
+                "--latency=80ms",
+            ]
+            if device and device != "default":
+                cmd.extend(["--target", device])
+            cmd.append("-")
+            backend_name = "pw-record"
+            strip_header = True
+        else:
+            try:
+                sherpa_onnx = _import_sherpa_onnx()
+                with self._lock:
+                    self._backend = "alsa"
+                alsa = sherpa_onnx.Alsa(device or "default")
+                ready_ev.set()
+                sr = int(getattr(alsa, "actual_sample_rate", self.SAMPLE_RATE) or self.SAMPLE_RATE)
+                while not self._stop_event.is_set():
+                    raw_samples = alsa.read(max(320, int(sr * 0.1)))
+                    if raw_samples:
+                        arr = np.asarray(raw_samples, dtype=np.float32)
+                        if sr != self.SAMPLE_RATE:
+                            target_len = max(1, int(round(len(arr) * self.SAMPLE_RATE / float(sr))))
+                            arr = np.interp(
+                                np.linspace(0.0, 1.0, target_len, endpoint=False),
+                                np.linspace(0.0, 1.0, len(arr), endpoint=False),
+                                arr,
+                            ).astype(np.float32)
+                        self._append_pcm(arr)
+                return
+            except Exception as exc:
+                _, friendly = _classify_audio_capture_error(str(exc))
+                with self._lock:
+                    self._error = friendly
+                    self._capturing = False
+                ready_ev.set()
+                return
+
+        with self._lock:
+            self._backend = backend_name
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+            with self._lock:
+                self._proc = proc
+        except Exception as exc:
+            _, friendly = _classify_audio_capture_error(str(exc))
+            with self._lock:
+                self._error = friendly
+                self._capturing = False
+            ready_ev.set()
+            return
+
+        chunk_bytes = self.CHUNK_SAMPLES * 2
+        header_buf = bytearray() if strip_header else None
+        first_seen = False
+        try:
+            while not self._stop_event.is_set():
+                if proc.poll() is not None:
+                    err_text = ""
+                    if proc.stderr is not None:
+                        err_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                    if not self._stop_event.is_set():
+                        _, friendly = _classify_audio_capture_error(err_text or f"{backend_name} exited unexpectedly.")
+                        with self._lock:
+                            self._error = friendly
+                            self._capturing = False
+                    return
+                assert proc.stdout is not None
+                raw = proc.stdout.read(chunk_bytes)
+                if not raw:
+                    continue
+                if not first_seen:
+                    first_seen = True
+                    ready_ev.set()
+                if header_buf is not None:
+                    header_buf.extend(raw)
+                    if len(header_buf) < 44:
+                        continue
+                    combined = bytes(header_buf)
+                    header_buf = None
+                    raw = combined[44:] if combined[:4] == b"RIFF" else combined
+                if len(raw) % 2 == 1:
+                    raw = raw[:-1]
+                if not raw:
+                    continue
+                samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+                self._append_pcm(samples)
+        finally:
+            ready_ev.set()
+
+    def _record_windows(self, ready_ev: threading.Event) -> None:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class WAVEFORMATEX(ctypes.Structure):
+                _fields_ = [
+                    ("wFormatTag", wintypes.WORD),
+                    ("nChannels", wintypes.WORD),
+                    ("nSamplesPerSec", wintypes.DWORD),
+                    ("nAvgBytesPerSec", wintypes.DWORD),
+                    ("nBlockAlign", wintypes.WORD),
+                    ("wBitsPerSample", wintypes.WORD),
+                    ("cbSize", wintypes.WORD),
+                ]
+
+            class WAVEHDR(ctypes.Structure):
+                _fields_ = [
+                    ("lpData", ctypes.c_char_p),
+                    ("dwBufferLength", wintypes.DWORD),
+                    ("dwBytesRecorded", wintypes.DWORD),
+                    ("dwUser", ctypes.c_size_t),
+                    ("dwFlags", wintypes.DWORD),
+                    ("dwLoops", wintypes.DWORD),
+                    ("lpNext", ctypes.c_void_p),
+                    ("reserved", ctypes.c_size_t),
+                ]
+
+            winmm = ctypes.windll.winmm
+            if int(winmm.waveInGetNumDevs()) <= 0:
+                with self._lock:
+                    self._error = "No usable microphone input device was found."
+                    self._capturing = False
+                ready_ev.set()
+                return
+
+            with self._lock:
+                self._backend = "winmm"
+            dev_id = int(self._device_id) if (self._device_id and self._device_id.isdigit()) else 0xFFFFFFFF
+            wfx = WAVEFORMATEX(1, 1, self.SAMPLE_RATE, self.SAMPLE_RATE * 2, 2, 16, 0)
+            h_wave_in = wintypes.HANDLE()
+            rc = winmm.waveInOpen(ctypes.byref(h_wave_in), dev_id, ctypes.byref(wfx), 0, 0, 0)
+            if rc != 0:
+                with self._lock:
+                    self._error = "Unable to open Windows microphone input."
+                    self._capturing = False
+                ready_ev.set()
+                return
+
+            buf_bytes = self.CHUNK_SAMPLES * 2
+            num_bufs = 3
+            raw_buffers = [ctypes.create_string_buffer(buf_bytes) for _ in range(num_bufs)]
+            headers = []
+            for buf in raw_buffers:
+                hdr = WAVEHDR()
+                hdr.lpData = ctypes.cast(buf, ctypes.c_char_p)
+                hdr.dwBufferLength = buf_bytes
+                winmm.waveInPrepareHeader(h_wave_in, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                winmm.waveInAddBuffer(h_wave_in, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                headers.append((hdr, buf))
+
+            winmm.waveInStart(h_wave_in)
+            ready_ev.set()
+            WHDR_DONE = 0x00000001
+            idx = 0
+            try:
+                while not self._stop_event.is_set():
+                    hdr, buf = headers[idx]
+                    if hdr.dwFlags & WHDR_DONE:
+                        recorded = int(hdr.dwBytesRecorded)
+                        if recorded > 1:
+                            pcm = np.frombuffer(buf.raw[: recorded - (recorded % 2)], dtype=np.int16).astype(np.float32) / 32768.0
+                            self._append_pcm(pcm)
+                        hdr.dwFlags &= ~WHDR_DONE
+                        hdr.dwBytesRecorded = 0
+                        winmm.waveInAddBuffer(h_wave_in, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                        idx = (idx + 1) % num_bufs
+                    else:
+                        time.sleep(0.015)
+            finally:
+                winmm.waveInStop(h_wave_in)
+                winmm.waveInReset(h_wave_in)
+                for hdr, _ in headers:
+                    winmm.waveInUnprepareHeader(h_wave_in, ctypes.byref(hdr), ctypes.sizeof(hdr))
+                winmm.waveInClose(h_wave_in)
+        except Exception as exc:
+            with self._lock:
+                self._error = str(exc)
+                self._capturing = False
+            ready_ev.set()
+
+
+_TURN_RECORDER: Optional[VoiceTurnRecorder] = None
+
+
+def get_turn_recorder() -> VoiceTurnRecorder:
+    global _TURN_RECORDER
+    if _TURN_RECORDER is None:
+        _TURN_RECORDER = VoiceTurnRecorder()
+    return _TURN_RECORDER
+
+
+_PLAYBACK_LOCK = threading.RLock()
+_ACTIVE_PLAY_PROC: Optional[subprocess.Popen[bytes]] = None
+
+
+def stop_wav_native() -> dict[str, Any]:
+    """Stop any in-progress native OS WAV playback immediately."""
+    global _ACTIVE_PLAY_PROC
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            winmm = ctypes.windll.winmm
+            winmm.PlaySoundW.argtypes = [wintypes.LPCVOID, wintypes.HMODULE, wintypes.DWORD]
+            winmm.PlaySoundW.restype = wintypes.BOOL
+            winmm.PlaySoundW(None, None, 0)
+        except Exception:
+            pass
+    with _PLAYBACK_LOCK:
+        proc = _ACTIVE_PLAY_PROC
+        _ACTIVE_PLAY_PROC = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    return {"ok": True, "stopped": True}
+
+
+def play_wav_native(wav_bytes: bytes) -> dict[str, Any]:
+    """In-memory native OS audio playback fallback when WebView AudioContext cannot play."""
+    global _ACTIVE_PLAY_PROC
+    if not wav_bytes:
+        raise VoiceError("Audio payload is empty.", code="empty_audio")
+    stop_wav_native()
+
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        SND_MEMORY = 0x0004
+        SND_NODEFAULT = 0x0002
+        winmm = ctypes.windll.winmm
+        winmm.PlaySoundW.argtypes = [wintypes.LPCVOID, wintypes.HMODULE, wintypes.DWORD]
+        winmm.PlaySoundW.restype = wintypes.BOOL
+        buf = ctypes.create_string_buffer(wav_bytes, len(wav_bytes))
+        ok = bool(winmm.PlaySoundW(ctypes.cast(buf, wintypes.LPCVOID), None, SND_MEMORY | SND_NODEFAULT))
+        if not ok:
+            raise VoiceError("Windows audio playback failed.", code="playback_failed")
+        return {"ok": True, "backend": "winmm"}
+
+    for cmd_name in ("paplay", "pw-play", "aplay"):
+        exe = shutil.which(cmd_name)
+        if exe:
+            args = [exe, "-"] if cmd_name in ("pw-play", "aplay") else [exe]
+            proc = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            with _PLAYBACK_LOCK:
+                _ACTIVE_PLAY_PROC = proc
+            try:
+                proc.communicate(input=wav_bytes, timeout=60.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise VoiceError("Native audio playback timed out.", code="playback_failed")
+            finally:
+                with _PLAYBACK_LOCK:
+                    if _ACTIVE_PLAY_PROC is proc:
+                        _ACTIVE_PLAY_PROC = None
+            if proc.returncode == 0:
+                return {"ok": True, "backend": cmd_name}
+    raise VoiceError("No native Linux audio player (paplay/pw-play/aplay) succeeded.", code="playback_failed")
+
+
 # ---------------------------------------------------------------------------
 # Conservative Prism Routing: Floating Answer vs. Full Agent Swarm UI
 # ---------------------------------------------------------------------------
@@ -1792,7 +2461,10 @@ _COMPLEX_ACTION_RE = re.compile(
     r"compare\s+.+\b(?:and|vs|versus)\b|multi[- ]?step|execution\s+plan|"
     r"delegate|multiple\s+agents|agent\s+swarm|"
     r"run\s+(?:these\s+)?tools|organi[sz]e\s+the\s+results|"
-    r"browse|navigate|scrape|crawl|gmail|email|github|calendar|gdrive|google\s+drive|terminal|shell|command|file|folder|directory|workspace"
+    r"browse|navigate|scrape|crawl|gmail|email|github|calendar|gdrive|google\s+drive|terminal|shell|command|file|folder|directory|workspace|"
+    r"play\s+(?:[\w'&.-]+\s+){0,4}(?:song|music|track|video|audio|playlist|youtube|spotify|vimeo|mp3|mp4|wav|webm|flac|file)|"
+    r"listen\s+to|watch\s+(?:[\w'&.-]+\s+){0,4}(?:video|clip|youtube)|on\s+(?:youtube|spotify|netflix|soundcloud|twitch|vimeo)|"
+    r"pause\s+(?:music|song|video|playback|media)|resume\s+(?:music|song|video|playback|media)|(?:next|previous)\s+(?:song|track)|open\s+.+\s+in\s+(?:the\s+)?browser"
     r")\b",
     re.IGNORECASE,
 )
@@ -1812,6 +2484,8 @@ def classify_prism_voice_route(
     Rule: When uncertain, missing decision, or matching any tool/code/research/multi-step cue,
     always prefer the full Agent Swarm execution path (`route="agent_swarm"`).
     """
+    from media_tools import is_media_request_objective
+
     cleaned = (transcript or "").strip()
     if not cleaned:
         return {
@@ -1835,7 +2509,7 @@ def classify_prism_voice_route(
             "conservative_override": True,
         }
 
-    if _COMPLEX_ACTION_RE.search(cleaned):
+    if _COMPLEX_ACTION_RE.search(cleaned) or is_media_request_objective(cleaned):
         if open_complex_in_swarm:
             return {
                 "route": "agent_swarm",
@@ -1844,16 +2518,36 @@ def classify_prism_voice_route(
             }
 
     if decision is None:
+        word_count = len(cleaned.split())
+        if word_count <= 25 and not _COMPLEX_ACTION_RE.search(cleaned):
+            return {
+                "route": "floating_answer",
+                "reason": "Short conversational prompt answered in floating pill.",
+                "conservative_override": False,
+            }
         return {
             "route": "agent_swarm" if open_complex_in_swarm else "floating_answer",
             "reason": "Decision telemetry unavailable; conservatively routing to Agent Swarm.",
             "conservative_override": True,
         }
 
+    # Ultra-vague 1-2 word task commands ("help", "handle this") still route to Agent Swarm,
+    # whereas conversational greetings ("hi", "hello", "hey prism") answer directly in the pill.
+    low_clean = cleaned.lower().strip(" ?!.")
+    if low_clean in ("help", "handle this", "do this", "fix this"):
+        return {
+            "route": "agent_swarm" if open_complex_in_swarm else "floating_answer",
+            "reason": "Ambiguous command routed to Agent Swarm.",
+            "conservative_override": True,
+        }
+
     cat = str(decision.get("task_category") or "uncertain")
+    decision_path = str(decision.get("decision_path") or "")
     complexity = int(decision.get("task_complexity") if decision.get("task_complexity") is not None else 3)
     uncertain = bool(decision.get("uncertain") or decision.get("abstained"))
-    needs_tools = bool(decision.get("needs_tools") or decision.get("needs_browser"))
+    # router_fallback sets needs_browser=True generically; only treat browser/tools as a hard
+    # Agent Swarm signal when Stage A/B confidently predicted it (or _COMPLEX_ACTION_RE matched above).
+    needs_tools = bool(decision.get("needs_tools") or decision.get("needs_browser")) and decision_path != "router_fallback"
     needs_multi = bool(
         decision.get("requires_parallelization")
         or decision.get("requires_decomposition")
@@ -1862,18 +2556,19 @@ def classify_prism_voice_route(
     )
 
     is_simple = (
-        not uncertain
-        and not needs_tools
-        and not needs_multi
-        and cat in ("simple_question", "creative_task")
-        and complexity <= 1
+        not needs_multi
         and len(cleaned.split()) <= 45
+        and (
+            (not uncertain and not needs_tools and cat in ("simple_question", "creative_task") and complexity <= 2)
+            or (complexity <= 1 and not bool(decision.get("needs_browser") and decision_path != "router_fallback") and cat in ("simple_question", "creative_task", "coding", "multi_step_execution"))
+            or (decision_path == "router_fallback" and complexity <= 1 and len(cleaned.split()) <= 25)
+        )
     )
 
     if is_simple:
         return {
             "route": "floating_answer",
-            "reason": f"Simple conversational query (category={cat}, complexity={complexity}).",
+            "reason": f"Short prompt answered directly with single agent (category={cat}, complexity={complexity}).",
             "conservative_override": False,
         }
 

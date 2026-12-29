@@ -170,31 +170,91 @@ pub fn toggle_prism_assistant(app: &AppHandle, trigger: &str) {
     show_prism_assistant(app, trigger);
 }
 
+fn show_and_focus_main_window(app: &AppHandle) {
+    let win = if let Some(existing) = app.get_webview_window("main") {
+        existing
+    } else if let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "main") {
+        match tauri::WebviewWindowBuilder::from_config(app, cfg).and_then(|b| b.build()) {
+            Ok(rebuilt) => rebuilt,
+            Err(_) => return,
+        }
+    } else {
+        return;
+    };
+    let _ = win.set_skip_taskbar(false);
+    let _ = win.unminimize();
+    let _ = win.show();
+    // Bounce always-on-top briefly so Windows 11 brings an idle/tray window cleanly to foreground
+    let _ = win.set_always_on_top(true);
+    let _ = win.set_focus();
+    let _ = win.set_always_on_top(false);
+}
+
 pub fn open_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        show_and_focus_main_window(&handle);
+    });
+}
+
+pub fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
+    match menu_id {
+        "ask-prism" => show_prism_assistant(app, "tray"),
+        "open-main" => show_and_focus_main_window(app),
+        "toggle-wake" => {
+            let store = app.state::<SettingsStore>();
+            let updated = store.update(|s| {
+                let next = !(s.voice.enabled && s.voice.wake_word_enabled);
+                if next {
+                    s.voice.enabled = true;
+                    s.voice.wake_word_enabled = true;
+                } else {
+                    s.voice.wake_word_enabled = false;
+                }
+            });
+            if let Ok(next_settings) = updated {
+                update_tray_indicator(app, &next_settings, None);
+                sync_wake_word_async(app.clone(), next_settings.clone());
+                let _ = app.emit("prism:settings-updated", next_settings);
+            }
+        }
+        "voice-settings" => open_main_to_settings(app, "voice"),
+        "quit" => {
+            app.state::<PrismAssistantState>()
+                .quitting
+                .store(true, Ordering::Release);
+            shutdown_prism_assistant(app);
+            shutdown_backend_for_update(app);
+            app.exit(0);
+        }
+        _ => {}
     }
 }
 
 pub fn open_main_to_agent(app: &AppHandle, payload: serde_json::Value) {
-    hide_prism_assistant(app);
-    open_main_window(app);
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.emit("prism:navigate-agent", payload);
-    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        hide_prism_assistant(&handle);
+        show_and_focus_main_window(&handle);
+        if let Some(win) = handle.get_webview_window("main") {
+            let _ = win.emit("prism:navigate-agent", payload);
+        }
+    });
 }
 
 pub fn open_main_to_settings(app: &AppHandle, section: &str) {
-    hide_prism_assistant(app);
-    open_main_window(app);
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.emit(
-            "prism:open-settings-native",
-            serde_json::json!({ "section": section }),
-        );
-    }
+    let handle = app.clone();
+    let sec = section.to_string();
+    let _ = app.run_on_main_thread(move || {
+        hide_prism_assistant(&handle);
+        show_and_focus_main_window(&handle);
+        if let Some(win) = handle.get_webview_window("main") {
+            let _ = win.emit(
+                "prism:open-settings-native",
+                serde_json::json!({ "section": sec }),
+            );
+        }
+    });
 }
 
 pub fn resize_prism_assistant(app: &AppHandle, width: f64, height: f64) {
@@ -300,35 +360,10 @@ pub fn setup_tray(app: &AppHandle, initial_settings: &AppSettings) {
                     {
                         break;
                     }
-                    let id = event.id.0.clone();
+                    let id = event.id().as_ref().to_string();
                     let handle = menu_app.clone();
-                    let _ = menu_app.run_on_main_thread(move || match id.as_str() {
-                        "ask-prism" => show_prism_assistant(&handle, "tray"),
-                        "open-main" => open_main_window(&handle),
-                        "toggle-wake" => {
-                            let store = handle.state::<SettingsStore>();
-                            let updated = store.update(|s| {
-                                let next = !(s.voice.enabled && s.voice.wake_word_enabled);
-                                if next {
-                                    s.voice.enabled = true;
-                                    s.voice.wake_word_enabled = true;
-                                } else {
-                                    s.voice.wake_word_enabled = false;
-                                }
-                            });
-                            if let Ok(next_settings) = updated {
-                                update_tray_indicator(&handle, &next_settings, None);
-                                sync_wake_word_async(handle.clone(), next_settings.clone());
-                                let _ = handle.emit("prism:settings-updated", next_settings);
-                            }
-                        }
-                        "voice-settings" => open_main_to_settings(&handle, "voice"),
-                        "quit" => {
-                            shutdown_prism_assistant(&handle);
-                            shutdown_backend_for_update(&handle);
-                            handle.exit(0);
-                        }
-                        _ => {}
+                    let _ = menu_app.run_on_main_thread(move || {
+                        handle_tray_menu_event(&handle, &id);
                     });
                 }
             });
@@ -344,21 +379,35 @@ pub fn setup_tray(app: &AppHandle, initial_settings: &AppSettings) {
                     {
                         break;
                     }
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let handle = tray_app.clone();
-                        let _ = tray_app.run_on_main_thread(move || {
-                            let store = handle.state::<SettingsStore>();
-                            if store.get().voice.enabled {
-                                toggle_prism_assistant(&handle, "tray");
-                            } else {
-                                open_main_window(&handle);
-                            }
-                        });
+                    match event {
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                        | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            let handle = tray_app.clone();
+                            let _ = tray_app.run_on_main_thread(move || {
+                                let main_hidden_or_min = handle
+                                    .get_webview_window("main")
+                                    .map(|w| !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false))
+                                    .unwrap_or(true);
+                                if main_hidden_or_min {
+                                    show_and_focus_main_window(&handle);
+                                } else {
+                                    let store = handle.state::<SettingsStore>();
+                                    if store.get().voice.enabled {
+                                        toggle_prism_assistant(&handle, "tray");
+                                    } else {
+                                        show_and_focus_main_window(&handle);
+                                    }
+                                }
+                            });
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -511,13 +560,48 @@ pub fn sync_wake_word_async(app: AppHandle, settings: AppSettings) {
                 "device_id": settings.voice.mic_device_id,
                 "model_dir": settings.voice.model_dir,
             });
-            let _ = loopback_post_json(
+            match loopback_post_json(
                 &backend.endpoint,
                 &backend.token,
                 "/api/voice/wake/start",
                 &payload.to_string(),
                 Duration::from_secs(6),
-            );
+            ) {
+                Ok((status, body)) if (200..300).contains(&status) => {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&body) {
+                        let wake_state = val.get("state").and_then(|v| v.as_str());
+                        update_tray_indicator(&app, &settings, wake_state);
+                        let _ = app.emit("prism:wake-status", val);
+                    }
+                }
+                Ok((_status, body)) => {
+                    let msg = serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("detail")
+                                .and_then(|d| d.get("message").or(Some(d)))
+                                .and_then(|m| m.as_str())
+                                .map(|s| s.to_string())
+                        })
+                        .unwrap_or_else(|| "Unable to start wake-word listener.".to_string());
+                    let err_payload = serde_json::json!({
+                        "active": false,
+                        "state": "error",
+                        "error": msg,
+                    });
+                    update_tray_indicator(&app, &settings, Some("error"));
+                    let _ = app.emit("prism:wake-status", err_payload);
+                }
+                Err(err) => {
+                    let err_payload = serde_json::json!({
+                        "active": false,
+                        "state": "error",
+                        "error": err,
+                    });
+                    update_tray_indicator(&app, &settings, Some("error"));
+                    let _ = app.emit("prism:wake-status", err_payload);
+                }
+            }
         } else {
             let _ = loopback_post_json(
                 &backend.endpoint,
@@ -650,6 +734,12 @@ pub fn shutdown_prism_assistant(app: &AppHandle) {
     }
 
     let _ = app.run_on_main_thread(|| {
+        MAIN_TRAY_ICON.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        MAIN_TOGGLE_WAKE_ITEM.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
         MAIN_HOTKEY_MANAGER.with(|mgr_cell| {
             if let Some(mgr) = mgr_cell.borrow().as_ref() {
                 REGISTERED_HOTKEY.with(|reg_cell| {

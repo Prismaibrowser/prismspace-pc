@@ -154,11 +154,9 @@ fn open_auth_url(url: String) -> Result<(), String> {
     open::that(parsed.as_str()).map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-fn open_external_url(url: String) -> Result<(), String> {
-    let parsed = url::Url::parse(&url).map_err(|_| "Invalid external URL".to_string())?;
+fn is_allowed_external_url(parsed: &url::Url) -> bool {
     let host = parsed.host_str().unwrap_or("");
-    let allowed = parsed.scheme() == "https"
+    parsed.scheme() == "https"
         && (host == "console.groq.com"
             || host == "build.nvidia.com"
             || host == "platform.openai.com"
@@ -167,11 +165,129 @@ fn open_external_url(url: String) -> Result<(), String> {
             || host == "openrouter.ai"
             || host == "platform.deepseek.com"
             || host == "ollama.com"
-            || (host == "github.com" && (parsed.path().starts_with("/Prismaibrowser/prismspace-pc") || parsed.path().starts_with("/k2-fsa/sherpa-onnx"))));
-    if !allowed {
+            || (host == "huggingface.co"
+                && (parsed.path().starts_with("/nvidia/personaplex-7b-v1")
+                    || parsed.path().starts_with("/convaiinnovations/laya")))
+            || (host == "nandhakishorm.github.io" && parsed.path().starts_with("/laya"))
+            || (host == "github.com"
+                && (parsed.path().starts_with("/Prismaibrowser/prismspace-pc")
+                    || parsed.path().starts_with("/k2-fsa/sherpa-onnx")
+                    || parsed.path().starts_with("/NVIDIA/personaplex")
+                    || parsed.path().starts_with("/NandhaKishorM/laya"))))
+}
+
+fn is_allowed_search_url(parsed: &url::Url) -> bool {
+    let host = parsed.host_str().unwrap_or("");
+    let is_google_domain = host == "www.google.com"
+        || host == "scholar.google.com"
+        || host == "news.google.com"
+        || host == "books.google.com"
+        || host == "patents.google.com"
+        || host == "maps.google.com"
+        || host.starts_with("www.google.");
+    parsed.scheme() == "https"
+        && (is_google_domain
+            || matches!(
+                host,
+                "search.brave.com"
+                    | "duckduckgo.com"
+                    | "html.duckduckgo.com"
+                    | "www.youtube.com"
+                    | "youtube.com"
+                    | "www.bing.com"
+                    | "search.yahoo.com"
+                    | "yandex.com"
+                    | "www.baidu.com"
+                    | "www.startpage.com"
+                    | "www.perplexity.ai"
+                    | "kagi.com"
+            ))
+}
+
+fn is_allowed_media_external_url(parsed: &url::Url) -> bool {
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_lowercase();
+    if lower == "localhost"
+        || lower == "127.0.0.1"
+        || lower == "::1"
+        || lower.ends_with(".local")
+        || lower.starts_with("10.")
+        || lower.starts_with("192.168.")
+    {
+        return false;
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                !(v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified())
+            }
+            std::net::IpAddr::V6(v6) => !(v6.is_loopback() || v6.is_unspecified()),
+        };
+    }
+    true
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = url::Url::parse(&url).map_err(|_| "Invalid external URL".to_string())?;
+    if !is_allowed_external_url(&parsed) {
         return Err("URL is outside the allowed PrismSpace external domains".into());
     }
     open::that(parsed.as_str()).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn open_search_url(url: String) -> Result<(), String> {
+    let parsed = url::Url::parse(&url).map_err(|_| "Invalid search URL".to_string())?;
+    if !is_allowed_search_url(&parsed) {
+        return Err("URL is outside the allowed PrismSpace search engines".into());
+    }
+    open::that(parsed.as_str()).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn open_media_url(url: String) -> Result<(), String> {
+    let parsed = url::Url::parse(&url).map_err(|_| "Invalid media URL".to_string())?;
+    if !is_allowed_media_external_url(&parsed) {
+        return Err("Only public HTTPS URLs may be opened in the system browser".into());
+    }
+    open::that(parsed.as_str()).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn reveal_in_file_manager(app: AppHandle, path: String) -> Result<(), String> {
+    let requested = PathBuf::from(path.trim());
+    if requested.as_os_str().is_empty() || !requested.exists() {
+        return Err("File path does not exist.".into());
+    }
+    let canon_target = requested.canonicalize().map_err(|e| e.to_string())?;
+    let data_root = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| e.to_string())?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !canon_target.starts_with(&data_root) {
+        return Err("Access denied: file is outside PrismSpace data directory.".into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(format!("/select,{}", canon_target.display()))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let folder = canon_target.parent().unwrap_or(&canon_target);
+        open::that(folder).map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -581,6 +697,10 @@ fn start_backend(app: &tauri::App, secrets: &SecretsManager) -> Result<BackendSt
         "TMP",
         "XDG_RUNTIME_DIR",
         "DBUS_SESSION_BUS_ADDRESS",
+        "PULSE_SERVER",
+        "PIPEWIRE_REMOTE",
+        "PIPEWIRE_RUNTIME_DIR",
+        "ALSA_CONFIG_PATH",
         "DISPLAY",
         "WAYLAND_DISPLAY",
         "LANG",
@@ -778,17 +898,20 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            prism_assistant::open_main_window(app);
         }))
+        .on_menu_event(|app, event| {
+            prism_assistant::handle_tray_menu_event(app, event.id().as_ref());
+        })
         .invoke_handler(tauri::generate_handler![
             backend_config,
             backend_status,
             wait_for_backend_ready,
             open_auth_url,
             open_external_url,
+            open_search_url,
+            open_media_url,
+            reveal_in_file_manager,
             get_app_meta,
             get_app_settings,
             update_app_settings,
@@ -820,10 +943,8 @@ pub fn run() {
                     return;
                 }
                 if window.label() == "main" {
-                    let quitting = app
-                        .state::<prism_assistant::PrismAssistantState>()
-                        .quitting
-                        .load(Ordering::Acquire);
+                    let prism_state = app.state::<prism_assistant::PrismAssistantState>();
+                    let quitting = prism_state.quitting.load(Ordering::Acquire);
                     if !quitting {
                         let settings = app.state::<SettingsStore>().get();
                         let keep_in_tray = settings.background.run_in_background
@@ -831,6 +952,14 @@ pub fn run() {
                         if keep_in_tray {
                             api.prevent_close();
                             let _ = window.hide();
+                        } else {
+                            // Hidden prism-assistant window stays mounted, so exit explicitly
+                            // rather than leaving a headless zombie process behind.
+                            api.prevent_close();
+                            prism_state.quitting.store(true, Ordering::Release);
+                            prism_assistant::shutdown_prism_assistant(app);
+                            shutdown_backend_for_update(app);
+                            app.exit(0);
                         }
                     }
                 }
@@ -879,6 +1008,31 @@ pub fn run() {
             app.manage(backend);
 
             let initial_after_sync = app.state::<SettingsStore>().get();
+            #[cfg(target_os = "linux")]
+            for label in ["main", "prism-assistant"] {
+                if let Some(win) = app.get_webview_window(label) {
+                    let _ = win.with_webview(|webview| {
+                        use webkit2gtk::{
+                            glib::prelude::Cast, PermissionRequestExt, SettingsExt,
+                            UserMediaPermissionRequest, UserMediaPermissionRequestExt, WebViewExt,
+                        };
+                        let wk = webview.inner();
+                        if let Some(wk_settings) = WebViewExt::settings(&wk) {
+                            wk_settings.set_enable_media_stream(true);
+                            wk_settings.set_media_playback_requires_user_gesture(false);
+                        }
+                        wk.connect_permission_request(|_wv, req| {
+                            if let Some(media) = req.downcast_ref::<UserMediaPermissionRequest>() {
+                                if media.is_for_audio_device() {
+                                    media.allow();
+                                    return true;
+                                }
+                            }
+                            false
+                        });
+                    });
+                }
+            }
             prism_assistant::setup_tray(app.handle(), &initial_after_sync);
             let _ = prism_assistant::apply_global_shortcut_on_main_thread(
                 app.handle(),
@@ -943,5 +1097,29 @@ mod tests {
         let (install_type, target, _) = updater_service::detect_install_info();
         assert!(!install_type.is_empty());
         assert!(target.is_some());
+    }
+
+    #[test]
+    fn search_and_laya_url_allowlists_enforce_https_and_expected_hosts() {
+        let google = url::Url::parse("https://www.google.com/search?q=prismspace").unwrap();
+        assert!(is_allowed_search_url(&google));
+
+        let http_google = url::Url::parse("http://www.google.com/search?q=prismspace").unwrap();
+        assert!(!is_allowed_search_url(&http_google));
+
+        let untrusted = url::Url::parse("https://evil.example.com/?q=test").unwrap();
+        assert!(!is_allowed_search_url(&untrusted));
+
+        let laya_docs = url::Url::parse("https://nandhakishorm.github.io/laya/staged-adoption/").unwrap();
+        assert!(is_allowed_external_url(&laya_docs));
+
+        let laya_repo = url::Url::parse("https://github.com/NandhaKishorM/laya").unwrap();
+        assert!(is_allowed_external_url(&laya_repo));
+
+        let yt = url::Url::parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap();
+        assert!(is_allowed_media_external_url(&yt));
+
+        let loopback_media = url::Url::parse("https://127.0.0.1:8000/secret").unwrap();
+        assert!(!is_allowed_media_external_url(&loopback_media));
     }
 }

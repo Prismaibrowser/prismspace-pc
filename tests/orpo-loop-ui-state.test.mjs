@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  computeBeginnerProjection,
   deriveDashboardViewStatus,
   formatOptionalMetric,
   getLifecycleBadgeMeta,
@@ -131,4 +132,62 @@ test('deriveDashboardViewStatus accurately distinguishes loading, error, empty, 
     }),
     'ready',
   );
+});
+
+test('computeBeginnerProjection and partial dashboard payload never throw', () => {
+  assert.equal(
+    deriveDashboardViewStatus({
+      loading: false,
+      error: null,
+      data: { lifecycle: {} },
+      fetchedAtMs: 1000,
+      nowMs: 2000,
+    }),
+    'empty',
+  );
+
+  const projNull = computeBeginnerProjection(null);
+  assert.equal(projNull.avgScorePct, null);
+  assert.equal(projNull.totalRatings, 0);
+
+  const proj = computeBeginnerProjection({
+    generated_at: '2026-12-29T00:00:00Z',
+    lifecycle: {
+      lifecycle_state: 'collecting_data',
+      state_updated_at: null,
+      last_error: null,
+      active_candidate_id: null,
+      splits: { train: 1, validation: 0, holdout: 0, invalid_excluded: 0, validated_total: 1 },
+      runs_traced: 2,
+      evaluations_recorded: 2,
+      good_feedback_count: 1,
+      bad_feedback_count: 1,
+    },
+    capabilities: {
+      torch_installed: false,
+      cuda_available: false,
+      trl_available: false,
+      live_lora_inference: false,
+      live_training_ready: false,
+      existing_adapter_artifact_present: false,
+      existing_adapter_base_model: null,
+      runtime_scorer_mode: 'hybrid_local',
+      limitation_note: 'CPU fallback',
+    },
+    status: { active_mode: 'hybrid_local', stats: {} },
+    runs: [
+      { run_id: 'r1', objective: 'A', latest_evaluation: { score: 0.8, passed: true } },
+      { run_id: 'r2', objective: 'B', latest_evaluation: { score: 0.4, passed: false } },
+    ],
+    mistakes: [],
+    preferences: [],
+    candidates: [],
+    training_jobs: [],
+  });
+
+  assert.equal(proj.avgScorePct, 60);
+  assert.equal(proj.passRatePct, 50);
+  assert.equal(proj.totalRatings, 2);
+  assert.equal(proj.projectedIsVerified, false);
+  assert.ok(proj.projectedPct > 60);
 });

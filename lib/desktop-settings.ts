@@ -39,6 +39,7 @@ export interface ProvidersSettings {
 
 export type VoiceLanguage = 'en' | 'es' | 'fr' | 'de';
 export type VoiceInputMode = 'push_to_talk' | 'toggle_to_talk';
+export type VoiceDuplexMode = 'turn_based' | 'personaplex';
 
 export interface OllamaSettings {
   enabled: boolean;
@@ -70,6 +71,8 @@ export interface VoiceSettings {
   answer_simple_in_floating: boolean;
   open_complex_in_swarm: boolean;
   show_launch_indicator: boolean;
+  duplex_mode: VoiceDuplexMode;
+  personaplex_url: string;
 }
 
 export interface DecisionEngineSettings {
@@ -83,6 +86,29 @@ export interface DecisionEngineSettings {
   cache_enabled: boolean;
 }
 
+export type SearchEngineId =
+  | 'duckduckgo'
+  | 'brave'
+  | 'bing'
+  | 'yahoo'
+  | 'yandex'
+  | 'baidu'
+  | 'startpage'
+  | 'bing_news'
+  | 'youtube';
+
+export interface SearchSettings {
+  default_engine: SearchEngineId;
+  alternative_engines: SearchEngineId[];
+  auto_fallback: boolean;
+  multi_engine_enabled: boolean;
+  max_concurrent_searches: number;
+  language: string;
+  region: string;
+  safe_search: 'off' | 'moderate' | 'strict';
+  result_limit: number;
+}
+
 export interface AppSettings {
   schema_version: number;
   onboarding: OnboardingSettings;
@@ -94,6 +120,7 @@ export interface AppSettings {
   ollama: OllamaSettings;
   voice: VoiceSettings;
   decision_engine: DecisionEngineSettings;
+  search: SearchSettings;
 }
 
 export interface AppSettingsPatch {
@@ -106,6 +133,7 @@ export interface AppSettingsPatch {
   ollama?: OllamaSettings;
   voice?: Partial<VoiceSettings>;
   decision_engine?: Partial<DecisionEngineSettings>;
+  search?: Partial<SearchSettings>;
 }
 
 export interface AppMetaInfo {
@@ -197,6 +225,8 @@ export const DEFAULT_VOICE_SETTINGS: VoiceSettings = {
   answer_simple_in_floating: true,
   open_complex_in_swarm: true,
   show_launch_indicator: true,
+  duplex_mode: 'turn_based',
+  personaplex_url: 'http://localhost:8998',
 };
 
 function defaultSettings(): AppSettings {
@@ -243,6 +273,17 @@ function defaultSettings(): AppSettings {
       min_confidence: 0.58,
       cache_enabled: true,
     },
+    search: {
+      default_engine: 'duckduckgo',
+      alternative_engines: ['brave', 'bing', 'yahoo'],
+      auto_fallback: true,
+      multi_engine_enabled: true,
+      max_concurrent_searches: 3,
+      language: 'en',
+      region: 'us',
+      safe_search: 'moderate',
+      result_limit: 10,
+    },
   };
 }
 
@@ -279,6 +320,19 @@ function readWebSettings(): AppSettings {
       ollama: { ...base.ollama, ...(parsed.ollama || {}) },
       voice: { ...base.voice, ...(parsed.voice || {}) },
       decision_engine: { ...base.decision_engine, ...(parsed.decision_engine || {}) },
+      search: (() => {
+        const merged = { ...base.search, ...(parsed.search || {}) };
+        const defStr = String(merged.default_engine || 'duckduckgo').toLowerCase();
+        if (defStr === 'google' || defStr.startsWith('google_')) {
+          merged.default_engine = defStr === 'google_news' ? 'bing_news' : defStr === 'google_videos' ? 'youtube' : 'duckduckgo';
+        }
+        if (Array.isArray(merged.alternative_engines)) {
+          merged.alternative_engines = merged.alternative_engines.filter(
+            (e) => e && !String(e).startsWith('google')
+          );
+        }
+        return merged;
+      })(),
     };
   } catch {
     return defaultSettings();
@@ -540,4 +594,53 @@ export async function openExternalUrl(url: string): Promise<void> {
   if (typeof window !== 'undefined') {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
+}
+
+export async function openSearchUrl(url: string): Promise<void> {
+  if (isTauri()) {
+    await invoke<void>('open_search_url', { url });
+    return;
+  }
+  if (typeof window !== 'undefined') {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
+export async function openMediaUrl(url: string): Promise<void> {
+  if (isTauri()) {
+    await invoke<void>('open_media_url', { url });
+    return;
+  }
+  if (typeof window !== 'undefined') {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
+/**
+ * Formats release timestamps from ISO-8601 or Rust `time::OffsetDateTime::to_string()`
+ * (e.g. "2026-12-26 17:45:00.0 +00:00:00"). Returns null when unparseable.
+ */
+export function formatReleaseDate(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  let normalized = trimmed;
+  // Convert Rust time crate display format "YYYY-MM-DD HH:MM:SS(.f) +HH:MM(:SS)"
+  const rustMatch = trimmed.match(
+    /^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})(?:\.\d+)?\s+([+-]\d{2}:\d{2})(?::\d{2})?$/,
+  );
+  if (rustMatch) {
+    normalized = `${rustMatch[1]}T${rustMatch[2]}${rustMatch[3]}`;
+  } else if (/^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}/.test(trimmed)) {
+    normalized = trimmed.replace(' ', 'T');
+  }
+
+  const parsed = new Date(normalized);
+  if (Number.isNaN(parsed.getTime())) return null;
+  return parsed.toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
 }

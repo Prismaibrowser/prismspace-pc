@@ -43,10 +43,16 @@ import {
   getCachedOllamaModels,
 } from '@/lib/ollama-client';
 import {
+  cancelNativeVoiceCapture,
   encodeFloat32ChunksToWav,
+  getNativeVoiceCaptureStatus,
   getVoiceStatus,
   mapMicrophoneError,
+  playWavReliable,
   runPrismVoiceTurn,
+  startNativeVoiceCapture,
+  stopNativePlayback,
+  stopNativeVoiceCapture,
   suppressWakeWordListener,
   synthesizeVoiceWav,
   transcribeWavAudio,
@@ -176,6 +182,8 @@ export function PrismFloatingAssistant({
   const idleTimerRef = useRef<number | null>(null);
   const unloadTimerRef = useRef<number | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const nativeCaptureRef = useRef<boolean>(false);
+  const nativePollRef = useRef<number | null>(null);
 
   const voiceSettings: VoiceSettings = settings?.voice || DEFAULT_VOICE_SETTINGS;
   const accentColor = settings?.appearance?.accent_color || '#00df81';
@@ -238,6 +246,14 @@ export function PrismFloatingAssistant({
 
   const teardownCapture = useCallback(() => {
     stopLevelMeter();
+    if (nativePollRef.current !== null) {
+      window.clearInterval(nativePollRef.current);
+      nativePollRef.current = null;
+    }
+    if (nativeCaptureRef.current) {
+      nativeCaptureRef.current = false;
+      void cancelNativeVoiceCapture();
+    }
     try {
       processorRef.current?.disconnect();
       sourceNodeRef.current?.disconnect();
@@ -261,6 +277,10 @@ export function PrismFloatingAssistant({
 
   const stopPlayback = useCallback(
     (resetPhase = true) => {
+      if (abortRef.current && phaseRef.current === 'speaking') {
+        abortRef.current.abort();
+      }
+      void stopNativePlayback();
       if (playbackSourceRef.current) {
         try {
           playbackSourceRef.current.onended = null;
@@ -303,7 +323,10 @@ export function PrismFloatingAssistant({
     [setPhaseSync, stopPlayback, teardownCapture],
   );
 
-  const refreshRuntimeContext = useCallback(async () => {
+  const refreshRuntimeContext = useCallback(async (): Promise<{
+    settings: AppSettings | null;
+    status: VoiceStatusSnapshot | null;
+  }> => {
     try {
       const next = await getAppSettings();
       settingsRef.current = next;
@@ -316,13 +339,13 @@ export function PrismFloatingAssistant({
       }
       await syncDesktopProviderStatuses().catch(() => undefined);
       setModelMeta(resolveActiveModelAndProvider(next));
-      const vs = await getVoiceStatus(next.voice.model_dir).catch(() => null);
+      const vs = await getVoiceStatus(next.voice.model_dir, next.voice.personaplex_url).catch(() => null);
       if (vs) setVoiceStatus(vs);
-      return next;
+      return { settings: next, status: vs };
     } catch {
-      return settingsRef.current;
+      return { settings: settingsRef.current, status: voiceStatus };
     }
-  }, []);
+  }, [voiceStatus]);
 
   useEffect(() => {
     void refreshRuntimeContext();
@@ -372,47 +395,33 @@ export function PrismFloatingAssistant({
         });
         if (controller.signal.aborted) return;
 
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (!playbackCtxRef.current || playbackCtxRef.current.state === 'closed') {
-          playbackCtxRef.current = new AudioCtx();
+        await playWavReliable(wavBytes, {
+          signal: controller.signal,
+          ctxRef: playbackCtxRef,
+          sourceRef: playbackSourceRef,
+          onAnalyser: (analyser) => {
+            playbackAnalyserRef.current = analyser;
+            if (analyser) {
+              startLevelMeter(analyser);
+            } else {
+              stopLevelMeter();
+            }
+          },
+        });
+        stopLevelMeter();
+        if (phaseRef.current === 'speaking') {
+          setPhaseSync('idle');
+          scheduleIdleReturn();
         }
-        const ctx = playbackCtxRef.current;
-        if (ctx.state === 'suspended') {
-          await ctx.resume();
-        }
-        const audioBuffer = await ctx.decodeAudioData(wavBytes.slice(0));
-        if (controller.signal.aborted) return;
-
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        const src = ctx.createBufferSource();
-        src.buffer = audioBuffer;
-        src.connect(analyser);
-        analyser.connect(ctx.destination);
-
-        playbackSourceRef.current = src;
-        playbackAnalyserRef.current = analyser;
-        startLevelMeter(analyser);
-
-        src.onended = () => {
-          playbackSourceRef.current = null;
-          playbackAnalyserRef.current = null;
-          stopLevelMeter();
-          if (phaseRef.current === 'speaking') {
-            setPhaseSync('idle');
-            scheduleIdleReturn();
-          }
-        };
-        src.start(0);
       } catch (err) {
         stopLevelMeter();
         if ((err as Error)?.name === 'AbortError') {
           setPhaseSync('stopped');
           return;
         }
-        // Keep the textual answer visible even if TTS fails (e.g. TTS voice not yet downloaded)
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Unable to play spoken reply.',
+        );
         setPhaseSync('idle');
         scheduleIdleReturn();
       }
@@ -433,7 +442,8 @@ export function PrismFloatingAssistant({
       setInputText('');
       setAnswerExpanded(false);
 
-      const curSettings = settingsRef.current || (await refreshRuntimeContext());
+      const refreshed = await refreshRuntimeContext();
+      const curSettings = settingsRef.current || refreshed.settings;
       const activeMeta = resolveActiveModelAndProvider(curSettings);
       setModelMeta(activeMeta);
 
@@ -528,12 +538,32 @@ export function PrismFloatingAssistant({
 
   const finishListeningAndTranscribe = useCallback(async () => {
     if (phaseRef.current !== 'listening' && phaseRef.current !== 'wake_detected') return;
-    const chunks = chunksRef.current;
-    chunksRef.current = [];
-    const sr = sampleRateRef.current;
-    teardownCapture();
+    if (nativePollRef.current !== null) {
+      window.clearInterval(nativePollRef.current);
+      nativePollRef.current = null;
+    }
 
-    const wavBlob = encodeFloat32ChunksToWav(chunks, sr, 16000);
+    let wavBlob: Blob;
+    if (nativeCaptureRef.current) {
+      nativeCaptureRef.current = false;
+      stopLevelMeter();
+      try {
+        wavBlob = await stopNativeVoiceCapture();
+      } catch (err) {
+        setPhaseSync('error');
+        setErrorMessage(
+          err instanceof Error ? err.message : 'No speech captured.',
+        );
+        return;
+      }
+    } else {
+      const chunks = chunksRef.current;
+      chunksRef.current = [];
+      const sr = sampleRateRef.current;
+      teardownCapture();
+      wavBlob = encodeFloat32ChunksToWav(chunks, sr, 16000);
+    }
+
     if (wavBlob.size <= 44) {
       setPhaseSync('idle');
       setErrorMessage('No speech captured. Hold mic or type your question below.');
@@ -571,7 +601,7 @@ export function PrismFloatingAssistant({
         err instanceof Error ? err.message : 'Local speech transcription failed.',
       );
     }
-  }, [setPhaseSync, submitPrompt, teardownCapture]);
+  }, [setPhaseSync, stopLevelMeter, submitPrompt, teardownCapture]);
 
   const startListening = useCallback(async () => {
     if (
@@ -586,7 +616,10 @@ export function PrismFloatingAssistant({
     setErrorMessage(null);
     setHandoffNotice(null);
 
-    const curSettings = settingsRef.current || (await refreshRuntimeContext());
+    const refreshed = settingsRef.current
+      ? { settings: settingsRef.current, status: voiceStatus }
+      : await refreshRuntimeContext();
+    const curSettings = refreshed.settings;
     const vSettings = curSettings?.voice || DEFAULT_VOICE_SETTINGS;
     if (!vSettings.enabled) {
       setPhaseSync('idle');
@@ -594,16 +627,46 @@ export function PrismFloatingAssistant({
       return;
     }
 
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setPhaseSync('permission_denied');
-      setErrorMessage(
-        'Microphone capture is unavailable in this WebView. Type your prompt below or configure Push-to-Talk.',
-      );
-      return;
-    }
-
     chunksRef.current = [];
     void suppressWakeWordListener(true).catch(() => undefined);
+
+    const startNativeFallback = async (): Promise<boolean> => {
+      try {
+        await startNativeVoiceCapture(vSettings.mic_device_id);
+        nativeCaptureRef.current = true;
+        setPhaseSync('listening');
+        const startedAt = performance.now();
+        let speechHeard = false;
+        let lastVoiceAt = startedAt;
+        let finalizing = false;
+        nativePollRef.current = window.setInterval(async () => {
+          if (!nativeCaptureRef.current || phaseRef.current !== 'listening' || finalizing) return;
+          const st = await getNativeVoiceCaptureStatus();
+          setLiveLevel(st.level);
+          const now = performance.now();
+          if (st.level > 0.035) {
+            speechHeard = true;
+            lastVoiceAt = now;
+          }
+          if ((speechHeard && now - lastVoiceAt > 1350 && now - startedAt > 500) || now - startedAt > 20000) {
+            finalizing = true;
+            void finishListeningAndTranscribe();
+          }
+        }, 110);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      const okNative = await startNativeFallback();
+      if (!okNative) {
+        setPhaseSync('permission_denied');
+        setErrorMessage('Microphone capture is unavailable. Type below or check Voice Settings.');
+      }
+      return;
+    }
 
     try {
       const audioConstraint: MediaTrackConstraints = {
@@ -649,7 +712,7 @@ export function PrismFloatingAssistant({
         }
         const rms = Math.sqrt(sumSq / input.length);
         const now = performance.now();
-        if (rms > 0.015) {
+        if (rms > 0.008) {
           if (!speechHeard) {
             speechHeard = true;
             speechStartMs = now;
@@ -680,9 +743,12 @@ export function PrismFloatingAssistant({
       startLevelMeter(analyser);
     } catch (err) {
       teardownCapture();
-      const mapped = mapMicrophoneError(err);
-      setPhaseSync(mapped.code === 'permission_denied' ? 'permission_denied' : 'error');
-      setErrorMessage(mapped.message);
+      const okNative = await startNativeFallback();
+      if (!okNative) {
+        const mapped = mapMicrophoneError(err);
+        setPhaseSync(mapped.code === 'permission_denied' ? 'permission_denied' : 'error');
+        setErrorMessage(mapped.message);
+      }
     }
   }, [
     clearTimers,
@@ -726,19 +792,21 @@ export function PrismFloatingAssistant({
     const onActivated = async (trigger: string) => {
       setWindowVisible(true);
       visibleRef.current = true;
-      const latest = await refreshRuntimeContext();
+      const { settings: latest, status: freshStatus } = await refreshRuntimeContext();
       const vs = latest?.voice || DEFAULT_VOICE_SETTINGS;
       if (trigger === 'wake') {
         setPhaseSync('wake_detected');
       }
+      const statusToCheck = freshStatus || voiceStatus;
       const asrInstalled = Boolean(
-        voiceStatus?.asr_models?.some((m) => m.id === vs.asr_model && m.installed),
+        statusToCheck?.asr_models?.some((m) => m.id === vs.asr_model && m.installed),
       );
       if (vs.enabled && (trigger === 'wake' || trigger === 'shortcut' || trigger === 'tray')) {
-        if (asrInstalled || voiceStatus === null) {
+        if (asrInstalled || statusToCheck === null) {
           window.setTimeout(() => void startListening(), 120);
           return;
         }
+        setErrorMessage('Download a speech recognition (ASR) model in Voice Settings to speak, or type below.');
       }
       setPhaseSync('idle');
       window.setTimeout(() => inputRef.current?.focus(), 80);

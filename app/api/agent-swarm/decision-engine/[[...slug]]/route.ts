@@ -15,11 +15,17 @@ async function proxy(req: NextRequest, params: Promise<{ slug?: string[] }>) {
 
   try {
     const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.arrayBuffer();
+    const forwardHeaders: Record<string, string> = {
+      'Content-Type': req.headers.get('content-type') || 'application/json',
+    };
+    const xFilename = req.headers.get('x-filename');
+    if (xFilename) forwardHeaders['X-Filename'] = xFilename;
+    const xModelName = req.headers.get('x-model-name');
+    if (xModelName) forwardHeaders['X-Model-Name'] = xModelName;
+
     const res = await fetch(target, {
       method: req.method,
-      headers: {
-        'Content-Type': req.headers.get('content-type') || 'application/json',
-      },
+      headers: forwardHeaders,
       body,
       cache: 'no-store',
     });
@@ -43,5 +49,9 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ slug?: stri
 }
 
 export async function POST(req: NextRequest, ctx: { params: Promise<{ slug?: string[] }> }) {
+  return proxy(req, ctx.params);
+}
+
+export async function DELETE(req: NextRequest, ctx: { params: Promise<{ slug?: string[] }> }) {
   return proxy(req, ctx.params);
 }

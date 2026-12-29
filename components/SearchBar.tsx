@@ -31,11 +31,22 @@ import {
 import { getCachedOllamaModels, type OllamaModelInfo } from '@/lib/ollama-client';
 import { ByokModal, getProviderIcon } from './ByokModal';
 import { getModelIcon } from '@/components/kokonutui/ai-prompt';
+import { getAppSettings, openSearchUrl, type AppSettings } from '@/lib/desktop-settings';
 import { Check, Search as SearchIconLucide, KeyRound, X } from 'lucide-react';
 
 // ── Search engine definitions ─────────────────────────────────────────────────
 
-type EngineId = 'google' | 'brave' | 'duckduckgo' | 'bing' | 'perplexity' | 'kagi';
+type EngineId =
+  | 'google'
+  | 'brave'
+  | 'duckduckgo'
+  | 'bing'
+  | 'yahoo'
+  | 'yandex'
+  | 'baidu'
+  | 'startpage'
+  | 'perplexity'
+  | 'kagi';
 
 interface Engine {
   id: EngineId;
@@ -201,6 +212,58 @@ const ENGINES: Engine[] = [
     shortcut: '6',
     description: 'Premium fast results',
   },
+  {
+    id: 'yahoo',
+    name: 'Yahoo',
+    url: (q) => `https://search.yahoo.com/search?p=${encodeURIComponent(q)}`,
+    color: '#720E9E',
+    logo: <EngineLogo domain="yahoo.com" name="Yahoo" color="#720E9E" />,
+    tag: 'Web',
+    tagColor: '#c084fc',
+    tagBg: 'rgba(114, 14, 158, 0.12)',
+    tagBorder: 'rgba(114, 14, 158, 0.25)',
+    shortcut: '7',
+    description: 'Additional discovery',
+  },
+  {
+    id: 'startpage',
+    name: 'Startpage',
+    url: (q) => `https://www.startpage.com/sp/search?query=${encodeURIComponent(q)}`,
+    color: '#6573FF',
+    logo: <EngineLogo domain="startpage.com" name="Startpage" color="#6573FF" />,
+    tag: 'Private',
+    tagColor: '#818cf8',
+    tagBg: 'rgba(101, 115, 255, 0.12)',
+    tagBorder: 'rgba(101, 115, 255, 0.25)',
+    shortcut: '8',
+    description: 'Private Google proxy',
+  },
+  {
+    id: 'yandex',
+    name: 'Yandex',
+    url: (q) => `https://yandex.com/search/?text=${encodeURIComponent(q)}`,
+    color: '#FC3F1D',
+    logo: <EngineLogo domain="yandex.com" name="Yandex" color="#FC3F1D" />,
+    tag: 'Intl',
+    tagColor: '#fb7185',
+    tagBg: 'rgba(252, 63, 29, 0.12)',
+    tagBorder: 'rgba(252, 63, 29, 0.25)',
+    shortcut: '9',
+    description: 'International index',
+  },
+  {
+    id: 'baidu',
+    name: 'Baidu',
+    url: (q) => `https://www.baidu.com/s?wd=${encodeURIComponent(q)}`,
+    color: '#2932E1',
+    logo: <EngineLogo domain="baidu.com" name="Baidu" color="#2932E1" />,
+    tag: 'ZH',
+    tagColor: '#60a5fa',
+    tagBg: 'rgba(41, 50, 225, 0.12)',
+    tagBorder: 'rgba(41, 50, 225, 0.25)',
+    shortcut: '0',
+    description: 'Chinese-language research',
+  },
 ];
 
 type Mode = 'search' | 'agent';
@@ -253,6 +316,15 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
     } catch {
       // ignore
     }
+
+    if (!savedEngine) {
+      void getAppSettings()
+        .then((s) => {
+          const def = s.search?.default_engine as EngineId | undefined;
+          if (def && ENGINES.find((e) => e.id === def)) setEngineId(def);
+        })
+        .catch(() => undefined);
+    }
   }, []);
 
   // Sync external model updates and key additions
@@ -272,14 +344,25 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
       setOllamaModels(getCachedOllamaModels());
     };
 
+    const handleSettingsUpdated = (e: Event) => {
+      const next = (e as CustomEvent<AppSettings>).detail;
+      const def = next?.search?.default_engine as EngineId | undefined;
+      if (def && ENGINES.find((item) => item.id === def)) {
+        setEngineId(def);
+        localStorage.setItem('searchEngine', def);
+      }
+    };
+
     window.addEventListener('prism:model-updated', handleModelUpdated);
     window.addEventListener('prism:byok-updated', handleByokUpdated);
     window.addEventListener('prism:ollama-updated', handleOllamaUpdated);
+    window.addEventListener('prism:settings-updated', handleSettingsUpdated);
     window.addEventListener('storage', handleByokUpdated);
     return () => {
       window.removeEventListener('prism:model-updated', handleModelUpdated);
       window.removeEventListener('prism:byok-updated', handleByokUpdated);
       window.removeEventListener('prism:ollama-updated', handleOllamaUpdated);
+      window.removeEventListener('prism:settings-updated', handleSettingsUpdated);
       window.removeEventListener('storage', handleByokUpdated);
     };
   }, []);
@@ -453,7 +536,7 @@ export function SearchBar({ onAgentSubmit }: SearchBarProps) {
     const q = query.trim();
     if (!q) return;
     if (mode === 'search') {
-      window.open(activeEngine.url(q), '_blank', 'noopener,noreferrer');
+      void openSearchUrl(activeEngine.url(q));
     } else {
       onAgentSubmit?.(q, swarmModelId, activeModelSpec.provider);
     }

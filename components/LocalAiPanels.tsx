@@ -32,6 +32,7 @@ import {
   openExternalUrl,
   updateAppSettings,
   type AppSettings,
+  type VoiceDuplexMode,
   type VoiceInputMode,
   type VoiceLanguage,
 } from '@/lib/desktop-settings';
@@ -52,12 +53,17 @@ import {
   cancelVoiceInstallJob,
   deleteVoiceModel,
   getAudioInputDevices,
+  getPersonaPlexStatus,
   getVoiceInstallJob,
   getVoiceStatus,
+  playWavReliable,
   startVoiceModelInstall,
+  startWakeWordListener,
+  stopNativePlayback,
   stopWakeWordListener,
   testVoiceAudio,
   type AudioInputDevice,
+  type PersonaPlexStatus,
   type VoiceInstallJob,
   type VoiceStatusSnapshot,
 } from '@/lib/voice-client';
@@ -566,8 +572,14 @@ export function VoiceSettingsPanel({
   const [answerSimpleInFloating, setAnswerSimpleInFloating] = useState<boolean>(settings.voice.answer_simple_in_floating ?? true);
   const [openComplexInSwarm, setOpenComplexInSwarm] = useState<boolean>(settings.voice.open_complex_in_swarm ?? true);
   const [showLaunchIndicator, setShowLaunchIndicator] = useState<boolean>(settings.voice.show_launch_indicator ?? true);
+  const [duplexMode, setDuplexMode] = useState<VoiceDuplexMode>(settings.voice.duplex_mode || 'turn_based');
+  const [personaplexUrl, setPersonaplexUrl] = useState<string>(settings.voice.personaplex_url || 'http://localhost:8998');
+  const [hfToken, setHfToken] = useState('');
+  const [personaplexStatus, setPersonaplexStatus] = useState<PersonaPlexStatus | null>(null);
+  const [checkingPersonaPlex, setCheckingPersonaPlex] = useState(false);
 
   const [micDevices, setMicDevices] = useState<AudioInputDevice[]>([]);
+  const [nativeAudioReady, setNativeAudioReady] = useState(false);
   const [micPermState, setMicPermState] = useState<'granted' | 'denied' | 'prompt' | 'unknown'>('unknown');
   const [micPermError, setMicPermError] = useState<string | null>(null);
   const [shortcutStatus, setShortcutStatus] = useState<GlobalShortcutStatus | null>(null);
@@ -577,6 +589,7 @@ export function VoiceSettingsPanel({
   const [installJob, setInstallJob] = useState<VoiceInstallJob | null>(null);
 
   const [testingVoice, setTestingVoice] = useState(false);
+  const [previewingVoiceId, setPreviewingVoiceId] = useState<string | null>(null);
   const [testAnalyser, setTestAnalyser] = useState<AnalyserNode | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
   const testCtxRef = useRef<AudioContext | null>(null);
@@ -604,12 +617,16 @@ export function VoiceSettingsPanel({
     setAnswerSimpleInFloating(settings.voice.answer_simple_in_floating ?? true);
     setOpenComplexInSwarm(settings.voice.open_complex_in_swarm ?? true);
     setShowLaunchIndicator(settings.voice.show_launch_indicator ?? true);
+    setDuplexMode(settings.voice.duplex_mode || 'turn_based');
+    setPersonaplexUrl(settings.voice.personaplex_url || 'http://localhost:8998');
   }, [settings.voice]);
 
   const loadDevicesAndPermissions = useCallback(async () => {
+    let hasNativeMic = false;
     try {
       const devRes = await getAudioInputDevices();
       let list = devRes.devices || [];
+      hasNativeMic = list.length > 0 && !devRes.error;
       if (list.length === 0 && typeof navigator !== 'undefined' && navigator.mediaDevices?.enumerateDevices) {
         const mediaList = await navigator.mediaDevices.enumerateDevices().catch(() => []);
         list = mediaList
@@ -621,8 +638,10 @@ export function VoiceSettingsPanel({
           }));
       }
       setMicDevices(list);
+      setNativeAudioReady(hasNativeMic);
     } catch {
       setMicDevices([]);
+      setNativeAudioReady(false);
     }
 
     if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
@@ -630,8 +649,10 @@ export function VoiceSettingsPanel({
         const p = await navigator.permissions.query({ name: 'microphone' as PermissionName });
         setMicPermState(p.state);
       } catch {
-        setMicPermState('unknown');
+        setMicPermState(hasNativeMic ? 'granted' : 'unknown');
       }
+    } else if (hasNativeMic) {
+      setMicPermState('granted');
     }
 
     try {
@@ -645,14 +666,17 @@ export function VoiceSettingsPanel({
   const loadVoiceStatus = useCallback(async () => {
     setLoadingStatus(true);
     try {
-      const snap = await getVoiceStatus(settings.voice.model_dir);
+      const snap = await getVoiceStatus(settings.voice.model_dir, settings.voice.personaplex_url);
       setStatus(snap);
+      if (snap.personaplex) {
+        setPersonaplexStatus(snap.personaplex);
+      }
     } catch {
       setStatus(null);
     } finally {
       setLoadingStatus(false);
     }
-  }, [settings.voice.model_dir]);
+  }, [settings.voice.model_dir, settings.voice.personaplex_url]);
 
   useEffect(() => {
     void loadVoiceStatus();
@@ -724,6 +748,8 @@ export function VoiceSettingsPanel({
         answer_simple_in_floating: patch.answer_simple_in_floating ?? answerSimpleInFloating,
         open_complex_in_swarm: patch.open_complex_in_swarm ?? openComplexInSwarm,
         show_launch_indicator: patch.show_launch_indicator ?? showLaunchIndicator,
+        duplex_mode: patch.duplex_mode ?? duplexMode,
+        personaplex_url: patch.personaplex_url ?? personaplexUrl,
         save_recordings: false,
       },
     });
@@ -733,44 +759,59 @@ export function VoiceSettingsPanel({
 
   const handleRequestMicPermission = async () => {
     setMicPermError(null);
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      setMicPermState('denied');
-      setMicPermError(
-        'WebView microphone access is unavailable. You can still use global/in-app shortcuts or type in Prism.',
-      );
-      return false;
+    if (typeof navigator !== 'undefined' && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        for (const track of stream.getTracks()) track.stop();
+        setMicPermState('granted');
+        await loadDevicesAndPermissions();
+        return true;
+      } catch (err) {
+        if (nativeAudioReady) {
+          setMicPermState('granted');
+          await loadDevicesAndPermissions();
+          return true;
+        }
+        setMicPermState('denied');
+        setMicPermError(
+          err instanceof Error
+            ? `${err.message}. Allow microphone access in OS settings.`
+            : 'Microphone permission denied.',
+        );
+        return false;
+      }
     }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      for (const track of stream.getTracks()) track.stop();
+    if (nativeAudioReady) {
       setMicPermState('granted');
-      await loadDevicesAndPermissions();
       return true;
-    } catch (err) {
-      setMicPermState('denied');
-      setMicPermError(
-        err instanceof Error
-          ? `${err.message}. Allow microphone access in OS settings or use Push-to-Talk / Shortcut fallback.`
-          : 'Microphone permission denied.',
-      );
-      return false;
     }
+    setMicPermState('denied');
+    setMicPermError('No microphone input detected.');
+    return false;
   };
 
   const handleWakeWordToggle = async (checked: boolean) => {
     if (checked) {
       const kwsInstalled = Boolean(status?.kws_models?.some((m) => m.installed));
       if (!kwsInstalled) {
-        toast.error('Download the lightweight Zipformer Wake-Word model (~17 MB) below first.');
+        toast.error('Download the Wake Word model (~17 MB) below first.');
         return;
-      }
-      if (micPermState !== 'granted') {
-        await handleRequestMicPermission();
       }
       setVoiceEnabled(true);
       setWakeWordEnabled(true);
-      await persistVoice({ enabled: true, wake_word_enabled: true });
-      window.setTimeout(() => void loadVoiceStatus(), 400);
+      try {
+        await persistVoice({ enabled: true, wake_word_enabled: true });
+        await startWakeWordListener({
+          phrase: wakePhrase || 'Prism',
+          sensitivity: wakeSensitivity,
+          deviceId: micDeviceId || null,
+          modelDir: settings.voice.model_dir,
+        });
+        toast.success(`Listening for "${wakePhrase || 'Prism'}"`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Unable to start wake-word listener');
+      }
+      window.setTimeout(() => void loadVoiceStatus(), 350);
       return;
     }
     setWakeWordEnabled(false);
@@ -811,10 +852,22 @@ export function VoiceSettingsPanel({
     await persistVoice({ voice: voiceId, tts_model: modelId });
   };
 
-  const handleDownloadModel = async (kind: 'asr' | 'tts' | 'kws', id: string) => {
+  const handleDownloadModel = async (
+    kind: 'asr' | 'tts' | 'kws' | 'personaplex',
+    id: string,
+    tokenOverride?: string,
+  ) => {
     try {
-      const started = await startVoiceModelInstall(kind, id, settings.voice.model_dir);
+      const started = await startVoiceModelInstall(
+        kind,
+        id,
+        settings.voice.model_dir,
+        tokenOverride,
+      );
       setInstallJob(started);
+      if (kind === 'personaplex') {
+        setHfToken('');
+      }
       toast.success(`Downloading ${started.label}…`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to start download');
@@ -826,13 +879,13 @@ export function VoiceSettingsPanel({
     try {
       const cancelled = await cancelVoiceInstallJob(installJob.job_id);
       setInstallJob(cancelled);
-      toast.success('Voice model download cancelled');
+      toast.success('Download cancelled');
     } catch {
       // ignore
     }
   };
 
-  const handleDeleteModel = async (kind: 'asr' | 'tts' | 'kws', id: string) => {
+  const handleDeleteModel = async (kind: 'asr' | 'tts' | 'kws' | 'personaplex', id: string) => {
     try {
       await deleteVoiceModel(kind, id, settings.voice.model_dir);
       await loadVoiceStatus();
@@ -842,8 +895,29 @@ export function VoiceSettingsPanel({
     }
   };
 
+  const handleCheckPersonaPlex = async () => {
+    setCheckingPersonaPlex(true);
+    try {
+      const cleanedUrl = (personaplexUrl || 'http://localhost:8998').trim().replace(/\/+$/, '');
+      setPersonaplexUrl(cleanedUrl);
+      await persistVoice({ personaplex_url: cleanedUrl });
+      const snap = await getPersonaPlexStatus(cleanedUrl, settings.voice.model_dir);
+      setPersonaplexStatus(snap);
+      if (snap.server_reachable) {
+        toast.success('PersonaPlex server is reachable');
+      } else {
+        toast('PersonaPlex weights status refreshed; server not running at ' + cleanedUrl);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not check PersonaPlex');
+    } finally {
+      setCheckingPersonaPlex(false);
+    }
+  };
+
   const stopTestPlayback = () => {
     testAbortRef.current?.abort();
+    void stopNativePlayback();
     if (testSrcRef.current) {
       try {
         testSrcRef.current.onended = null;
@@ -856,51 +930,39 @@ export function VoiceSettingsPanel({
     }
     setTestAnalyser(null);
     setTestingVoice(false);
+    setPreviewingVoiceId(null);
   };
 
-  const handleTestVoice = async () => {
+  const handleTestVoice = async (voiceIdOverride?: string) => {
+    const targetVoice = voiceIdOverride || selectedVoice;
     stopTestPlayback();
     setTestError(null);
     const controller = new AbortController();
     testAbortRef.current = controller;
     setTestingVoice(true);
+    setPreviewingVoiceId(targetVoice);
     try {
+      const targetSpec = status?.tts_voices?.find((v) => v.id === targetVoice);
       const wavBytes = await testVoiceAudio({
-        voice: selectedVoice,
-        language,
+        voice: targetVoice,
+        language: (targetSpec?.language as VoiceLanguage) || language,
         modelDir: settings.voice.model_dir,
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
 
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!testCtxRef.current || testCtxRef.current.state === 'closed') {
-        testCtxRef.current = new AudioCtx();
-      }
-      const ctx = testCtxRef.current;
-      if (ctx.state === 'suspended') {
-        await ctx.resume();
-      }
-      const buffer = await ctx.decodeAudioData(wavBytes.slice(0));
-      if (controller.signal.aborted) return;
-
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      const src = ctx.createBufferSource();
-      src.buffer = buffer;
-      src.connect(analyser);
-      analyser.connect(ctx.destination);
-      testSrcRef.current = src;
-      setTestAnalyser(analyser);
-      src.onended = () => {
-        testSrcRef.current = null;
-        setTestAnalyser(null);
-        setTestingVoice(false);
-      };
-      src.start(0);
+      await playWavReliable(wavBytes, {
+        signal: controller.signal,
+        ctxRef: testCtxRef,
+        sourceRef: testSrcRef,
+        onAnalyser: setTestAnalyser,
+      });
+      setTestingVoice(false);
+      setPreviewingVoiceId(null);
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
       setTestingVoice(false);
+      setPreviewingVoiceId(null);
       const msg = err instanceof Error ? err.message : 'Voice test failed.';
       setTestError(msg);
       toast.error(msg);
@@ -1151,14 +1213,18 @@ export function VoiceSettingsPanel({
                 <span
                   className={cn(
                     'font-mono capitalize',
-                    micPermState === 'granted'
+                    micPermState === 'granted' || nativeAudioReady
                       ? 'text-[#00df81]'
                       : micPermState === 'denied'
                       ? 'text-rose-300'
                       : 'text-slate-300',
                   )}
                 >
-                  {micPermState}
+                  {micPermState === 'granted'
+                    ? 'granted'
+                    : nativeAudioReady
+                    ? 'Native Mic Ready'
+                    : micPermState}
                 </span>
                 <button
                   type="button"
@@ -1351,7 +1417,7 @@ export function VoiceSettingsPanel({
             <div>
               <div className="text-xs font-medium text-white">Voice Preview</div>
               <p className="mt-0.5 text-[11px] text-slate-400">
-                Sample voice: {selectedVoice}
+                Sample voice: {previewingVoiceId || selectedVoice}
               </p>
               {testError && <p className="mt-1 text-[11px] text-rose-300">{testError}</p>}
             </div>
@@ -1512,43 +1578,209 @@ export function VoiceSettingsPanel({
               </div>
             ))}
 
-            {filteredVoices.map((v) => (
-              <div
-                key={v.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-black/25 px-3 py-2 text-xs"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="font-medium text-white truncate">{v.name}</div>
-                  <div className="mt-0.5 font-mono text-[10.5px] text-slate-400">
-                    Voice · {v.license} · {v.size_mb} MB
-                    {v.installed && <span className="text-[#00df81]"> · Installed</span>}
+            {filteredVoices.map((v) => {
+              const isPreviewingThis = testingVoice && previewingVoiceId === v.id;
+              return (
+                <div
+                  key={v.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-black/25 px-3 py-2 text-xs"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium text-white truncate">{v.name}</div>
+                    <div className="mt-0.5 font-mono text-[10.5px] text-slate-400">
+                      Voice · {v.license} · {v.size_mb} MB
+                      {v.installed && <span className="text-[#00df81]"> · Installed</span>}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {isPreviewingThis ? (
+                      <button
+                        type="button"
+                        onClick={stopTestPlayback}
+                        className="inline-flex items-center gap-1 rounded-md border border-amber-400/35 bg-amber-400/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-400/25 cursor-pointer"
+                      >
+                        <Square className="size-2.5 fill-current" />
+                        Stop
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={!v.installed || loadingStatus}
+                        onClick={() => void handleTestVoice(v.id)}
+                        title={
+                          v.installed
+                            ? `Play a sample of ${v.name}`
+                            : 'Download this voice model first to preview'
+                        }
+                        className="inline-flex items-center gap-1 rounded-md border border-white/[0.1] bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-white/[0.1] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        <Volume2 className="size-3 text-[#00df81]" />
+                        Preview
+                      </button>
+                    )}
+
+                    {v.installed ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteModel('tts', v.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 cursor-pointer"
+                      >
+                        <Trash2 className="size-3" />
+                        Remove
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={Boolean(installJob && !installJob.done)}
+                        onClick={() => void handleDownloadModel('tts', v.id)}
+                        className="inline-flex items-center gap-1 rounded-md bg-[#00df81] px-2.5 py-1 text-[11px] font-semibold text-[#06190e] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                      >
+                        <Download className="size-3" />
+                        Download
+                      </button>
+                    )}
                   </div>
                 </div>
+              );
+            })}
+          </div>
+        </div>
 
-                <div className="flex items-center gap-1.5">
-                  {v.installed ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleDeleteModel('tts', v.id)}
-                      className="inline-flex items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 cursor-pointer"
-                    >
-                      <Trash2 className="size-3" />
-                      Remove
-                    </button>
+        {/* Two-Way Full-Duplex Communication (NVIDIA PersonaPlex-7B) */}
+        <div className="space-y-3 p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="text-xs font-medium text-white">
+                Two-Way Conversation (NVIDIA PersonaPlex-7B)
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                Full-duplex voice model (~15.4 GB). Recommended: 16GB+ VRAM NVIDIA GPU running Moshi server.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                void openExternalUrl(
+                  personaplexStatus?.hf_url || 'https://huggingface.co/nvidia/personaplex-7b-v1',
+                )
+              }
+              className="inline-flex items-center gap-1 text-xs text-[#00df81] hover:underline cursor-pointer"
+            >
+              Hugging Face License
+              <ExternalLink className="size-3" />
+            </button>
+          </div>
+
+          <div className="rounded-lg border border-white/[0.07] bg-black/25 p-3 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="font-medium text-white">
+                  {personaplexStatus?.name || 'NVIDIA PersonaPlex-7B'}
+                </div>
+                <div className="mt-0.5 font-mono text-[10.5px] text-slate-400">
+                  {personaplexStatus?.size_mb ? `${(personaplexStatus.size_mb / 1024).toFixed(1)} GB` : '15.4 GB'} ·{' '}
+                  {personaplexStatus?.installed ? (
+                    <span className="text-[#00df81]">Downloaded</span>
                   ) : (
-                    <button
-                      type="button"
-                      disabled={Boolean(installJob && !installJob.done)}
-                      onClick={() => void handleDownloadModel('tts', v.id)}
-                      className="inline-flex items-center gap-1 rounded-md bg-[#00df81] px-2.5 py-1 text-[11px] font-semibold text-[#06190e] hover:opacity-90 cursor-pointer disabled:opacity-50"
-                    >
-                      <Download className="size-3" />
-                      Download
-                    </button>
+                    <span>Not downloaded</span>
+                  )}
+                  {personaplexStatus?.server_reachable ? (
+                    <span className="text-[#00df81]"> · Server connected</span>
+                  ) : (
+                    <span> · Server offline</span>
                   )}
                 </div>
               </div>
-            ))}
+
+              <div className="flex items-center gap-1.5">
+                {personaplexStatus?.installed ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteModel('personaplex', 'nvidia/personaplex-7b-v1')}
+                    className="inline-flex items-center gap-1 rounded-md border border-rose-500/25 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-200 hover:bg-rose-500/20 cursor-pointer"
+                  >
+                    <Trash2 className="size-3" />
+                    Remove
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={Boolean(installJob && !installJob.done)}
+                    onClick={() =>
+                      void handleDownloadModel(
+                        'personaplex',
+                        'nvidia/personaplex-7b-v1',
+                        hfToken,
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded-md bg-[#00df81] px-2.5 py-1 text-[11px] font-semibold text-[#06190e] hover:opacity-90 cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="size-3" />
+                    Download PersonaPlex
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {!personaplexStatus?.installed && (
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">
+                  Hugging Face Token (required after accepting NVIDIA license)
+                </label>
+                <input
+                  type="password"
+                  value={hfToken}
+                  onChange={(e) => setHfToken(e.target.value)}
+                  placeholder="hf_..."
+                  autoComplete="off"
+                  className="h-8 w-full rounded-lg border border-white/[0.1] bg-[#070a0f] px-2.5 font-mono text-xs text-white placeholder:text-slate-500 focus:border-[#00df81] focus:outline-none"
+                />
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">
+                  Conversation Mode
+                </label>
+                <select
+                  value={duplexMode}
+                  onChange={(e) => {
+                    const next = e.target.value as VoiceDuplexMode;
+                    setDuplexMode(next);
+                    void persistVoice({ duplex_mode: next });
+                  }}
+                  className="h-8 w-full rounded-lg border border-white/[0.1] bg-[#070a0f] px-2.5 text-xs text-white focus:border-[#00df81] focus:outline-none"
+                >
+                  <option value="turn_based">Turn-Based (Local sherpa-onnx)</option>
+                  <option value="personaplex">Two-Way Full-Duplex (NVIDIA PersonaPlex)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-400">
+                  PersonaPlex Server URL
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="url"
+                    value={personaplexUrl}
+                    onChange={(e) => setPersonaplexUrl(e.target.value)}
+                    placeholder="http://localhost:8998"
+                    className="h-8 min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-[#070a0f] px-2.5 font-mono text-xs text-white focus:border-[#00df81] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={checkingPersonaPlex}
+                    onClick={() => void handleCheckPersonaPlex()}
+                    className="h-8 shrink-0 rounded-lg border border-white/[0.1] bg-white/[0.05] px-2.5 text-[11px] text-slate-200 hover:bg-white/[0.1] cursor-pointer disabled:opacity-50"
+                  >
+                    {checkingPersonaPlex ? 'Checking...' : 'Check'}
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>

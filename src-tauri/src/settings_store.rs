@@ -167,6 +167,9 @@ pub struct VoiceSettings {
     pub answer_simple_in_floating: bool,
     pub open_complex_in_swarm: bool,
     pub show_launch_indicator: bool,
+    /// "turn_based" | "personaplex"
+    pub duplex_mode: String,
+    pub personaplex_url: String,
 }
 
 impl Default for VoiceSettings {
@@ -195,6 +198,8 @@ impl Default for VoiceSettings {
             answer_simple_in_floating: true,
             open_complex_in_swarm: true,
             show_launch_indicator: true,
+            duplex_mode: "turn_based".to_string(),
+            personaplex_url: "http://localhost:8998".to_string(),
         }
     }
 }
@@ -229,6 +234,40 @@ impl Default for DecisionEngineSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct SearchSettings {
+    pub default_engine: String,
+    pub alternative_engines: Vec<String>,
+    pub auto_fallback: bool,
+    pub multi_engine_enabled: bool,
+    pub max_concurrent_searches: u8,
+    pub language: String,
+    pub region: String,
+    pub safe_search: String,
+    pub result_limit: u8,
+}
+
+impl Default for SearchSettings {
+    fn default() -> Self {
+        Self {
+            default_engine: "duckduckgo".to_string(),
+            alternative_engines: vec![
+                "brave".to_string(),
+                "bing".to_string(),
+                "yahoo".to_string(),
+            ],
+            auto_fallback: true,
+            multi_engine_enabled: true,
+            max_concurrent_searches: 3,
+            language: "en".to_string(),
+            region: "us".to_string(),
+            safe_search: "moderate".to_string(),
+            result_limit: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct AppSettings {
     pub schema_version: u32,
     pub onboarding: OnboardingSettings,
@@ -240,6 +279,7 @@ pub struct AppSettings {
     pub ollama: OllamaSettings,
     pub voice: VoiceSettings,
     pub decision_engine: DecisionEngineSettings,
+    pub search: SearchSettings,
 }
 
 impl Default for AppSettings {
@@ -255,6 +295,7 @@ impl Default for AppSettings {
             ollama: OllamaSettings::default(),
             voice: VoiceSettings::default(),
             decision_engine: DecisionEngineSettings::default(),
+            search: SearchSettings::default(),
         }
     }
 }
@@ -309,6 +350,20 @@ impl AppSettings {
         } else {
             self.voice.tts_model = self.voice.tts_model.trim().to_string();
         }
+        if !matches!(self.voice.duplex_mode.as_str(), "turn_based" | "personaplex") {
+            self.voice.duplex_mode = "turn_based".to_string();
+        }
+        let trimmed_pplex = self
+            .voice
+            .personaplex_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        self.voice.personaplex_url = if trimmed_pplex.is_empty() {
+            "http://localhost:8998".to_string()
+        } else {
+            trimmed_pplex
+        };
         if self.voice.voice.trim().is_empty() {
             self.voice.voice = "kristin".to_string();
         } else {
@@ -368,6 +423,38 @@ impl AppSettings {
         } else {
             self.decision_engine.min_confidence = self.decision_engine.min_confidence.clamp(0.0, 1.0);
         }
+        let valid_engines = [
+            "duckduckgo", "brave", "bing", "yahoo", "yandex", "baidu", "startpage",
+            "bing_news", "youtube",
+        ];
+        let def_eng = self.search.default_engine.trim().to_ascii_lowercase();
+        self.search.default_engine = if valid_engines.contains(&def_eng.as_str()) {
+            def_eng
+        } else if def_eng == "google_news" {
+            "bing_news".to_string()
+        } else if def_eng == "google_videos" {
+            "youtube".to_string()
+        } else {
+            "duckduckgo".to_string()
+        };
+        self.search.alternative_engines = self
+            .search
+            .alternative_engines
+            .iter()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| valid_engines.contains(&e.as_str()) && e != &self.search.default_engine)
+            .collect();
+        self.search.max_concurrent_searches = self.search.max_concurrent_searches.clamp(1, 6);
+        self.search.result_limit = self.search.result_limit.clamp(3, 30);
+        if self.search.language.trim().is_empty() {
+            self.search.language = "en".to_string();
+        } else {
+            self.search.language = self.search.language.trim().to_ascii_lowercase();
+        }
+        self.search.region = self.search.region.trim().to_ascii_lowercase();
+        if !matches!(self.search.safe_search.as_str(), "off" | "moderate" | "strict") {
+            self.search.safe_search = "moderate".to_string();
+        }
         self
     }
 }
@@ -384,6 +471,7 @@ pub struct AppSettingsPatch {
     pub ollama: Option<OllamaSettings>,
     pub voice: Option<VoiceSettings>,
     pub decision_engine: Option<DecisionEngineSettings>,
+    pub search: Option<SearchSettings>,
 }
 
 pub struct SettingsStore {
@@ -489,6 +577,9 @@ impl SettingsStore {
             }
             if let Some(decision_engine) = patch.decision_engine {
                 settings.decision_engine = decision_engine;
+            }
+            if let Some(search) = patch.search {
+                settings.search = search;
             }
         })
     }
@@ -680,6 +771,21 @@ mod tests {
         assert!(s.voice.answer_simple_in_floating);
         assert!(s.voice.open_complex_in_swarm);
         assert!(!s.voice.save_recordings);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn google_search_setting_sanitizes_to_duckduckgo_default() {
+        let dir = temp_dir("search-sanitize");
+        let store = SettingsStore::load_or_init(&dir);
+        let updated = store
+            .update(|s| {
+                s.search.default_engine = "google".to_string();
+                s.search.alternative_engines = vec!["google_scholar".to_string(), "brave".to_string()];
+            })
+            .unwrap();
+        assert_eq!(updated.search.default_engine, "duckduckgo");
+        assert_eq!(updated.search.alternative_engines, vec!["brave".to_string()]);
         let _ = fs::remove_dir_all(dir);
     }
 }

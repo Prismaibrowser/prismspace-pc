@@ -24,7 +24,7 @@ const TEXT_EXTENSIONS = new Set([
   'scss', 'c', 'h', 'cpp', 'cc', 'hpp', 'java', 'go', 'rs', 'sql', 'sh', 'ps1',
 ]);
 
-async function readAttachmentFile(file: File): Promise<SwarmAttachment> {
+export async function readAttachmentFile(file: File): Promise<SwarmAttachment> {
   const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
   const isImage = file.type.startsWith('image/') || ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(ext);
   const isText = !isImage && (file.type.startsWith('text/') || file.type === 'application/json' || TEXT_EXTENSIONS.has(ext));

@@ -5,6 +5,8 @@
 import { capturePrismEvent } from '@/lib/posthog-client';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { prismFetch } from '@/lib/desktop-api';
+import type { SearchSettings } from '@/lib/desktop-settings';
+import type { MediaActionEvent } from '@/lib/media-client';
 /**
  * lib/agent-swarm-client.ts
  * ─────────────────────────
@@ -86,8 +88,17 @@ export interface TypedExecutionDecision {
 
 export interface DecisionEngineStatusResponse {
   config: Record<string, unknown>;
+  distilled_model?: {
+    available: boolean;
+    path: string;
+    is_custom?: boolean;
+    size_bytes: number;
+    error?: string | null;
+    meta?: Record<string, unknown>;
+  };
   laya: {
     installed: boolean;
+    runtime_installed?: boolean;
     enabled: boolean;
     status: string;
     recommended_version: string;
@@ -101,6 +112,66 @@ export interface DecisionEngineStatusResponse {
     last_error?: string | null;
   };
   stats: Record<string, unknown>;
+}
+
+export interface LayaModelCatalogItem {
+  id: string;
+  name: string;
+  repo_id?: string;
+  hf_url?: string;
+  size_mb?: number;
+  license?: string;
+  recommended?: boolean;
+  summary?: string;
+  installed: boolean;
+  installed_path?: string | null;
+  size_bytes: number;
+  is_active: boolean;
+  source?: string;
+}
+
+export interface LayaDistilledModelItem {
+  id: string;
+  name: string;
+  path: string;
+  size_bytes: number;
+  is_active: boolean;
+}
+
+export interface LayaModelsListResponse {
+  models_dir: string;
+  runtime_installed: boolean;
+  recommended_version: string;
+  license: string;
+  active_checkpoint?: string | null;
+  catalog: LayaModelCatalogItem[];
+  custom_checkpoints: LayaModelCatalogItem[];
+  distilled_active?: DecisionEngineStatusResponse['distilled_model'];
+  distilled_models: LayaDistilledModelItem[];
+}
+
+export interface LayaDownloadJob {
+  job_id: string;
+  model_id: string;
+  repo_id: string;
+  label: string;
+  status: 'starting' | 'downloading' | 'completed' | 'cancelled' | 'error' | string;
+  phase: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  done: boolean;
+  cancelled: boolean;
+  error?: string | null;
+  checkpoint_path?: string | null;
+}
+
+export interface LayaImportResult {
+  kind: 'checkpoint' | 'distilled' | string;
+  name: string;
+  path: string;
+  size_bytes: number;
+  runtime_installed?: boolean;
 }
 
 export interface SwarmAgent {
@@ -129,6 +200,7 @@ export interface SwarmAgent {
   typed_decision?: TypedExecutionDecision | null;
   worker_models?: Array<{ model: string; provider: ModelProvider }>;
   execution_plan?: SwarmPlanStep[];
+  media_actions?: MediaActionEvent[];
   semantic_plan?: {
     tab_mode?: string;
     program_kind?: string;
@@ -211,6 +283,9 @@ export interface CreateAgentPayload {
     min_confidence?: number;
     cache_enabled?: boolean;
   };
+  search_config?: Partial<SearchSettings>;
+  attachments?: SwarmAttachment[];
+  document_template?: string;
 }
 
 export interface SwarmWorkerAssignment {
@@ -454,6 +529,85 @@ export async function getDecisionEngineStatus(
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail ?? `Decision status failed: ${res.status}`);
   return data as DecisionEngineStatusResponse;
+}
+
+export async function listLayaModels(checkpointPath?: string | null): Promise<LayaModelsListResponse> {
+  const qs = checkpointPath ? `?checkpoint_path=${encodeURIComponent(checkpointPath)}` : '';
+  const res = await prismFetch(`${BASE}/decision-engine/models${qs}`, { cache: 'no-store' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Failed to list LAYA models: ${res.status}`);
+  return data as LayaModelsListResponse;
+}
+
+export async function startLayaDownload(modelId: string, hfToken?: string): Promise<LayaDownloadJob> {
+  const res = await prismFetch(`${BASE}/decision-engine/download`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model_id: modelId, hf_token: hfToken || undefined }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Failed to start download: ${res.status}`);
+  return data as LayaDownloadJob;
+}
+
+export async function getLayaDownloadJob(jobId: string): Promise<LayaDownloadJob> {
+  const res = await prismFetch(`${BASE}/decision-engine/download/${encodeURIComponent(jobId)}`, {
+    cache: 'no-store',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Download job status failed: ${res.status}`);
+  return data as LayaDownloadJob;
+}
+
+export async function cancelLayaDownloadJob(jobId: string): Promise<LayaDownloadJob> {
+  const res = await prismFetch(`${BASE}/decision-engine/download/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Failed to cancel download: ${res.status}`);
+  return data as LayaDownloadJob;
+}
+
+export async function importLayaWeightsFromPath(path: string, name?: string): Promise<LayaImportResult> {
+  const res = await prismFetch(`${BASE}/decision-engine/import`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, name: name || undefined }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Import failed: ${res.status}`);
+  return data as LayaImportResult;
+}
+
+export async function uploadLayaWeightsFile(file: File, name?: string): Promise<LayaImportResult> {
+  const buf = await file.arrayBuffer();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+    'X-Filename': file.name,
+  };
+  if (name) headers['X-Model-Name'] = name;
+  const res = await prismFetch(`${BASE}/decision-engine/import-upload`, {
+    method: 'POST',
+    headers,
+    body: buf,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Upload import failed: ${res.status}`);
+  return data as LayaImportResult;
+}
+
+export async function resetDistilledWeights(): Promise<void> {
+  const res = await prismFetch(`${BASE}/decision-engine/distilled/reset`, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Reset failed: ${res.status}`);
+}
+
+export async function deleteLayaModel(modelId: string): Promise<void> {
+  const res = await prismFetch(`${BASE}/decision-engine/models/${encodeURIComponent(modelId)}`, {
+    method: 'DELETE',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Delete failed: ${res.status}`);
 }
 
 export async function getAgent(id: string): Promise<SwarmAgent> {
@@ -1419,6 +1573,9 @@ export interface OrpoDashboardData {
     };
     runs_traced: number;
     evaluations_recorded: number;
+    good_feedback_count?: number;
+    bad_feedback_count?: number;
+    positive_exemplars_count?: number;
   };
   capabilities: {
     torch_installed: boolean;
@@ -1454,16 +1611,74 @@ export async function getOrpoDashboard(runLimit = 15, candidateLimit = 10): Prom
     candidate_limit: String(candidateLimit),
   });
   const res = await prismFetch(`${BASE}/orpo/dashboard?${params.toString()}`, { cache: 'no-store' });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail ?? data.error ?? `ORPO dashboard failed: ${res.status}`);
-  return data as OrpoDashboardData;
+  const raw = (await res.json().catch(() => ({}))) as Partial<OrpoDashboardData> & { detail?: string; error?: string };
+  if (!res.ok) throw new Error(raw.detail ?? raw.error ?? `ORPO dashboard failed: ${res.status}`);
+  const lc = (raw.lifecycle ?? {}) as Partial<OrpoDashboardData['lifecycle']>;
+  const sp = (lc.splits ?? {}) as Partial<OrpoDashboardData['lifecycle']['splits']>;
+  const caps = (raw.capabilities ?? {}) as Partial<OrpoDashboardData['capabilities']>;
+  return {
+    generated_at: raw.generated_at ?? new Date().toISOString(),
+    lifecycle: {
+      lifecycle_state: (lc.lifecycle_state ?? 'insufficient_data') as OrpoLifecycleState,
+      state_updated_at: lc.state_updated_at ?? null,
+      last_error: lc.last_error ?? null,
+      active_candidate_id: lc.active_candidate_id ?? null,
+      splits: {
+        train: Number(sp.train ?? 0),
+        validation: Number(sp.validation ?? 0),
+        holdout: Number(sp.holdout ?? 0),
+        invalid_excluded: Number(sp.invalid_excluded ?? 0),
+        validated_total: Number(sp.validated_total ?? 0),
+      },
+      runs_traced: Number(lc.runs_traced ?? 0),
+      evaluations_recorded: Number(lc.evaluations_recorded ?? 0),
+      good_feedback_count: Number(lc.good_feedback_count ?? 0),
+      bad_feedback_count: Number(lc.bad_feedback_count ?? 0),
+      positive_exemplars_count: Number(lc.positive_exemplars_count ?? 0),
+    },
+    capabilities: {
+      torch_installed: Boolean(caps.torch_installed),
+      cuda_available: Boolean(caps.cuda_available),
+      trl_available: Boolean(caps.trl_available),
+      live_lora_inference: Boolean(caps.live_lora_inference),
+      live_training_ready: Boolean(caps.live_training_ready),
+      existing_adapter_artifact_present: Boolean(caps.existing_adapter_artifact_present),
+      existing_adapter_base_model: caps.existing_adapter_base_model ?? null,
+      runtime_scorer_mode: caps.runtime_scorer_mode ?? 'hybrid_local',
+      limitation_note: caps.limitation_note ?? 'Running lightweight quality checks and mistake avoidance on CPU.',
+    },
+    status: raw.status ?? {
+      active_mode: 'hybrid_local',
+      stats: {
+        mistakes: 0,
+        total_mistake_hits: 0,
+        preference_pairs: 0,
+        scored_outputs: 0,
+        avg_reward: null,
+      },
+    },
+    runs: Array.isArray(raw.runs) ? raw.runs : [],
+    mistakes: Array.isArray(raw.mistakes) ? raw.mistakes : [],
+    preferences: Array.isArray(raw.preferences) ? raw.preferences : [],
+    candidates: Array.isArray(raw.candidates) ? raw.candidates : [],
+    training_jobs: Array.isArray(raw.training_jobs) ? raw.training_jobs : [],
+  };
 }
 
 export async function getAgentRunTrace(runId: string): Promise<OrpoRunTraceDetail> {
   const res = await prismFetch(`${BASE}/agents/${encodeURIComponent(runId)}/trace`, { cache: 'no-store' });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail ?? data.error ?? `Trace fetch failed: ${res.status}`);
-  return data as OrpoRunTraceDetail;
+  const raw = (await res.json().catch(() => ({}))) as Partial<OrpoRunTraceDetail> & { detail?: string; error?: string };
+  if (!res.ok) throw new Error(raw.detail ?? raw.error ?? `Trace fetch failed: ${res.status}`);
+  const evals = Array.isArray(raw.evaluations) ? raw.evaluations : [];
+  return {
+    run_id: raw.run_id ?? runId,
+    summary: raw.summary ?? null,
+    steps: Array.isArray(raw.steps) ? raw.steps : [],
+    step_count: Number(raw.step_count ?? (Array.isArray(raw.steps) ? raw.steps.length : 0)),
+    evaluations: evals,
+    latest_evaluation: raw.latest_evaluation ?? (evals[0] ?? null),
+    telemetry_explicit_nulls: Boolean(raw.telemetry_explicit_nulls),
+  };
 }
 
 export async function runOrpoEvaluation(runId: string): Promise<OrpoEvaluationRecord> {
@@ -1547,4 +1762,323 @@ export async function validateOrpoTrainingDryRun(minTrainRows = 2): Promise<{
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail ?? data.error ?? `Dry-run validation failed: ${res.status}`);
   return data;
+}
+
+// ── Document Intelligence & Generation Workspace API ─────────────────────────
+
+export type DocumentStageStatus =
+  | 'waiting'
+  | 'running'
+  | 'completed'
+  | 'needs_attention'
+  | 'failed'
+  | 'skipped';
+
+export interface DocumentGenerationStage {
+  task_id: string;
+  generation_type: 'pdf' | 'excel';
+  stage_id: string;
+  stage_name: string;
+  description: string;
+  status: DocumentStageStatus;
+  started_at?: string | null;
+  completed_at?: string | null;
+  duration_ms?: number | null;
+  diagnostics?: string | null;
+  error_details?: string | null;
+}
+
+export interface DocumentResearchSource {
+  source_id: string;
+  title: string;
+  url: string;
+  domain: string;
+  source_type: string;
+  author?: string | null;
+  organization?: string | null;
+  publication_date?: string | null;
+  access_date: string;
+  extraction_status: 'extracted' | 'blocked_captcha' | 'inaccessible' | 'timeout' | 'empty' | 'snippet_only' | string;
+  verification_status: 'verified' | 'corroborated' | 'conflicting' | 'unverified' | 'unavailable' | string;
+  supporting_claims: number;
+  error_reason?: string | null;
+  relevant_passages?: string[];
+  from_cache?: boolean;
+}
+
+export interface DocumentEvidenceClaim {
+  claim_id: string;
+  statement: string;
+  topic: string;
+  source_id: string;
+  source_url: string;
+  source_title: string;
+  supporting_passage: string;
+  publication_date?: string | null;
+  extraction_status: string;
+  verification_status: string;
+  evidence_quality: string;
+  corroborating_source_ids?: string[];
+  conflict_note?: string | null;
+}
+
+export interface DocumentPreviewPage {
+  page: number;
+  width: number;
+  height: number;
+  file_name: string;
+}
+
+export interface ExcelCellPreview {
+  col: string;
+  row: number;
+  address: string;
+  raw: string;
+  display: string;
+  is_formula: boolean;
+  error?: string | null;
+  number_format: string;
+  bold: boolean;
+  is_header: boolean;
+}
+
+export interface ExcelSheetPreview {
+  name: string;
+  row_count: number;
+  col_count: number;
+  col_widths: number[];
+  rows: ExcelCellPreview[][];
+  charts: Array<{ title: string; type: string }>;
+}
+
+export interface DocumentValidationCheck {
+  name: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface DocumentArtifact {
+  doc_id: string;
+  format: 'pdf' | 'excel';
+  title: string;
+  template: string;
+  file_name: string;
+  file_path: string;
+  file_size: number;
+  created_at: string;
+  page_count: number;
+  auto_repaired?: boolean;
+  formula_count?: number;
+  error_count?: number;
+  warnings: string[];
+  checks: DocumentValidationCheck[];
+  preview_pages: DocumentPreviewPage[];
+  workbook_preview?: {
+    title: string;
+    subtitle: string;
+    sheets: ExcelSheetPreview[];
+  } | null;
+}
+
+export interface AgentDocumentState {
+  run_id: string;
+  enabled: boolean;
+  active: boolean;
+  generation_type: 'pdf' | 'excel' | null;
+  state_seq: number;
+  stages: DocumentGenerationStage[];
+  research: {
+    required: boolean;
+    sources: DocumentResearchSource[];
+    claims: DocumentEvidenceClaim[];
+    conflicts: Array<{ claim_ids: string[]; source_ids: string[]; summary: string }>;
+    limitations: string[];
+    stats?: Record<string, number>;
+  };
+  artifacts: DocumentArtifact[];
+  active_document_id: string | null;
+  updated_at: string;
+}
+
+export async function getAgentDocumentState(agentId: string): Promise<AgentDocumentState> {
+  const res = await prismFetch(`${BASE}/agents/${encodeURIComponent(agentId)}/documents`, {
+    cache: 'no-store',
+  });
+  if (!res.ok) throw new Error(`Failed to fetch document state: ${res.status}`);
+  return (await res.json()) as AgentDocumentState;
+}
+
+export function streamAgentDocumentState(
+  agentId: string,
+  onState: (state: AgentDocumentState) => void,
+): () => void {
+  let closed = false;
+  let es: EventSource | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let streamAbort: AbortController | null = null;
+
+  const stopAll = () => {
+    if (es) {
+      es.close();
+      es = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (streamAbort) {
+      streamAbort.abort();
+      streamAbort = null;
+    }
+  };
+
+  const startPollingFallback = () => {
+    if (closed || pollTimer) return;
+    pollTimer = setInterval(async () => {
+      if (closed) return;
+      try {
+        const st = await getAgentDocumentState(agentId);
+        onState(st);
+        if (!st.active && (st.artifacts?.length ?? 0) > 0) {
+          stopAll();
+        }
+      } catch {
+        // retry on next tick
+      }
+    }, 1000);
+  };
+
+  if (isTauri()) {
+    const controller = new AbortController();
+    streamAbort = controller;
+    void (async () => {
+      try {
+        const response = await prismFetch(
+          `${BASE}/agents/${encodeURIComponent(agentId)}/documents/stream`,
+          {
+            headers: { Accept: 'text/event-stream' },
+            cache: 'no-store',
+            signal: controller.signal,
+          },
+        );
+        if (!response.ok || !response.body) throw new Error(`Document stream failed: ${response.status}`);
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!closed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split(/\r?\n\r?\n/);
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const data = frame
+              .split(/\r?\n/)
+              .filter((line) => line.startsWith('data:'))
+              .map((line) => line.slice(5).trimStart())
+              .join('\n');
+            if (!data) continue;
+            try {
+              const payload = JSON.parse(data) as { state?: AgentDocumentState; done?: boolean };
+              if (payload.state) onState(payload.state);
+              if (payload.done) {
+                stopAll();
+                return;
+              }
+            } catch {
+              // ignore malformed SSE chunk
+            }
+          }
+        }
+        if (!closed) startPollingFallback();
+      } catch {
+        if (!closed && !controller.signal.aborted) startPollingFallback();
+      }
+    })();
+  } else {
+    es = new EventSource(`${BASE}/agents/${encodeURIComponent(agentId)}/documents/stream`);
+    es.onmessage = (evt) => {
+      try {
+        const payload = JSON.parse(evt.data) as { state?: AgentDocumentState; done?: boolean };
+        if (payload.state) onState(payload.state);
+        if (payload.done) stopAll();
+      } catch {
+        // ignore malformed frame
+      }
+    };
+    es.onerror = () => {
+      es?.close();
+      es = null;
+      startPollingFallback();
+    };
+  }
+
+  getAgentDocumentState(agentId)
+    .then((st) => {
+      if (!closed) onState(st);
+    })
+    .catch(() => undefined);
+
+  return () => {
+    closed = true;
+    stopAll();
+  };
+}
+
+export async function fetchDocumentPageBlobUrl(
+  agentId: string,
+  docId: string,
+  pageNum: number,
+): Promise<string> {
+  const res = await prismFetch(
+    `${BASE}/agents/${encodeURIComponent(agentId)}/documents/${encodeURIComponent(docId)}/pages/${pageNum}`,
+    { cache: 'no-store' },
+  );
+  if (!res.ok) throw new Error(`Unable to render page ${pageNum}`);
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
+}
+
+export async function downloadAgentDocument(
+  agentId: string,
+  docId: string,
+  fileName: string,
+): Promise<void> {
+  const res = await prismFetch(
+    `${BASE}/agents/${encodeURIComponent(agentId)}/documents/${encodeURIComponent(docId)}/download`,
+    { cache: 'no-store' },
+  );
+  if (!res.ok) throw new Error(`Download failed (${res.status})`);
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+export async function regenerateAgentDocument(
+  agentId: string,
+  docId: string,
+  template?: string,
+): Promise<{ ok: boolean; artifact: DocumentArtifact; state: AgentDocumentState }> {
+  const res = await prismFetch(
+    `${BASE}/agents/${encodeURIComponent(agentId)}/documents/${encodeURIComponent(docId)}/regenerate`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(template ? { template } : {}),
+    },
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Regenerate failed (${res.status})`);
+  return data;
+}
+
+export async function revealDocumentLocation(filePath: string): Promise<void> {
+  if (!isTauri() || !filePath) return;
+  await invoke('reveal_in_file_manager', { path: filePath });
 }

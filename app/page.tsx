@@ -19,7 +19,7 @@ import { UpdateManagerUI } from '@/components/UpdateManagerUI';
 import { usePanelManager } from '@/components/use-panel-manager';
 import { getAppSettings, type AppSettings } from '@/lib/desktop-settings';
 import { showPrismAssistant } from '@/lib/prism-assistant';
-import { stopWakeWordListener, type WakeWordStatus } from '@/lib/voice-client';
+import { getWakeWordStatus, stopWakeWordListener, type WakeWordStatus } from '@/lib/voice-client';
 
 const OnboardingWizard = dynamic(
   () => import('@/components/OnboardingWizard').then((module) => module.OnboardingWizard),
@@ -44,6 +44,11 @@ const PrismFloatingAssistant = dynamic(
   { ssr: false },
 );
 
+const MediaPlayerDock = dynamic(
+  () => import('@/components/MediaPlayerDock').then((module) => module.MediaPlayerDock),
+  { ssr: false },
+);
+
 export default function Home() {
   const posthog = usePostHog();
   const [showSettings, setShowSettings] = useState(false);
@@ -63,12 +68,46 @@ export default function Home() {
         if (!settings.onboarding.completed) {
           setShowOnboarding(true);
         }
+        if (settings.voice?.enabled && settings.voice?.wake_word_enabled) {
+          void getWakeWordStatus()
+            .then((st) => {
+              if (mounted) setWakeStatus(st);
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {});
     return () => {
       mounted = false;
     };
   }, []);
+
+  // Web-mode SSE wake-word listener (desktop Tauri handles this via native tray/event bridge)
+  useEffect(() => {
+    if (
+      isTauri() ||
+      !onboardingSettings?.voice?.enabled ||
+      !onboardingSettings?.voice?.wake_word_enabled
+    ) {
+      return;
+    }
+    const es = new EventSource('/api/agent-swarm/voice/wake/events');
+    es.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data) as { event?: string; status?: WakeWordStatus };
+        if (ev.event === 'wake_detected') {
+          void showPrismAssistant('wake');
+        } else if (ev.event === 'status' && ev.status) {
+          setWakeStatus(ev.status);
+        }
+      } catch {
+        // ignore keepalive / malformed chunk
+      }
+    };
+    return () => {
+      es.close();
+    };
+  }, [onboardingSettings?.voice?.enabled, onboardingSettings?.voice?.wake_word_enabled]);
 
   // Handle Google OAuth result (redirected back from /api/auth/google/callback)
   useEffect(() => {
@@ -83,7 +122,6 @@ export default function Home() {
       }
     }
     if (error || uid) window.history.replaceState({}, '', window.location.pathname);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Open Agent Swarm panel, Settings modal, or Prism assistant from custom/Tauri events
@@ -263,6 +301,7 @@ Timezone: ${Intl.DateTimeFormat().resolvedOptions().timeZone}
         )}
       </AnimatePresence>
       <UpdateManagerUI />
+      <MediaPlayerDock />
       <PanelManager activePanel={activePanel} onClose={closePanel} />
     </>
   );

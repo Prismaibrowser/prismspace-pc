@@ -9,9 +9,11 @@ try {
 }
 
 const nextConfig = {
-  ...(isDesktopExport
-    ? { output: 'export', images: { unoptimized: true } }
-    : {}),
+  images: {
+    qualities: [70, 75],
+    ...(isDesktopExport ? { unoptimized: true } : {}),
+  },
+  ...(isDesktopExport ? { output: 'export' } : {}),
   ...(!isDesktopExport && {
     async headers() {
       return [
