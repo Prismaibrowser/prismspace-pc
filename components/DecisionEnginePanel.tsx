@@ -5,7 +5,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { RefreshCw, ShieldCheck, Sliders, Zap } from 'lucide-react';
+import { Check, Copy, ExternalLink, RefreshCw, ShieldCheck, Sliders, Zap } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { AppleSwitch } from '@/components/unlumen-ui/apple-switch';
 import {
@@ -15,11 +15,19 @@ import {
   type TypedExecutionDecision,
 } from '@/lib/agent-swarm-client';
 import {
+  openExternalUrl,
   updateAppSettings,
   type AppSettings,
   type DecisionEngineSettings,
 } from '@/lib/desktop-settings';
 import { cn } from '@/lib/utils';
+
+const PRISMSPACE_REPO_URL = 'https://github.com/Prismaibrowser/prismspace-pc';
+const LAYA_SETUP_DOC_URL =
+  'https://github.com/Prismaibrowser/prismspace-pc/blob/main/docs/typed-decision-engine.md#optional-laya-installation--local-checkpoints';
+const LAYA_DOCS_URL = 'https://nandhakishorm.github.io/laya/';
+const LAYA_GITHUB_URL = 'https://github.com/NandhaKishorM/laya';
+const LAYA_SETUP_COMMAND = 'python scripts/setup-typed-decision.py';
 
 const PATH_LABELS: Record<string, string> = {
   deterministic: 'Deterministic',
@@ -134,6 +142,18 @@ export function DecisionEngineSettingsPanel({
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [ckptInput, setCkptInput] = useState(cfg.laya_checkpoint_path || '');
   const [saving, setSaving] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+
+  const handleCopySetupCommand = async () => {
+    try {
+      await navigator.clipboard.writeText(LAYA_SETUP_COMMAND);
+      setCopiedCmd(true);
+      toast.success('Setup command copied');
+      window.setTimeout(() => setCopiedCmd(false), 1800);
+    } catch {
+      toast.error('Could not copy command');
+    }
+  };
 
   const refreshStatus = useCallback(async (overrideCfg?: DecisionEngineSettings) => {
     setLoadingStatus(true);
@@ -181,11 +201,14 @@ export function DecisionEngineSettingsPanel({
             <span className="text-[13px] font-semibold text-white">Typed Decision Engine &amp; Optional LAYA</span>
           </div>
           <p className="mt-0.5 text-[11.5px] text-slate-400">
-            Routes tasks and worker counts before calling an LLM.
+            Routes tasks and worker counts before calling an LLM using the built-in lightweight engine.
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <span className="font-mono text-[11px] text-slate-400">
+          <span className="rounded-md border border-[#00df81]/25 bg-[#00df81]/10 px-2 py-0.5 font-mono text-[10.5px] text-[#00df81]">
+            Built-in: {cfg.enabled ? 'Active' : 'Off'}
+          </span>
+          <span className={cn('rounded-md border px-2 py-0.5 font-mono text-[10.5px]', layaMeta.tone)}>
             LAYA: {layaMeta.label}
           </span>
           <button
@@ -198,6 +221,12 @@ export function DecisionEngineSettingsPanel({
             Refresh
           </button>
         </div>
+      </div>
+
+      <div className="rounded-xl border border-[#00df81]/15 bg-[#00df81]/[0.04] px-4 py-2.5 text-[11.5px] text-slate-300">
+        <span className="font-medium text-white">No setup needed for desktop apps:</span>{' '}
+        PrismSpace ships with a built-in deterministic router and distilled pure-NumPy model (~123 KB, ~2.5 ms on CPU).
+        Real LAYA below is optional and only for advanced users running the backend from source.
       </div>
 
       <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-white/[0.015]">
@@ -235,9 +264,16 @@ export function DecisionEngineSettingsPanel({
 
         <div className="flex items-center justify-between gap-4 px-4 py-3.5">
           <div>
-            <div className="text-[13px] font-medium text-slate-100">Enable optional local LAYA backend</div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13px] font-medium text-slate-100">Enable optional local LAYA backend</span>
+              <span className="rounded border border-white/[0.12] bg-white/[0.05] px-1.5 py-0.5 font-mono text-[9.5px] uppercase tracking-wide text-slate-300">
+                Advanced · Source only
+              </span>
+            </div>
             <div className="mt-0.5 text-xs text-slate-400">
-              Optional local <code className="font-mono text-slate-300">laya==0.6.0</code> checkpoint runtime.
+              Optional <code className="font-mono text-slate-300">laya==0.6.0</code> runtime (not included in{' '}
+              <code className="font-mono text-slate-300">.exe</code> / <code className="font-mono text-slate-300">.deb</code> /{' '}
+              <code className="font-mono text-slate-300">.rpm</code> installers).
             </div>
           </div>
           <AppleSwitch
@@ -268,7 +304,7 @@ export function DecisionEngineSettingsPanel({
             type="text"
             value={ckptInput}
             onChange={(e) => setCkptInput(e.target.value)}
-            placeholder="/path/to/local/laya-typed-decisions"
+            placeholder=".typed-decision-checkpoints/typed-decisions"
             className="h-9 w-full rounded-lg border border-white/[0.1] bg-[#070a0f] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-[#00df81] focus:outline-none"
           />
           {status?.laya?.checkpoint_note && cfg.laya_enabled && (
@@ -277,6 +313,70 @@ export function DecisionEngineSettingsPanel({
           {status?.laya?.last_error && (
             <p className="text-[11px] text-rose-300">{status.laya.last_error}</p>
           )}
+
+          <div className="rounded-lg border border-white/[0.07] bg-[#070a0f]/70 p-3 text-[11px] text-slate-400">
+            <p className="leading-relaxed">
+              <span className="font-medium text-slate-200">Source setup only:</span> Packaged desktop installers exclude
+              PyTorch and <code className="font-mono text-slate-200">laya</code> to stay lightweight. To try real LAYA,
+              run this from your cloned PrismSpace repository root (
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(PRISMSPACE_REPO_URL)}
+                className="inline-flex items-center gap-0.5 font-mono text-[#00df81] hover:underline cursor-pointer"
+              >
+                prismspace-pc
+                <ExternalLink className="size-2.5" />
+              </button>
+              ) to create{' '}
+              <code className="font-mono text-slate-200">.typed-decision-venv</code> and download the ~846 MB checkpoint:
+            </p>
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-md border border-white/[0.08] bg-black/40 px-2.5 py-1.5">
+              <code className="truncate font-mono text-[11px] text-emerald-300">{LAYA_SETUP_COMMAND}</code>
+              <button
+                type="button"
+                onClick={() => void handleCopySetupCommand()}
+                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-slate-300 hover:bg-white/[0.08] hover:text-white cursor-pointer"
+                aria-label="Copy LAYA setup command"
+              >
+                {copiedCmd ? <Check className="size-3 text-[#00df81]" /> : <Copy className="size-3" />}
+                {copiedCmd ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+            <p className="mt-2 leading-relaxed">
+              Then start the backend with that venv (Linux:{' '}
+              <code className="font-mono text-slate-300">.typed-decision-venv/bin/python backend/muliti-agent.py</code> ·
+              Windows:{' '}
+              <code className="font-mono text-slate-300">.typed-decision-venv\Scripts\python.exe backend\muliti-agent.py</code>)
+              and raise <span className="text-slate-200">Timeout (ms)</span> to at least{' '}
+              <code className="font-mono text-slate-300">10000</code> for CPU inference.
+            </p>
+            <div className="mt-2.5 flex flex-wrap items-center gap-x-4 gap-y-1">
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(LAYA_SETUP_DOC_URL)}
+                className="inline-flex items-center gap-1 text-[#00df81] hover:underline cursor-pointer"
+              >
+                PrismSpace setup docs
+                <ExternalLink className="size-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(LAYA_DOCS_URL)}
+                className="inline-flex items-center gap-1 text-slate-300 hover:text-white hover:underline cursor-pointer"
+              >
+                Official LAYA docs
+                <ExternalLink className="size-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void openExternalUrl(LAYA_GITHUB_URL)}
+                className="inline-flex items-center gap-1 text-slate-300 hover:text-white hover:underline cursor-pointer"
+              >
+                LAYA GitHub
+                <ExternalLink className="size-3" />
+              </button>
+            </div>
+          </div>
         </div>
 
         <div className="grid grid-cols-2 gap-3 px-4 py-3.5 sm:grid-cols-4">
