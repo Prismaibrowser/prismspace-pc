@@ -15,7 +15,7 @@ use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotK
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Size};
 use tray_icon::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     Icon as TrayNativeIcon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder,
     TrayIconEvent,
 };
@@ -170,18 +170,37 @@ pub fn toggle_prism_assistant(app: &AppHandle, trigger: &str) {
     show_prism_assistant(app, trigger);
 }
 
+fn show_and_focus_main_window(app: &AppHandle) {
+    let win = if let Some(existing) = app.get_webview_window("main") {
+        existing
+    } else if let Some(cfg) = app.config().app.windows.iter().find(|w| w.label == "main") {
+        match tauri::WebviewWindowBuilder::from_config(app, cfg).and_then(|b| b.build()) {
+            Ok(rebuilt) => rebuilt,
+            Err(_) => return,
+        }
+    } else {
+        return;
+    };
+    let _ = win.set_skip_taskbar(false);
+    let _ = win.unminimize();
+    let _ = win.show();
+    // Bounce always-on-top briefly so Windows 11 brings an idle/tray window cleanly to foreground
+    let _ = win.set_always_on_top(true);
+    let _ = win.set_focus();
+    let _ = win.set_always_on_top(false);
+}
+
 pub fn open_main_window(app: &AppHandle) {
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        show_and_focus_main_window(&handle);
+    });
 }
 
 pub fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
     match menu_id {
         "ask-prism" => show_prism_assistant(app, "tray"),
-        "open-main" => open_main_window(app),
+        "open-main" => show_and_focus_main_window(app),
         "toggle-wake" => {
             let store = app.state::<SettingsStore>();
             let updated = store.update(|s| {
@@ -213,22 +232,29 @@ pub fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
 }
 
 pub fn open_main_to_agent(app: &AppHandle, payload: serde_json::Value) {
-    hide_prism_assistant(app);
-    open_main_window(app);
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.emit("prism:navigate-agent", payload);
-    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        hide_prism_assistant(&handle);
+        show_and_focus_main_window(&handle);
+        if let Some(win) = handle.get_webview_window("main") {
+            let _ = win.emit("prism:navigate-agent", payload);
+        }
+    });
 }
 
 pub fn open_main_to_settings(app: &AppHandle, section: &str) {
-    hide_prism_assistant(app);
-    open_main_window(app);
-    if let Some(win) = app.get_webview_window("main") {
-        let _ = win.emit(
-            "prism:open-settings-native",
-            serde_json::json!({ "section": section }),
-        );
-    }
+    let handle = app.clone();
+    let sec = section.to_string();
+    let _ = app.run_on_main_thread(move || {
+        hide_prism_assistant(&handle);
+        show_and_focus_main_window(&handle);
+        if let Some(win) = handle.get_webview_window("main") {
+            let _ = win.emit(
+                "prism:open-settings-native",
+                serde_json::json!({ "section": sec }),
+            );
+        }
+    });
 }
 
 pub fn resize_prism_assistant(app: &AppHandle, width: f64, height: f64) {
@@ -323,6 +349,25 @@ pub fn setup_tray(app: &AppHandle, initial_settings: &AppSettings) {
             MAIN_TOGGLE_WAKE_ITEM.with(|cell| *cell.borrow_mut() = Some(toggle_wake_item));
             update_tray_indicator(app, initial_settings, None);
 
+            let menu_app = app.clone();
+            let menu_rx = MenuEvent::receiver().clone();
+            thread::spawn(move || {
+                while let Ok(event) = menu_rx.recv() {
+                    if menu_app
+                        .state::<PrismAssistantState>()
+                        .quitting
+                        .load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    let id = event.id().as_ref().to_string();
+                    let handle = menu_app.clone();
+                    let _ = menu_app.run_on_main_thread(move || {
+                        handle_tray_menu_event(&handle, &id);
+                    });
+                }
+            });
+
             let tray_app = app.clone();
             let tray_rx = TrayIconEvent::receiver().clone();
             thread::spawn(move || {
@@ -334,21 +379,35 @@ pub fn setup_tray(app: &AppHandle, initial_settings: &AppSettings) {
                     {
                         break;
                     }
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let handle = tray_app.clone();
-                        let _ = tray_app.run_on_main_thread(move || {
-                            let store = handle.state::<SettingsStore>();
-                            if store.get().voice.enabled {
-                                toggle_prism_assistant(&handle, "tray");
-                            } else {
-                                open_main_window(&handle);
-                            }
-                        });
+                    match event {
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                        | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            let handle = tray_app.clone();
+                            let _ = tray_app.run_on_main_thread(move || {
+                                let main_hidden_or_min = handle
+                                    .get_webview_window("main")
+                                    .map(|w| !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false))
+                                    .unwrap_or(true);
+                                if main_hidden_or_min {
+                                    show_and_focus_main_window(&handle);
+                                } else {
+                                    let store = handle.state::<SettingsStore>();
+                                    if store.get().voice.enabled {
+                                        toggle_prism_assistant(&handle, "tray");
+                                    } else {
+                                        show_and_focus_main_window(&handle);
+                                    }
+                                }
+                            });
+                        }
+                        _ => {}
                     }
                 }
             });
@@ -675,6 +734,12 @@ pub fn shutdown_prism_assistant(app: &AppHandle) {
     }
 
     let _ = app.run_on_main_thread(|| {
+        MAIN_TRAY_ICON.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        MAIN_TOGGLE_WAKE_ITEM.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
         MAIN_HOTKEY_MANAGER.with(|mgr_cell| {
             if let Some(mgr) = mgr_cell.borrow().as_ref() {
                 REGISTERED_HOTKEY.with(|reg_cell| {

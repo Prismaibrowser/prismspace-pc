@@ -19,6 +19,7 @@ import mimetypes
 import os
 import pathlib
 import platform
+import re
 import shutil
 import subprocess
 import threading
@@ -94,7 +95,80 @@ DRM_OR_SYSTEM_BROWSER_HOSTS: frozenset[str] = frozenset({
     "www.jiocinema.com",
     "vimeo.com",
     "player.vimeo.com",
+    "dailymotion.com",
+    "www.dailymotion.com",
+    "bilibili.com",
+    "www.bilibili.com",
 })
+
+_MEDIA_PLAYBACK_OBJECTIVE_RE = re.compile(
+    r"(?:"
+    r"\b(?:play|open|find|search(?:\s+and\s+(?:open|play|watch))?|watch|stream|show|put\s+on)\s+"
+    r"(?:[\w'&.,-]+\s+){0,5}"
+    r"(?:video|videos|song|songs|music|track|tracks|audio|playlist|youtube|clip|movie|podcast|mp3|mp4|wav|webm|flac)\b|"
+    r"\blisten\s+to\b|"
+    r"\bon\s+(?:youtube|spotify|netflix|soundcloud|twitch|vimeo|dailymotion)\b|"
+    r"\b(?:pause|resume)\s+(?:music|song|video|playback|media)\b|"
+    r"\b(?:next|previous)\s+(?:song|track)\b|"
+    r"\b(?:mute|unmute)\b|"
+    r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|vimeo\.com|open\.spotify\.com|archive\.org)/"
+    r")",
+    re.IGNORECASE,
+)
+
+_MEDIA_CODING_EXCLUDE_RE = re.compile(
+    r"\b(?:build|implement|code|program|develop|create|write)\s+(?:a|an|the)?\s*"
+    r"(?:video|audio|music|media)\s+(?:player|app|website|component|editor|streamer|api)\b",
+    re.IGNORECASE,
+)
+
+
+def is_media_request_objective(objective: str) -> bool:
+    """Return True when the user wants to search/open/play/control video or audio."""
+    text = (objective or "").strip()
+    if not text or _MEDIA_CODING_EXCLUDE_RE.search(text):
+        return False
+    return bool(_MEDIA_PLAYBACK_OBJECTIVE_RE.search(text))
+
+
+_URL_EXTRACT_RE = re.compile(r"https?://[^\s)\]>\"']+", re.IGNORECASE)
+
+
+def extract_best_media_url(text: str) -> Optional[str]:
+    """
+    Pick the highest-priority real playable/watch URL from text/tool outputs,
+    prioritizing YouTube watch links and direct video/audio streams while ignoring search SERP URLs.
+    """
+    candidates: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for raw in _URL_EXTRACT_RE.findall(text or ""):
+        url = raw.rstrip(".,;:!?`'\"")
+        if url in seen:
+            continue
+        seen.add(url)
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        # Skip SERP / non-target URLs
+        if (
+            ("google." in host and path.startswith("/search"))
+            or ("bing.com" in host and path.startswith("/search"))
+            or ("duckduckgo.com" in host and ("q=" in parsed.query or path.startswith("/html")))
+            or ("youtube.com" in host and path.startswith("/results"))
+        ):
+            continue
+        if ("youtube.com" in host and ("/watch" in path or "/shorts/" in path or "/live/" in path)) or "youtu.be" in host:
+            candidates.append((100, url))
+        elif any(path.endswith(ext) for ext in (*VIDEO_EXTENSIONS, *AUDIO_EXTENSIONS, ".m3u8")):
+            candidates.append((95, url))
+        elif "archive.org" in host and ("/details/" in path or "/embed/" in path):
+            candidates.append((90, url))
+        elif host in DRM_OR_SYSTEM_BROWSER_HOSTS:
+            candidates.append((80, url))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
 
 _LOCK = threading.RLock()
 _EVENTS: deque[dict[str, Any]] = deque(maxlen=120)
@@ -257,6 +331,13 @@ def classify_media_source(
         parsed = urlparse(raw)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError(f"Invalid media URL: {raw}")
+
+        # Upgrade known HTTPS platforms so Tauri's strict https:// check never rejects http:// search links
+        if parsed.scheme == "http" and (
+            is_drm_or_system_browser_url(raw) or (parsed.hostname or "").lower() == "archive.org"
+        ):
+            raw = "https://" + raw[len("http://"):]
+            parsed = urlparse(raw)
 
         if open_externally or is_drm_or_system_browser_url(raw):
             return {

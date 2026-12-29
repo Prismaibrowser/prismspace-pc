@@ -402,6 +402,185 @@ class TypedDecisionEngineTests(unittest.TestCase):
             self.assertEqual(plan["tab_mode"], "separate_tabs")
             self.assertEqual(len(plan["assignments"]), 4)
 
+    def test_laya_weights_download_import_validation_and_delete_endpoints(self):
+        import io
+        import time
+        import zipfile
+        import numpy as np
+        import distilled_decision_model as ddm
+
+        # 1. List models endpoint returns curated catalog + distilled model info
+        list_resp = self.client.get("/api/decision-engine/models")
+        self.assertEqual(list_resp.status_code, 200)
+        models_data = list_resp.json()
+        catalog_ids = [c["id"] for c in models_data["catalog"]]
+        self.assertIn("laya-typed-decisions", catalog_ids)
+        self.assertIn("laya-multilingual", catalog_ids)
+        self.assertIn("laya", catalog_ids)
+
+        # 2. Import valid local checkpoint directory
+        src_ckpt = Path(self._tmp.name) / "external-laya-src"
+        src_ckpt.mkdir(parents=True, exist_ok=True)
+        (src_ckpt / "config.json").write_text('{"model_type": "modernbert"}', encoding="utf-8")
+        (src_ckpt / "model.safetensors").write_bytes(b"SAFETENSORS_TEST_BYTES")
+
+        imp_dir_resp = self.client.post(
+            "/api/decision-engine/import",
+            json={"path": str(src_ckpt), "name": "imported-dir-test"},
+        )
+        self.assertEqual(imp_dir_resp.status_code, 200)
+        imp_dir_json = imp_dir_resp.json()
+        self.assertEqual(imp_dir_json["kind"], "checkpoint")
+        self.assertTrue(Path(imp_dir_json["path"], "config.json").is_file())
+
+        # Verify listed in custom_checkpoints and active when passed as checkpoint_path
+        listed_after = self.client.get(
+            "/api/decision-engine/models",
+            params={"checkpoint_path": imp_dir_json["path"]},
+        ).json()
+        self.assertTrue(
+            any(c["id"] == "imported-dir-test" and c["is_active"] for c in listed_after["custom_checkpoints"])
+        )
+
+        # Delete custom checkpoint cleanly
+        del_resp = self.client.delete("/api/decision-engine/models/imported-dir-test")
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertFalse(Path(imp_dir_json["path"]).exists())
+
+        # 3. Zip import + zip-slip path traversal rejection
+        good_zip = Path(self._tmp.name) / "good-ckpt.zip"
+        with zipfile.ZipFile(good_zip, "w") as zf:
+            zf.writestr("laya-bundle/config.json", '{"arch": "modernbert"}')
+            zf.writestr("laya-bundle/model.safetensors", b"ZIP_WEIGHTS")
+        zip_resp = self.client.post(
+            "/api/decision-engine/import-upload",
+            headers={"x-filename": "good-ckpt.zip", "x-model-name": "zip-ckpt"},
+            content=good_zip.read_bytes(),
+        )
+        self.assertEqual(zip_resp.status_code, 200)
+        self.assertEqual(zip_resp.json()["kind"], "checkpoint")
+        self.assertEqual(zip_resp.json()["name"], "zip-ckpt")
+        self.client.delete("/api/decision-engine/models/zip-ckpt")
+
+        bad_zip_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_zip_buf, "w") as zf:
+            zf.writestr("../../evil.txt", "pwned")
+        bad_zip_resp = self.client.post(
+            "/api/decision-engine/import-upload",
+            headers={"x-filename": "evil.zip"},
+            content=bad_zip_buf.getvalue(),
+        )
+        self.assertEqual(bad_zip_resp.status_code, 400)
+
+        # 4. Distilled .npz weights import + reset + invalid array rejection
+        custom_npz_buf = io.BytesIO()
+        np.savez_compressed(
+            custom_npz_buf,
+            W_cat=np.zeros((ddm.TOTAL_DIM, len(ddm.TASK_CATEGORIES)), dtype=np.float32),
+            b_cat=np.zeros((len(ddm.TASK_CATEGORIES),), dtype=np.float32),
+            W_comp=np.zeros((ddm.TOTAL_DIM, 5), dtype=np.float32),
+            b_comp=np.zeros((5,), dtype=np.float32),
+            W_bin=np.zeros((ddm.TOTAL_DIM, 4), dtype=np.float32),
+            b_bin=np.zeros((4,), dtype=np.float32),
+            W_retry=np.zeros((ddm.TOTAL_DIM, len(ddm.RETRY_RECOMMENDATIONS)), dtype=np.float32),
+            b_retry=np.zeros((len(ddm.RETRY_RECOMMENDATIONS),), dtype=np.float32),
+            T_cat=np.array(1.0, dtype=np.float32),
+            meta_json=np.array('{"calibrated": true, "calibrated_threshold": 0.42}'),
+        )
+        npz_resp = self.client.post(
+            "/api/decision-engine/import-upload",
+            headers={"x-filename": "fast-custom.npz", "x-model-name": "fast-custom"},
+            content=custom_npz_buf.getvalue(),
+        )
+        self.assertEqual(npz_resp.status_code, 200)
+        self.assertEqual(npz_resp.json()["kind"], "distilled")
+        self.assertTrue(npz_resp.json()["status"]["is_custom"])
+
+        # Reset reverts cleanly to built-in weights
+        reset_resp = self.client.post("/api/decision-engine/distilled/reset")
+        self.assertEqual(reset_resp.status_code, 200)
+        self.assertFalse(reset_resp.json()["is_custom"])
+        self.client.delete("/api/decision-engine/models/fast-custom")
+
+        # Malformed .npz rejected cleanly
+        bad_npz_buf = io.BytesIO()
+        np.savez_compressed(bad_npz_buf, bogus=np.array([1, 2, 3]))
+        bad_npz_resp = self.client.post(
+            "/api/decision-engine/import-upload",
+            headers={"x-filename": "bad.npz"},
+            content=bad_npz_buf.getvalue(),
+        )
+        self.assertEqual(bad_npz_resp.status_code, 400)
+
+        # 5. Mocked Hugging Face checkpoint download end-to-end
+        class _FakeStreamResp:
+            status_code = 200
+            is_success = True
+
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def aiter_bytes(self, chunk_size=262144):
+                yield self._payload
+
+        class _FakeResp:
+            def __init__(self, status_code=200, json_data=None, headers=None):
+                self.status_code = status_code
+                self.is_success = 200 <= status_code < 300
+                self._json = json_data
+                self.headers = headers or {}
+
+            def json(self):
+                return self._json
+
+        class _FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url, **kwargs):
+                return _FakeResp(
+                    200,
+                    json_data=[
+                        {"type": "file", "path": "config.json", "size": 25},
+                        {"type": "file", "path": "model.safetensors", "size": 16},
+                    ],
+                )
+
+            def stream(self, method, url, **kwargs):
+                if url.endswith("config.json"):
+                    return _FakeStreamResp(b'{"model_type":"modernbert"}')
+                return _FakeStreamResp(b"HF_SAFETENSORS_8")
+
+        with mock.patch("typed_decision_adapter.httpx.AsyncClient", _FakeAsyncClient):
+            dl_start = self.client.post(
+                "/api/decision-engine/download",
+                json={"model_id": "laya-typed-decisions"},
+            )
+            self.assertEqual(dl_start.status_code, 200)
+            job_id = dl_start.json()["job_id"]
+            job_data = None
+            for _ in range(30):
+                job_data = self.client.get(f"/api/decision-engine/download/{job_id}").json()
+                if job_data.get("done"):
+                    break
+                time.sleep(0.05)
+            self.assertIsNotNone(job_data)
+            self.assertEqual(job_data["status"], "completed")
+            self.assertTrue(Path(job_data["checkpoint_path"], "model.safetensors").is_file())
+            self.client.delete("/api/decision-engine/models/laya-typed-decisions")
+
 
 if __name__ == "__main__":
     unittest.main()

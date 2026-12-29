@@ -16,6 +16,7 @@ fine-tuning happen in this module.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import re
 from datetime import datetime, timezone
@@ -545,19 +546,14 @@ def evaluate_policy_candidate_replay(
 def probe_training_capabilities(artifacts_dir: Path) -> dict[str, Any]:
     """Report truthful local hardware, dependency, and adapter status without loading heavy weights."""
     cuda_available = False
-    torch_installed = False
-    trl_available = False
-    try:
-        import torch  # type: ignore
-        torch_installed = True
-        cuda_available = bool(torch.cuda.is_available())
-    except Exception:
-        pass
-    try:
-        import trl  # type: ignore  # noqa: F401
-        trl_available = True
-    except Exception:
-        pass
+    torch_installed = importlib.util.find_spec("torch") is not None
+    trl_available = importlib.util.find_spec("trl") is not None
+    if torch_installed:
+        try:
+            import torch  # type: ignore
+            cuda_available = bool(torch.cuda.is_available())
+        except Exception:
+            pass
 
     adapter_cfg = artifacts_dir / "adapter_config.json"
     adapter_weights = artifacts_dir / "adapter_model.safetensors"

@@ -56,9 +56,10 @@ import {
   getPersonaPlexStatus,
   getVoiceInstallJob,
   getVoiceStatus,
-  playWavNative,
+  playWavReliable,
   startVoiceModelInstall,
   startWakeWordListener,
+  stopNativePlayback,
   stopWakeWordListener,
   testVoiceAudio,
   type AudioInputDevice,
@@ -916,6 +917,7 @@ export function VoiceSettingsPanel({
 
   const stopTestPlayback = () => {
     testAbortRef.current?.abort();
+    void stopNativePlayback();
     if (testSrcRef.current) {
       try {
         testSrcRef.current.onended = null;
@@ -949,39 +951,14 @@ export function VoiceSettingsPanel({
       });
       if (controller.signal.aborted) return;
 
-      try {
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (!testCtxRef.current || testCtxRef.current.state === 'closed') {
-          testCtxRef.current = new AudioCtx();
-        }
-        const ctx = testCtxRef.current;
-        if (ctx.state === 'suspended') {
-          await ctx.resume();
-        }
-        const buffer = await ctx.decodeAudioData(wavBytes.slice(0));
-        if (controller.signal.aborted) return;
-
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        const src = ctx.createBufferSource();
-        src.buffer = buffer;
-        src.connect(analyser);
-        analyser.connect(ctx.destination);
-        testSrcRef.current = src;
-        setTestAnalyser(analyser);
-        src.onended = () => {
-          testSrcRef.current = null;
-          setTestAnalyser(null);
-          setTestingVoice(false);
-          setPreviewingVoiceId(null);
-        };
-        src.start(0);
-      } catch {
-        if (controller.signal.aborted) return;
-        await playWavNative(wavBytes);
-        setTestingVoice(false);
-        setPreviewingVoiceId(null);
-      }
+      await playWavReliable(wavBytes, {
+        signal: controller.signal,
+        ctxRef: testCtxRef,
+        sourceRef: testSrcRef,
+        onAnalyser: setTestAnalyser,
+      });
+      setTestingVoice(false);
+      setPreviewingVoiceId(null);
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
       setTestingVoice(false);

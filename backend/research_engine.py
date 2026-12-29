@@ -34,7 +34,11 @@ from urllib.parse import quote_plus, urlparse
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from browser_agent import execute_browser_extract_structured
+from browser_agent import (
+    execute_browser_extract_structured,
+    optimize_search_query,
+    unwrap_serp_url,
+)
 from runtime_paths import data_dir
 
 CACHE_DB_PATH = str(data_dir() / ".research_cache.db")
@@ -488,6 +492,25 @@ _NEEDS_WEB_RE = re.compile(
 )
 
 
+_TECHNICAL_TOPIC_RE = re.compile(
+    r"\b(api|sdk|framework|library|model|llm|transformer|python|rust|react|next\.?js|docker|"
+    r"kubernetes|architecture|protocol|onnx|cuda|database|sqlite|postgres|mysql|compiler|"
+    r"algorithm|inference|quantization|benchmark|benchmarks|gpu|cpu|runtime)\b",
+    re.I,
+)
+
+_WEALTH_RANKING_RE = re.compile(
+    r"\b(billionaires?|millionaires?|richest|wealthiest|net\s+worth|forbes|bloomberg\s+billionaires)\b",
+    re.I,
+)
+
+_GENERAL_LIST_RANKING_RE = re.compile(
+    r"\b(top\s+\d*|ranking|ranked|list\s+of|largest|biggest|highest|fastest|most\s+valuable|"
+    r"market\s+cap|population|gdp|countries|companies|cities|leaders|players|stocks)\b",
+    re.I,
+)
+
+
 def build_research_plan(
     objective: str,
     *,
@@ -516,17 +539,11 @@ def build_research_plan(
     elif has_attachments or has_inline_data:
         requires_web = False
     else:
-        requires_web = bool(len(clean_obj.split()) >= 5 and not re.search(r"\b(invoice|receipt|template|dummy|sample)\b", low))
+        requires_web = bool(len(clean_obj.split()) >= 2 and not re.search(r"\b(invoice|receipt|template|dummy|sample)\b", low))
 
-    # Extract concise core topic phrase
-    topic = re.sub(
-        r"\b(please|can you|create|generate|make|build|write|produce|export)\s+(?:a|an|the)?\s*"
-        r"(?:detailed|comprehensive|professional|polished)?\s*"
-        r"(?:pdf|excel|xlsx|spreadsheet|workbook|report|document|dashboard|study\s+guide|literature\s+review|research\s+paper)\s*(?:about|on|of|for)?\s*",
-        "",
-        clean_obj,
-        flags=re.I,
-    ).strip(" .,:;-")
+    # Extract concise core search topic phrase (strips format words & fixes typos)
+    raw_without_urls = re.sub(r"https?://[^\s)\"']+", "", clean_obj).strip()
+    topic = optimize_search_query(raw_without_urls)
     if not topic:
         topic = clean_obj[:120]
 
@@ -545,26 +562,47 @@ def build_research_plan(
         queries.append(u)
 
     if requires_web:
-        # Decompose into up to 3 focused, distinct search angles
-        q_base = re.sub(r"https?://\S+", "", topic).strip()
-        if q_base:
-            if any(k in low for k in ("benchmark", "compare", "comparison", "performance", "llm", "inference", "models")):
+        # Strip trailing helper words added by short-phrase optimization before composing query variants
+        q_core = re.sub(r"\s+(?:ranking\s+list\s+data|list\s+net\s+worth|ranking\s+list)$", "", topic, flags=re.I).strip() or topic
+        q_low = q_core.lower()
+        if q_core:
+            if any(k in low for k in ("benchmark", "performance", "llm", "inference", "models")) and any(
+                k in low for k in ("compare", "comparison", "versus", "vs", "benchmark", "metrics")
+            ):
                 queries.extend([
-                    f"{q_base} overview architecture 2026" if timeframe_sensitive else f"{q_base} overview architecture",
-                    f"{q_base} benchmarks performance comparison metrics",
-                    f"{q_base} official documentation limitations paper",
+                    f"{q_core} overview architecture 2026" if timeframe_sensitive else f"{q_core} overview architecture",
+                    f"{q_core} benchmarks performance comparison metrics",
+                    f"{q_core} documentation limitations",
                 ])
                 subtopics = ["Core Architecture & Approaches", "Benchmarks & Performance Comparison", "Limitations & Practical Trade-offs"]
             elif any(k in low for k in ("compare", "versus", "vs")):
                 queries.extend([
-                    f"{q_base} detailed comparison specifications benchmarks",
-                    f"{q_base} advantages limitations review",
+                    f"{q_core} detailed comparison specifications benchmarks",
+                    f"{q_core} key differences review",
                 ])
                 subtopics = ["Specification Comparison", "Strengths, Trade-offs & Use Cases"]
+            elif _WEALTH_RANKING_RE.search(q_low) or _WEALTH_RANKING_RE.search(low):
+                queries.extend([
+                    f"{q_core} net worth ranking list" if "net worth" not in q_low else f"{q_core} ranking list",
+                    f"{q_core} Forbes Bloomberg Wikipedia table",
+                ])
+                subtopics = ["Rankings & Net Worth Data", "Background, Source & Methodology"]
+            elif _GENERAL_LIST_RANKING_RE.search(q_low) or _GENERAL_LIST_RANKING_RE.search(low):
+                queries.extend([
+                    f"{q_core} ranking list statistics",
+                    f"{q_core} Wikipedia data table",
+                ])
+                subtopics = ["Ranked Overview & Metrics", "Detailed Breakdown & Sources"]
+            elif _TECHNICAL_TOPIC_RE.search(q_low) or _TECHNICAL_TOPIC_RE.search(low):
+                queries.extend([
+                    f"{q_core} official documentation overview",
+                    f"{q_core} benchmarks key statistics specifications",
+                ])
+                subtopics = ["Technical Architecture & Overview", "Specifications & Findings"]
             else:
                 queries.extend([
-                    f"{q_base} official documentation overview",
-                    f"{q_base} key statistics data research findings",
+                    f"{q_core} key facts statistics data",
+                    f"{q_core} overview analysis wikipedia",
                 ])
                 subtopics = ["Overview & Key Concepts", "Verified Data & Findings"]
 
@@ -674,7 +712,7 @@ def run_obscura_research(
     elif "news" in plan.preferred_source_types and any(k in plan.objective.lower() for k in ("news", "current developments", "announcements")):
         search_type = "news"
 
-    # Step 1: Parallel structured SERP searches (Google default + fallback) + direct URL fetches via Obscura CDP
+    # Step 1: Parallel structured SERP searches (DuckDuckGo default + fallback) + direct URL fetches via Obscura CDP
     search_targets: list[tuple[int, str, str]] = []
     for idx, q in enumerate(plan.queries[:4]):
         if q.startswith(("http://", "https://")):
@@ -725,6 +763,8 @@ def run_obscura_research(
                 }
                 for r in serp.organic_results
             ],
+            "answer_box": serp.answer_box,
+            "knowledge_graph": serp.knowledge_graph,
         }
 
     bounded_workers = max(1, min(3, max_workers, len(search_targets)))
@@ -732,6 +772,7 @@ def run_obscura_research(
         search_outputs = list(pool.map(_exec_search, search_targets))
     search_duration_ms = int((time.perf_counter() - t_search_start) * 1000)
 
+    serp_instant_facts: list[str] = []
     for _, kind, res in search_outputs:
         if kind == "direct":
             u = res.get("url") or ""
@@ -741,8 +782,14 @@ def run_obscura_research(
         else:
             if not res.get("ok") and res.get("reason"):
                 limitations.append(f"Search query failed ({res.get('url')}): {res.get('reason')}")
+            ab = res.get("answer_box")
+            if isinstance(ab, dict) and ab.get("answer"):
+                serp_instant_facts.append(sanitize_untrusted_text(str(ab["answer"]), max_chars=500))
+            kg = res.get("knowledge_graph")
+            if isinstance(kg, dict) and (kg.get("title") or kg.get("description")):
+                serp_instant_facts.append(sanitize_untrusted_text(f"{kg.get('title', '')}: {kg.get('description', '')}", max_chars=500))
             for sr in (res.get("search_results") or []):
-                href = str(sr.get("href") or "").strip()
+                href = unwrap_serp_url(str(sr.get("href") or "").strip())
                 if not href.startswith(("http://", "https://")) or href in seen_urls:
                     continue
                 seen_urls.add(href)
@@ -751,6 +798,8 @@ def run_obscura_research(
                     continue
                 if src_type in plan.preferred_source_types:
                     prio += 20
+                if "wikipedia.org" in href.lower():
+                    prio += 15  # Wikipedia pages reliably contain structured HTML tables for Obscura extraction
                 candidate_urls.append({
                     "url": href,
                     "title": sr.get("text") or href,
@@ -876,14 +925,41 @@ def run_obscura_research(
                 source_type_hint=meta_item.get("source_type"),
                 from_cache=from_cache,
             )
+            if src.extraction_status != "extracted":
+                snip = sanitize_untrusted_text(str(meta_item.get("snippet") or ""), max_chars=500)
+                if snip and len(snip) >= 24:
+                    src.extraction_status = "snippet_only"
+                    src.verification_status = "unverified"
+                    src.relevant_passages = [f"[Search Snippet] {src.title}: {snip}"]
+                    src.raw_excerpt = snip
+                    limitations.append(
+                        f"Source `{src.domain}` blocked full extraction ({src.error_reason or 'restricted'}); preserved search snippet only."
+                    )
+                else:
+                    limitations.append(
+                        f"Source `{src.domain}` ({src.url}) could not be fully extracted: {src.error_reason or src.extraction_status}."
+                    )
             next_sid += 1
             sources.append(src)
-            if src.extraction_status != "extracted":
-                limitations.append(
-                    f"Source `{src.domain}` ({src.url}) could not be fully extracted: {src.error_reason or src.extraction_status}."
-                )
 
-    extracted_count = sum(1 for s in sources if s.extraction_status == "extracted")
+    if serp_instant_facts and not any(s.extraction_status == "extracted" for s in sources):
+        # Preserve SERP instant answer / knowledge graph summary when external pages failed
+        sources.append(
+            RetrievedSource(
+                source_id=f"S{next_sid}",
+                title=f"Search Summary: {plan.topic[:100]}",
+                url=discovered[0]["url"] if discovered else "https://html.duckduckgo.com/html/",
+                domain="search-summary",
+                source_type="secondary",
+                access_date=datetime.now(timezone.utc).isoformat(),
+                extraction_status="snippet_only",
+                verification_status="unverified",
+                relevant_passages=serp_instant_facts[:4],
+                raw_excerpt="\n".join(serp_instant_facts[:4])[:2000],
+            )
+        )
+
+    extracted_count = sum(1 for s in sources if s.extraction_status in ("extracted", "snippet_only"))
     _emit(f"[RESEARCH] Obscura retrieved {extracted_count}/{len(sources)} accessible source(s).")
     if extracted_count == 0 and plan.requires_external_research:
         limitations.append("No external web pages could be extracted cleanly; verify connectivity or Obscura access.")
@@ -914,8 +990,9 @@ def build_evidence_ledger(
     source_by_id = {s.source_id: s for s in sources}
 
     for src in sources:
-        if src.extraction_status != "extracted":
+        if src.extraction_status not in ("extracted", "snippet_only"):
             continue
+        is_snippet_only = src.extraction_status == "snippet_only"
 
         # Tables with preserved provenance
         for t_idx, tbl in enumerate(src.tables, 1):
@@ -938,7 +1015,11 @@ def build_evidence_ledger(
             if len(stmt) > 320:
                 stmt = stmt[:317] + "..."
             nums = [m.group(0).strip() for m in _NUMBER_TOKEN_RE.finditer(stmt)][:6]
-            quality: Any = "primary_source" if src.source_type in ("primary", "academic", "official_docs", "uploaded_document") else "single_source"
+            quality: Any = (
+                "single_source"
+                if is_snippet_only
+                else ("primary_source" if src.source_type in ("primary", "academic", "official_docs", "uploaded_document") else "single_source")
+            )
             claims.append(
                 EvidenceClaim(
                     claim_id=f"C{claim_num}",
@@ -950,7 +1031,7 @@ def build_evidence_ledger(
                     supporting_passage=passage[:500],
                     publication_date=src.publication_date,
                     extraction_status=src.extraction_status,
-                    verification_status="verified",
+                    verification_status="unverified" if is_snippet_only else "verified",
                     evidence_quality=quality,
                     numeric_values=nums,
                 )
@@ -1021,6 +1102,9 @@ def build_evidence_ledger(
 
     # Roll up verification status onto each RetrievedSource
     for src in sources:
+        if src.extraction_status == "snippet_only":
+            src.verification_status = "unverified"
+            continue
         if src.extraction_status != "extracted":
             src.verification_status = "unavailable"
             continue
@@ -1061,16 +1145,19 @@ def assemble_research_dossier(
 ) -> ResearchDossier:
     claims, tables, conflicts = build_evidence_ledger(sources, plan)
     extracted = [s for s in sources if s.extraction_status == "extracted"]
+    snippet_only = [s for s in sources if s.extraction_status == "snippet_only"]
     corroborated = [c for c in claims if c.verification_status == "corroborated"]
     all_limitations = list(limitations or [])
     unresolved: list[str] = []
     if conflicts:
         unresolved.append(f"{len(conflicts)} cross-source discrepancy(ies) detected and preserved for transparent reporting.")
-    if plan.requires_external_research and not extracted:
+    if plan.requires_external_research and not extracted and not snippet_only:
         unresolved.append("No accessible external sources were retrieved; findings cannot be verified externally.")
 
     overview = (
-        f"Research topic: {plan.topic}. Retrieved {len(extracted)} accessible source(s) out of {len(sources)} candidate(s), "
+        f"Research topic: {plan.topic}. Retrieved {len(extracted)} full source(s)"
+        + (f" and {len(snippet_only)} search-snippet source(s)" if snippet_only else "")
+        + f" out of {len(sources)} candidate(s), "
         f"yielding {len(claims)} grounded claim(s) ({len(corroborated)} corroborated across independent sources) "
         f"and {len(tables)} structured table(s)."
         if plan.requires_external_research or sources

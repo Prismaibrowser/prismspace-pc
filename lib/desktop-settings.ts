@@ -87,19 +87,15 @@ export interface DecisionEngineSettings {
 }
 
 export type SearchEngineId =
-  | 'google'
-  | 'brave'
   | 'duckduckgo'
+  | 'brave'
   | 'bing'
   | 'yahoo'
   | 'yandex'
   | 'baidu'
   | 'startpage'
-  | 'google_scholar'
-  | 'google_news'
-  | 'google_images'
-  | 'google_patents'
-  | 'google_books';
+  | 'bing_news'
+  | 'youtube';
 
 export interface SearchSettings {
   default_engine: SearchEngineId;
@@ -278,8 +274,8 @@ function defaultSettings(): AppSettings {
       cache_enabled: true,
     },
     search: {
-      default_engine: 'google',
-      alternative_engines: ['brave', 'duckduckgo', 'bing'],
+      default_engine: 'duckduckgo',
+      alternative_engines: ['brave', 'bing', 'yahoo'],
       auto_fallback: true,
       multi_engine_enabled: true,
       max_concurrent_searches: 3,
@@ -324,7 +320,19 @@ function readWebSettings(): AppSettings {
       ollama: { ...base.ollama, ...(parsed.ollama || {}) },
       voice: { ...base.voice, ...(parsed.voice || {}) },
       decision_engine: { ...base.decision_engine, ...(parsed.decision_engine || {}) },
-      search: { ...base.search, ...(parsed.search || {}) },
+      search: (() => {
+        const merged = { ...base.search, ...(parsed.search || {}) };
+        const defStr = String(merged.default_engine || 'duckduckgo').toLowerCase();
+        if (defStr === 'google' || defStr.startsWith('google_')) {
+          merged.default_engine = defStr === 'google_news' ? 'bing_news' : defStr === 'google_videos' ? 'youtube' : 'duckduckgo';
+        }
+        if (Array.isArray(merged.alternative_engines)) {
+          merged.alternative_engines = merged.alternative_engines.filter(
+            (e) => e && !String(e).startsWith('google')
+          );
+        }
+        return merged;
+      })(),
     };
   } catch {
     return defaultSettings();

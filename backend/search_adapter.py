@@ -22,6 +22,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Literal, Optional
+from html import unescape as html_unescape
 from urllib.parse import urlparse
 
 import httpx
@@ -31,6 +32,9 @@ from browser_agent import (
     build_search_engine_url,
     execute_browser_extract_structured,
     get_search_runtime_config,
+    map_agent_search_engine,
+    optimize_search_query,
+    unwrap_serp_url,
 )
 from runtime_paths import data_dir
 
@@ -38,20 +42,15 @@ SERP_CACHE_DB_PATH = str(data_dir() / ".serp_cache.db")
 _SERP_CACHE_LOCK = threading.RLock()
 
 SUPPORTED_SEARCH_ENGINES: list[dict[str, Any]] = [
-    {"id": "google", "name": "Google", "purpose": "Primary general web search", "category": "general"},
-    {"id": "brave", "name": "Brave", "purpose": "Alternative discovery and independent index", "category": "general"},
-    {"id": "duckduckgo", "name": "DuckDuckGo", "purpose": "Privacy-focused general search", "category": "general"},
-    {"id": "bing", "name": "Bing", "purpose": "Fallback and alternative coverage", "category": "general"},
+    {"id": "duckduckgo", "name": "DuckDuckGo", "purpose": "Primary general web search (CAPTCHA-free)", "category": "general"},
+    {"id": "brave", "name": "Brave", "purpose": "Independent web index and discovery", "category": "general"},
+    {"id": "bing", "name": "Bing", "purpose": "Fallback and alternative web coverage", "category": "general"},
     {"id": "yahoo", "name": "Yahoo", "purpose": "Additional web discovery", "category": "general"},
     {"id": "yandex", "name": "Yandex", "purpose": "International search", "category": "general"},
     {"id": "baidu", "name": "Baidu", "purpose": "Chinese-language research", "category": "general"},
-    {"id": "startpage", "name": "Startpage", "purpose": "Privacy-oriented Google proxy results", "category": "general"},
-    {"id": "google_scholar", "name": "Google Scholar", "purpose": "Academic papers & citations", "category": "academic"},
-    {"id": "google_news", "name": "Google News", "purpose": "Current events & news", "category": "news"},
-    {"id": "bing_news", "name": "Bing News", "purpose": "News fallback coverage", "category": "news"},
-    {"id": "google_images", "name": "Google Images", "purpose": "Image search", "category": "images"},
-    {"id": "google_patents", "name": "Google Patents", "purpose": "Patent research", "category": "patents"},
-    {"id": "google_books", "name": "Google Books", "purpose": "Book-related research", "category": "books"},
+    {"id": "startpage", "name": "Startpage", "purpose": "Privacy-oriented web search", "category": "general"},
+    {"id": "bing_news", "name": "Bing News", "purpose": "Current events & news", "category": "news"},
+    {"id": "youtube", "name": "YouTube", "purpose": "Video discovery and links", "category": "videos"},
 ]
 
 
@@ -63,11 +62,12 @@ class SearchRequest(BaseModel):
     region: Optional[str] = None
     result_limit: int = Field(default=10, ge=1, le=30)
     time_range: Optional[Literal["day", "week", "month", "year"]] = None
-    search_type: Literal["web", "academic", "news", "images", "patents", "books", "local"] = "web"
+    search_type: Literal["web", "academic", "news", "images", "videos", "patents", "books", "local"] = "web"
     include_answer_box: bool = True
     include_related_questions: bool = True
     page: int = Field(default=1, ge=1, le=10)
     bypass_cache: bool = False
+    optimize_query: bool = True
 
 
 class SearchOrganicResult(BaseModel):
@@ -230,21 +230,24 @@ def get_search_provider_status() -> dict[str, Any]:
 
 
 def resolve_engine_for_request(req: SearchRequest) -> str:
-    """Resolve effective engine based on explicit choice, search_type, and runtime default (Google)."""
+    """Resolve effective CAPTCHA-free agent engine based on explicit choice, search_type, and runtime default."""
     cfg = get_search_runtime_config()
     if req.engine and req.engine.strip():
-        return req.engine.strip().lower()
+        requested = req.engine.strip().lower()
+        if requested == "serpapi":
+            return "serpapi"
+        return map_agent_search_engine(requested)
     if req.search_type == "academic":
-        return "google_scholar"
+        return "duckduckgo"
     if req.search_type == "news":
-        return "google_news"
+        return "bing_news"
     if req.search_type == "images":
-        return "google_images"
-    if req.search_type == "patents":
-        return "google_patents"
-    if req.search_type == "books":
-        return "google_books"
-    return str(cfg.get("default_engine") or "google").lower()
+        return "brave"
+    if req.search_type == "videos":
+        return "youtube"
+    if req.search_type in ("patents", "books"):
+        return "duckduckgo"
+    return map_agent_search_engine(str(cfg.get("default_engine") or "duckduckgo"))
 
 
 # ---------------------------------------------------------------------------
@@ -386,8 +389,10 @@ def _run_obscura_adapter(
     req_id = f"search_{uuid.uuid4().hex[:8]}"
     ts = datetime.now(timezone.utc).isoformat()
     cfg = get_search_runtime_config()
+    executed_query = optimize_search_query(req.query) if req.optimize_query else req.query.strip()
+    executed_query = executed_query or req.query.strip()
     search_url = build_search_engine_url(
-        req.query,
+        executed_query,
         engine=engine,
         language=lang,
         region=reg,
@@ -419,7 +424,7 @@ def _run_obscura_adapter(
                     "language": lang,
                     "search_url": search_url,
                 },
-                search_information={"query_displayed": req.query, "total_results": None, "results_state": raw_res.get("status", "error")},
+                search_information={"query_displayed": executed_query, "original_query": req.query, "total_results": None, "results_state": raw_res.get("status", "error")},
                 errors=[str(raw_res.get("reason") or raw_res.get("status") or "search_failed")],
             ),
             raw_res,
@@ -427,7 +432,7 @@ def _run_obscura_adapter(
 
     organic: list[SearchOrganicResult] = []
     for idx, sr in enumerate(raw_res.get("search_results") or [], 1):
-        href = str(sr.get("href") or "").strip()
+        href = unwrap_serp_url(str(sr.get("href") or "").strip())
         if not href.startswith(("http://", "https://")):
             continue
         domain = (urlparse(href).hostname or "").lower().removeprefix("www.")
@@ -453,6 +458,7 @@ def _run_obscura_adapter(
             "status": "success" if organic else "empty",
             "request_id": req_id,
             "query": req.query,
+            "query_executed": executed_query,
             "engine": engine,
             "timestamp": ts,
             "duration_ms": dur,
@@ -462,7 +468,8 @@ def _run_obscura_adapter(
             "search_url": raw_res.get("url") or search_url,
         },
         search_information={
-            "query_displayed": req.query,
+            "query_displayed": executed_query,
+            "original_query": req.query,
             "total_results": None,
             "results_state": "success" if organic else "empty",
         },
@@ -479,6 +486,189 @@ def _run_obscura_adapter(
         errors=[],
     )
     return norm, raw_res
+
+
+def _run_http_discovery_fallback(
+    req: SearchRequest,
+    executed_query: str,
+    lang: str,
+    reg: str,
+) -> Optional[SearchResponse]:
+    """
+    Lightweight HTTP discovery fallback (YouTube / DuckDuckGo HTML / Wikipedia API) used ONLY
+    when headless browser SERP extraction across primary/fallback engines returned 0 results.
+    """
+    t0 = time.perf_counter()
+    req_id = f"search_{uuid.uuid4().hex[:8]}"
+    ts = datetime.now(timezone.utc).isoformat()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": f"{lang},en;q=0.9",
+    }
+    organic: list[SearchOrganicResult] = []
+    seen_links: set[str] = set()
+
+    # 0. For video requests, try YouTube search HTML first to extract real watch URLs directly
+    if req.search_type == "videos":
+        try:
+            r_yt = httpx.get(
+                "https://www.youtube.com/results",
+                params={"search_query": executed_query},
+                headers=headers,
+                timeout=4.5,
+                follow_redirects=True,
+            )
+            if r_yt.status_code == 200 and r_yt.text:
+                yt_matches = re.findall(
+                    r'"videoRenderer"\s*:\s*\{\s*"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"[\s\S]{0,600}?"title"\s*:\s*\{\s*"runs"\s*:\s*\[\s*\{\s*"text"\s*:\s*"([^"]+)"',
+                    r_yt.text,
+                )
+                if not yt_matches:
+                    for vid in re.findall(r'"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"', r_yt.text):
+                        yt_matches.append((vid, f"{executed_query} - YouTube"))
+                for vid, raw_title in yt_matches:
+                    watch_url = f"https://www.youtube.com/watch?v={vid}"
+                    if watch_url in seen_links:
+                        continue
+                    seen_links.add(watch_url)
+                    clean_title = raw_title.encode("utf-8", errors="ignore").decode("unicode_escape", errors="ignore")
+                    organic.append(
+                        SearchOrganicResult(
+                            position=len(organic) + 1,
+                            title=clean_title[:180],
+                            link=watch_url,
+                            displayed_link="youtube.com",
+                            snippet=f"YouTube video for {executed_query}",
+                            source="youtube.com",
+                            result_type="video",
+                            engine="youtube",
+                        )
+                    )
+                    if len(organic) >= min(6, req.result_limit):
+                        break
+        except Exception:
+            pass
+
+    # 1. Try DuckDuckGo HTML static endpoint
+    try:
+        ddg_query = f"{executed_query} youtube" if (req.search_type == "videos" and "youtube" not in executed_query.lower() and not organic) else executed_query
+        r_ddg = httpx.get(
+            "https://html.duckduckgo.com/html/",
+            params={"q": ddg_query},
+            headers=headers,
+            timeout=4.0,
+            follow_redirects=True,
+        )
+        if r_ddg.status_code == 200 and r_ddg.text:
+            anchors = re.findall(
+                r'<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>',
+                r_ddg.text,
+                re.I,
+            )
+            snippets = re.findall(
+                r'<a[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</a>|'
+                r'<div[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</div>',
+                r_ddg.text,
+                re.I,
+            )
+            for idx, (raw_href, raw_title) in enumerate(anchors[: req.result_limit]):
+                link = unwrap_serp_url(html_unescape(raw_href))
+                if not link.startswith(("http://", "https://")) or link in seen_links:
+                    continue
+                seen_links.add(link)
+                title = re.sub(r"<[^>]+>", "", html_unescape(raw_title)).strip() or link
+                snip_tuple = snippets[idx] if idx < len(snippets) else ("", "")
+                raw_snip = snip_tuple[0] or snip_tuple[1] or ""
+                snippet = re.sub(r"<[^>]+>", "", html_unescape(raw_snip)).strip()
+                dom = (urlparse(link).hostname or "").lower().removeprefix("www.")
+                organic.append(
+                    SearchOrganicResult(
+                        position=len(organic) + 1,
+                        title=title[:180],
+                        link=link,
+                        displayed_link=dom,
+                        snippet=snippet[:360],
+                        source=dom,
+                        result_type="organic",
+                        engine="duckduckgo_html",
+                    )
+                )
+    except Exception:
+        pass
+
+    # 2. Supplement with Wikipedia Search API for open reference & structured HTML tables
+    if len(organic) < min(4, req.result_limit):
+        try:
+            r_wiki = httpx.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "list": "search",
+                    "srsearch": executed_query,
+                    "srlimit": 4,
+                    "format": "json",
+                    "utf8": 1,
+                },
+                headers=headers,
+                timeout=4.0,
+            )
+            if r_wiki.status_code == 200:
+                hits = ((r_wiki.json() or {}).get("query") or {}).get("search") or []
+                for hit in hits:
+                    title = str(hit.get("title") or "").strip()
+                    if not title:
+                        continue
+                    wiki_url = f"https://en.wikipedia.org/wiki/{title.replace(' ', '_')}"
+                    if wiki_url in seen_links:
+                        continue
+                    seen_links.add(wiki_url)
+                    snip = re.sub(r"<[^>]+>", "", html_unescape(str(hit.get("snippet") or ""))).strip()
+                    organic.append(
+                        SearchOrganicResult(
+                            position=len(organic) + 1,
+                            title=f"{title} - Wikipedia",
+                            link=wiki_url,
+                            displayed_link="en.wikipedia.org",
+                            snippet=snip[:360],
+                            source="en.wikipedia.org",
+                            result_type="organic",
+                            engine="wikipedia_api",
+                        )
+                    )
+                    if len(organic) >= req.result_limit:
+                        break
+        except Exception:
+            pass
+
+    if not organic:
+        return None
+
+    dur = int((time.perf_counter() - t0) * 1000)
+    return SearchResponse(
+        search_metadata={
+            "status": "success",
+            "request_id": req_id,
+            "query": req.query,
+            "query_executed": executed_query,
+            "engine": organic[0].engine or "duckduckgo_html",
+            "timestamp": ts,
+            "duration_ms": dur,
+            "result_count": len(organic),
+            "location": reg or None,
+            "language": lang,
+        },
+        search_information={
+            "query_displayed": executed_query,
+            "original_query": req.query,
+            "total_results": None,
+            "results_state": "success",
+        },
+        organic_results=organic,
+        errors=[],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +694,7 @@ def execute_structured_search(
     reg = (req.region if req.region is not None else cfg.get("region") or "us").lower()
     use_fallback = bool(cfg.get("auto_fallback", True) if fallback_on_empty is None else fallback_on_empty)
     ttl = 0 if (req.bypass_cache or req.time_range in ("day", "week")) else 1800
+    executed_query = (optimize_search_query(req.query) if req.optimize_query else req.query.strip()) or req.query.strip()
 
     if primary == "serpapi":
         cache_key = _serp_cache_key(req, "serpapi", lang, reg)
@@ -514,14 +705,21 @@ def execute_structured_search(
         if norm.organic_results:
             _serp_cache_put(cache_key, "serpapi", req.query, norm, raw)
             return norm
-        # Fallback to Obscura Google if SerpApi unconfigured or failed
-        primary = "google"
+        # Fallback to Obscura DuckDuckGo if SerpApi unconfigured or failed
+        primary = "duckduckgo"
 
     candidates = [primary]
     if use_fallback:
-        alts = cfg.get("alternative_engines") or ["brave", "duckduckgo", "bing"]
+        alts = [
+            map_agent_search_engine(e)
+            for e in (cfg.get("alternative_engines") or ["brave", "bing", "yahoo"])
+        ]
         if req.search_type == "news":
             alts = ["bing_news", "brave", "duckduckgo"]
+        elif req.search_type == "videos":
+            alts = ["youtube", "duckduckgo", "brave"]
+        elif req.search_type == "academic":
+            alts = ["duckduckgo", "brave", "bing"]
         for alt in alts:
             if alt not in candidates:
                 candidates.append(alt)
@@ -552,6 +750,14 @@ def execute_structured_search(
             _serp_cache_put(cache_key, eng, req.query, norm, raw)
             return norm
         errors_collected.extend(f"{eng}: {e}" for e in (norm.errors or ["empty_results"]))
+
+    if use_fallback:
+        http_resp = _run_http_discovery_fallback(req, executed_query, lang, reg)
+        if http_resp and http_resp.organic_results:
+            http_resp.errors.extend(errors_collected)
+            http_resp.search_metadata["fallback_from"] = candidates[0]
+            _serp_cache_put(_serp_cache_key(req, str(http_resp.search_metadata.get("engine") or "http_fallback"), lang, reg), str(http_resp.search_metadata.get("engine") or "http_fallback"), req.query, http_resp, {})
+            return http_resp
 
     if last_resp is not None:
         last_resp.errors = errors_collected
@@ -588,9 +794,13 @@ def execute_multi_engine_search(
             seen_q.add(qn.lower())
             clean_queries.append(qn)
 
-    chosen_engines = [e.strip().lower() for e in (engines or [cfg.get("default_engine") or "google"]) if e.strip()]
+    chosen_engines = [
+        map_agent_search_engine(e)
+        for e in (engines or [cfg.get("default_engine") or "duckduckgo"])
+        if e and e.strip()
+    ]
     if not chosen_engines:
-        chosen_engines = ["google"]
+        chosen_engines = ["duckduckgo"]
 
     tasks: list[tuple[int, str, str]] = []
     for idx, q in enumerate(clean_queries[:6]):

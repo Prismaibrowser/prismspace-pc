@@ -237,7 +237,8 @@ _BROWSER_FETCH_RE = re.compile(
     r"look\s*up\s+(?:online|on\s+the\s+web)|search\s+(?:the\s+web|online|internet|google)|"
     r"live\s+(?:price|weather|news|stock|data)|latest\s+(?:news|version|release|stats|prices?)|"
     r"gmail|google\s*drive|gdocs|gsheets|google\s*calendar|calendar|email|inbox|"
-    r"github\s*repo|pull\s*request|pdf|excel|xlsx|spreadsheet|workbook|invoice"
+    r"github\s*repo|pull\s*request|pdf|excel|xlsx|spreadsheet|workbook|invoice|"
+    r"(?:create|make|generate|build)?\s*(?:an?\s+)?sheets?\s+(?:for|of|about|on|with)"
     r")\b)",
     re.IGNORECASE,
 )

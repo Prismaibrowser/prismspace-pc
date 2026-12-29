@@ -88,8 +88,17 @@ export interface TypedExecutionDecision {
 
 export interface DecisionEngineStatusResponse {
   config: Record<string, unknown>;
+  distilled_model?: {
+    available: boolean;
+    path: string;
+    is_custom?: boolean;
+    size_bytes: number;
+    error?: string | null;
+    meta?: Record<string, unknown>;
+  };
   laya: {
     installed: boolean;
+    runtime_installed?: boolean;
     enabled: boolean;
     status: string;
     recommended_version: string;
@@ -103,6 +112,66 @@ export interface DecisionEngineStatusResponse {
     last_error?: string | null;
   };
   stats: Record<string, unknown>;
+}
+
+export interface LayaModelCatalogItem {
+  id: string;
+  name: string;
+  repo_id?: string;
+  hf_url?: string;
+  size_mb?: number;
+  license?: string;
+  recommended?: boolean;
+  summary?: string;
+  installed: boolean;
+  installed_path?: string | null;
+  size_bytes: number;
+  is_active: boolean;
+  source?: string;
+}
+
+export interface LayaDistilledModelItem {
+  id: string;
+  name: string;
+  path: string;
+  size_bytes: number;
+  is_active: boolean;
+}
+
+export interface LayaModelsListResponse {
+  models_dir: string;
+  runtime_installed: boolean;
+  recommended_version: string;
+  license: string;
+  active_checkpoint?: string | null;
+  catalog: LayaModelCatalogItem[];
+  custom_checkpoints: LayaModelCatalogItem[];
+  distilled_active?: DecisionEngineStatusResponse['distilled_model'];
+  distilled_models: LayaDistilledModelItem[];
+}
+
+export interface LayaDownloadJob {
+  job_id: string;
+  model_id: string;
+  repo_id: string;
+  label: string;
+  status: 'starting' | 'downloading' | 'completed' | 'cancelled' | 'error' | string;
+  phase: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  done: boolean;
+  cancelled: boolean;
+  error?: string | null;
+  checkpoint_path?: string | null;
+}
+
+export interface LayaImportResult {
+  kind: 'checkpoint' | 'distilled' | string;
+  name: string;
+  path: string;
+  size_bytes: number;
+  runtime_installed?: boolean;
 }
 
 export interface SwarmAgent {
@@ -460,6 +529,85 @@ export async function getDecisionEngineStatus(
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.detail ?? `Decision status failed: ${res.status}`);
   return data as DecisionEngineStatusResponse;
+}
+
+export async function listLayaModels(checkpointPath?: string | null): Promise<LayaModelsListResponse> {
+  const qs = checkpointPath ? `?checkpoint_path=${encodeURIComponent(checkpointPath)}` : '';
+  const res = await prismFetch(`${BASE}/decision-engine/models${qs}`, { cache: 'no-store' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Failed to list LAYA models: ${res.status}`);
+  return data as LayaModelsListResponse;
+}
+
+export async function startLayaDownload(modelId: string, hfToken?: string): Promise<LayaDownloadJob> {
+  const res = await prismFetch(`${BASE}/decision-engine/download`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model_id: modelId, hf_token: hfToken || undefined }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Failed to start download: ${res.status}`);
+  return data as LayaDownloadJob;
+}
+
+export async function getLayaDownloadJob(jobId: string): Promise<LayaDownloadJob> {
+  const res = await prismFetch(`${BASE}/decision-engine/download/${encodeURIComponent(jobId)}`, {
+    cache: 'no-store',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Download job status failed: ${res.status}`);
+  return data as LayaDownloadJob;
+}
+
+export async function cancelLayaDownloadJob(jobId: string): Promise<LayaDownloadJob> {
+  const res = await prismFetch(`${BASE}/decision-engine/download/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Failed to cancel download: ${res.status}`);
+  return data as LayaDownloadJob;
+}
+
+export async function importLayaWeightsFromPath(path: string, name?: string): Promise<LayaImportResult> {
+  const res = await prismFetch(`${BASE}/decision-engine/import`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, name: name || undefined }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Import failed: ${res.status}`);
+  return data as LayaImportResult;
+}
+
+export async function uploadLayaWeightsFile(file: File, name?: string): Promise<LayaImportResult> {
+  const buf = await file.arrayBuffer();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/octet-stream',
+    'X-Filename': file.name,
+  };
+  if (name) headers['X-Model-Name'] = name;
+  const res = await prismFetch(`${BASE}/decision-engine/import-upload`, {
+    method: 'POST',
+    headers,
+    body: buf,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Upload import failed: ${res.status}`);
+  return data as LayaImportResult;
+}
+
+export async function resetDistilledWeights(): Promise<void> {
+  const res = await prismFetch(`${BASE}/decision-engine/distilled/reset`, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Reset failed: ${res.status}`);
+}
+
+export async function deleteLayaModel(modelId: string): Promise<void> {
+  const res = await prismFetch(`${BASE}/decision-engine/models/${encodeURIComponent(modelId)}`, {
+    method: 'DELETE',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail ?? `Delete failed: ${res.status}`);
 }
 
 export async function getAgent(id: string): Promise<SwarmAgent> {
@@ -1425,6 +1573,9 @@ export interface OrpoDashboardData {
     };
     runs_traced: number;
     evaluations_recorded: number;
+    good_feedback_count?: number;
+    bad_feedback_count?: number;
+    positive_exemplars_count?: number;
   };
   capabilities: {
     torch_installed: boolean;
@@ -1460,16 +1611,74 @@ export async function getOrpoDashboard(runLimit = 15, candidateLimit = 10): Prom
     candidate_limit: String(candidateLimit),
   });
   const res = await prismFetch(`${BASE}/orpo/dashboard?${params.toString()}`, { cache: 'no-store' });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail ?? data.error ?? `ORPO dashboard failed: ${res.status}`);
-  return data as OrpoDashboardData;
+  const raw = (await res.json().catch(() => ({}))) as Partial<OrpoDashboardData> & { detail?: string; error?: string };
+  if (!res.ok) throw new Error(raw.detail ?? raw.error ?? `ORPO dashboard failed: ${res.status}`);
+  const lc = (raw.lifecycle ?? {}) as Partial<OrpoDashboardData['lifecycle']>;
+  const sp = (lc.splits ?? {}) as Partial<OrpoDashboardData['lifecycle']['splits']>;
+  const caps = (raw.capabilities ?? {}) as Partial<OrpoDashboardData['capabilities']>;
+  return {
+    generated_at: raw.generated_at ?? new Date().toISOString(),
+    lifecycle: {
+      lifecycle_state: (lc.lifecycle_state ?? 'insufficient_data') as OrpoLifecycleState,
+      state_updated_at: lc.state_updated_at ?? null,
+      last_error: lc.last_error ?? null,
+      active_candidate_id: lc.active_candidate_id ?? null,
+      splits: {
+        train: Number(sp.train ?? 0),
+        validation: Number(sp.validation ?? 0),
+        holdout: Number(sp.holdout ?? 0),
+        invalid_excluded: Number(sp.invalid_excluded ?? 0),
+        validated_total: Number(sp.validated_total ?? 0),
+      },
+      runs_traced: Number(lc.runs_traced ?? 0),
+      evaluations_recorded: Number(lc.evaluations_recorded ?? 0),
+      good_feedback_count: Number(lc.good_feedback_count ?? 0),
+      bad_feedback_count: Number(lc.bad_feedback_count ?? 0),
+      positive_exemplars_count: Number(lc.positive_exemplars_count ?? 0),
+    },
+    capabilities: {
+      torch_installed: Boolean(caps.torch_installed),
+      cuda_available: Boolean(caps.cuda_available),
+      trl_available: Boolean(caps.trl_available),
+      live_lora_inference: Boolean(caps.live_lora_inference),
+      live_training_ready: Boolean(caps.live_training_ready),
+      existing_adapter_artifact_present: Boolean(caps.existing_adapter_artifact_present),
+      existing_adapter_base_model: caps.existing_adapter_base_model ?? null,
+      runtime_scorer_mode: caps.runtime_scorer_mode ?? 'hybrid_local',
+      limitation_note: caps.limitation_note ?? 'Running lightweight quality checks and mistake avoidance on CPU.',
+    },
+    status: raw.status ?? {
+      active_mode: 'hybrid_local',
+      stats: {
+        mistakes: 0,
+        total_mistake_hits: 0,
+        preference_pairs: 0,
+        scored_outputs: 0,
+        avg_reward: null,
+      },
+    },
+    runs: Array.isArray(raw.runs) ? raw.runs : [],
+    mistakes: Array.isArray(raw.mistakes) ? raw.mistakes : [],
+    preferences: Array.isArray(raw.preferences) ? raw.preferences : [],
+    candidates: Array.isArray(raw.candidates) ? raw.candidates : [],
+    training_jobs: Array.isArray(raw.training_jobs) ? raw.training_jobs : [],
+  };
 }
 
 export async function getAgentRunTrace(runId: string): Promise<OrpoRunTraceDetail> {
   const res = await prismFetch(`${BASE}/agents/${encodeURIComponent(runId)}/trace`, { cache: 'no-store' });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail ?? data.error ?? `Trace fetch failed: ${res.status}`);
-  return data as OrpoRunTraceDetail;
+  const raw = (await res.json().catch(() => ({}))) as Partial<OrpoRunTraceDetail> & { detail?: string; error?: string };
+  if (!res.ok) throw new Error(raw.detail ?? raw.error ?? `Trace fetch failed: ${res.status}`);
+  const evals = Array.isArray(raw.evaluations) ? raw.evaluations : [];
+  return {
+    run_id: raw.run_id ?? runId,
+    summary: raw.summary ?? null,
+    steps: Array.isArray(raw.steps) ? raw.steps : [],
+    step_count: Number(raw.step_count ?? (Array.isArray(raw.steps) ? raw.steps.length : 0)),
+    evaluations: evals,
+    latest_evaluation: raw.latest_evaluation ?? (evals[0] ?? null),
+    telemetry_explicit_nulls: Boolean(raw.telemetry_explicit_nulls),
+  };
 }
 
 export async function runOrpoEvaluation(runId: string): Promise<OrpoEvaluationRecord> {

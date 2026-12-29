@@ -82,6 +82,7 @@ from voice_service import (
     list_audio_input_devices,
     play_wav_native,
     start_voice_model_install,
+    stop_wav_native,
     synthesize_speech_wav,
     transcribe_audio_bytes,
     unload_voice_models,
@@ -94,6 +95,7 @@ from browser_agent import (
     get_search_runtime_config,
     init_browser_session,
     mark_browser_run_finished,
+    optimize_search_query,
     shutdown_browser_engine,
     subscribe_browser_updates,
     unsubscribe_browser_updates,
@@ -131,6 +133,8 @@ from media_tools import (
     classify_media_source,
     enqueue_media_event,
     execute_os_media_control,
+    extract_best_media_url,
+    is_media_request_objective,
     list_media_events,
     resolve_media_ticket,
     subscribe_media_events,
@@ -184,6 +188,16 @@ try:
         get_decision_engine_status as _get_decision_engine_status,
     )
     from decision_engine import classify_execution_failure as _classify_failure
+    from distilled_decision_model import reset_active_distilled_weights as _reset_active_distilled_weights
+    from typed_decision_adapter import (
+        cancel_laya_download_job as _cancel_laya_download_job,
+        delete_laya_model as _delete_laya_model,
+        get_laya_download_job as _get_laya_download_job,
+        import_laya_weights as _import_laya_weights,
+        import_laya_weights_bytes as _import_laya_weights_bytes,
+        list_laya_models as _list_laya_models,
+        start_laya_model_download as _start_laya_model_download,
+    )
     _ML_AVAILABLE = True
 except ImportError:
     _ML_AVAILABLE = False
@@ -855,14 +869,10 @@ def _build_system_prompt(
                         "- **browser** (Obscura CDP): `browser_navigate(url)`, `browser_click(selector?, text?, x?, y?)`, "
                         "`browser_type(selector, text, submit?)`, `browser_scroll(direction, amount?)`, "
                         "`browser_extract(selector?, include_links?)`, `browser_screenshot(full_page?)`, `browser_close()`. "
-                        "Default web search engine is Google (`search_web(query, engine?, search_type?, time_range?, region?, language?, result_limit?)`, "
+                        "Default web search engine is DuckDuckGo with Brave/Bing fallback — NEVER use Google Search for agent browsing (`search_web(query, engine?, search_type?, time_range?, region?, language?, result_limit?)`, "
                         "`multi_engine_search(queries, engines?)`, `extract_page(url)`). Prefer `search_web` over manually scraping SERP pages. "
-                        "Note: Obscura is headless and cannot play audio/video itself—use it to find media URLs, then call `play_media`.\n"
-                        "- **media** (In-App Player + System Browser + OS Controls): "
-                        "`play_media(source, title?, media_type?, open_externally?)` plays local audio/video files, direct streams, and non-DRM embeds inside PrismSpace's built-in Media Player, and automatically opens YouTube / Spotify / Netflix / DRM platforms in the user's system browser; "
-                        "`open_in_browser(url, title?)` opens any web page in the system browser; "
-                        "`media_control(command, target?)` controls playback (`play_pause`, `play`, `pause`, `next`, `previous`, `stop`, `volume_up`, `volume_down`, `mute`) across PrismSpace or OS media keys. "
-                        "If asked to play a song/video by name without a URL/path, first search via `search_web` (or `browser_navigate` on Google) to get the real watch/media URL, then call `play_media`.\n"
+                        "QUERY RULE: NEVER pass raw user prompt wording, typos, or format words (like 'sheets for billionairs', 'create an excel sheet', 'make a pdf') into `search_web` or browser search — translate intent into crisp, typo-corrected, high-signal search keywords (3–7 words, e.g. 'world richest billionaires net worth Forbes'). "
+                        "Note: Obscura is headless and cannot play audio/video itself—use `search_web(..., search_type=\"videos\")` to find real media URLs, then call `play_media`.\n"
                         "If any page returns `[BLOCKED_BY_CAPTCHA]`, never try to solve, click through, wait out, or bypass it — immediately skip to another search result or open source.\n"
                     )
             base += "\n"
@@ -880,6 +890,10 @@ def _build_system_prompt(
         "`create_pdf_report(spec)` (renders & inspects PDF via ReportLab + PDFium), "
         "`create_excel_workbook(spec)` (builds & validates XLSX with real formulas/charts), "
         "`inspect_document(doc_id?)`.\n"
+        "- **Media & Video Playback**: `search_web(query, search_type=\"videos\")`, "
+        "`play_media(source, title?, media_type?, open_externally?)` (opens YouTube, Spotify, Netflix, and DRM sites in the user's default system browser; plays non-DRM streams, direct `.mp4`/`.mp3` files, and `archive.org` embeds in PrismSpace's built-in Media Player), "
+        "`open_in_browser(url, title?)`, "
+        "`media_control(command, target?)` (`play_pause`, `play`, `pause`, `next`, `previous`, `stop`, `volume_up`, `volume_down`, `mute`).\n"
         "- **Skills**: `read_skill(name)` to load the full `SKILL.md` guide for any listed skill.\n\n"
     )
 
@@ -3065,6 +3079,42 @@ def _run_code_workspace_sandbox(
             }
 
 
+def _resolve_video_search_url(
+    query: str,
+    *,
+    run_id: str = "default",
+    worker: str = "Agent-A",
+) -> tuple[Optional[str], str]:
+    """Search for a video/media URL for a plain-text query and return (url, title)."""
+    q = optimize_search_query(query) or query.strip()
+    if not q:
+        return None, ""
+    resp = execute_structured_search(
+        SearchRequest(query=q, search_type="videos", result_limit=6),
+        run_id=run_id,
+        worker=worker,
+        log_fn=_log,
+    )
+    items = getattr(resp, "organic_results", None)
+    if items is None and isinstance(resp, dict):
+        items = resp.get("organic_results") or resp.get("results") or []
+    for item in items or []:
+        link = (
+            item.get("link") or item.get("url")
+            if isinstance(item, dict)
+            else getattr(item, "link", None) or getattr(item, "url", None)
+        )
+        link_str = str(link or "").strip()
+        if not link_str:
+            continue
+        title_val = (
+            item.get("title") if isinstance(item, dict) else getattr(item, "title", "")
+        )
+        best = extract_best_media_url(link_str) or link_str
+        return best, str(title_val or "").strip()
+    return None, ""
+
+
 def _dispatch_tool(
     tool_call: dict,
     user_id: Optional[str] = None,
@@ -3158,7 +3208,7 @@ def _dispatch_tool(
             parts.append("(no output)")
         return "\n\n".join(parts)
 
-    # Structured Search & Extraction tools (Google default + configurable fallback)
+    # Structured Search & Extraction tools (DuckDuckGo default + Brave/Bing fallback)
     if tool in ("web_search", "search_web"):
         rid = agent_id or "default"
         try:
@@ -3274,9 +3324,33 @@ def _dispatch_tool(
         try:
             if tool == "play_media":
                 src = str(args.get("source") or args.get("url") or args.get("path") or "").strip()
+                resolved_title = str(args.get("title") or "").strip()
+                _looks_like_file_or_url = (
+                    not src
+                    or src.startswith(("http://", "https://", "file://", ".", "~"))
+                    or "/" in src
+                    or "\\" in src
+                    or bool(pathlib.Path(src).suffix)
+                    or (pathlib.Path(WORKSPACE_ROOT) / src).exists()
+                )
+                if not _looks_like_file_or_url:
+                    q = optimize_search_query(src) or src
+                    best_url, best_title = _resolve_video_search_url(
+                        q,
+                        run_id=agent_id or "default",
+                        worker=worker,
+                    )
+                    if not best_url:
+                        return json.dumps({
+                            "ok": False,
+                            "error": f"No playable video/media URL found for query '{q}'. Try searching first via search_web(query, search_type='videos').",
+                        })
+                    src = best_url
+                    if not resolved_title:
+                        resolved_title = best_title or q
                 classified = classify_media_source(
                     src,
-                    title=str(args.get("title") or ""),
+                    title=resolved_title,
                     media_type_hint=args.get("media_type"),
                     open_externally=bool(args.get("open_externally", False)),
                     workspace_root=pathlib.Path(WORKSPACE_ROOT),
@@ -4132,8 +4206,10 @@ async def _execute_swarm_graph(
         a_ref = _agents.get(aid) or {}
         td = a_ref.get("typed_decision") or {}
         is_code = _is_coding_task(request.objective) or bool(get_workspace_state(aid).get("enabled"))
+        is_media = (not is_code) and is_media_request_objective(request.objective)
         needs_tools = bool(
             is_code
+            or is_media
             or td.get("needs_tools")
             or (not td.get("skip_planning_overhead") and _needs_tools(request.objective))
         )
@@ -4143,7 +4219,16 @@ async def _execute_swarm_graph(
             "and finish with a short summary of created files and verification results (no raw code dump). "
             "Do NOT invoke `browser_*` tools or host filesystem tools."
             if is_code
-            else None
+            else (
+                "You are executing a video/media search and playback request. "
+                "Follow these exact steps:\n"
+                "1. Formulate concise search keywords (strip verbs like 'search and open a video explaining') and call `search_web(query, search_type=\"videos\")`.\n"
+                "2. Select the best direct watch URL (e.g. YouTube) or playable direct/non-DRM media URL from the results.\n"
+                "3. Immediately call `play_media(source=<url>, title=<short title>)` — PrismSpace automatically opens YouTube/DRM sites in the user's default system browser and plays non-DRM media inside the in-app Media Player.\n"
+                "4. Finish with the video title, URL, and where it was opened/played."
+                if is_media
+                else None
+            )
         )
         sys_prompt = _build_system_prompt(
             role_hint,
@@ -4345,17 +4430,24 @@ async def _execute_swarm_graph(
             latest_art = artifacts[-1] if artifacts else None
             sources_list = (doc_state.get("research") or {}).get("sources") or []
             extracted_src_n = sum(1 for s in sources_list if s.get("extraction_status") == "extracted")
+            snippet_src_n = sum(1 for s in sources_list if s.get("extraction_status") == "snippet_only")
+            usable_src_n = extracted_src_n + snippet_src_n
             agent["status"] = "completed"
             agent["graph_node"] = "document_pipeline"
             agent["resumable"] = False
             agent["execution_plan"] = finalize_plan_steps(agent.get("execution_plan"), "completed")
             agent["updated_at"] = datetime.utcnow().isoformat()
             if latest_art:
+                src_detail = (
+                    f"{extracted_src_n} full + {snippet_src_n} snippet-only / {len(sources_list)}"
+                    if snippet_src_n > 0
+                    else f"{usable_src_n}/{len(sources_list)}"
+                )
                 agent["result"] = (
                     f"Generated **{latest_art['file_name']}** ({latest_art['format'].upper()}, "
                     f"{latest_art['file_size']:,} bytes, {latest_art.get('page_count', 1)} "
                     f"{'page(s)' if doc_gen_type == 'pdf' else 'worksheet(s)'}).\n\n"
-                    f"- Verified sources used: {extracted_src_n}/{len(sources_list)}\n"
+                    f"- Verified sources used: {src_detail}\n"
                     f"- Open the **Documents** tab to inspect Preview, Generation Steps, Research Sources, and Download."
                 )
             else:
@@ -4484,6 +4576,43 @@ async def _execute_swarm_graph(
             else:
                 agent["result"] = raw_final
         else:
+            if is_media_request_objective(request.objective) and not agent.get("media_actions"):
+                try:
+                    resolved_url = extract_best_media_url(
+                        raw_final + "\n" + "\n".join(_logs.get(agent_id, []))
+                    )
+                    resolved_title = ""
+                    if not resolved_url:
+                        search_q = optimize_search_query(request.objective) or request.objective
+                        resolved_url, resolved_title = await asyncio.to_thread(
+                            _resolve_video_search_url,
+                            search_q,
+                            run_id=agent_id,
+                            worker="Agent-A",
+                        )
+                    if resolved_url:
+                        classified = classify_media_source(
+                            resolved_url,
+                            title=resolved_title,
+                            workspace_root=pathlib.Path(WORKSPACE_ROOT),
+                        )
+                        ev = enqueue_media_event({
+                            **classified,
+                            "run_id": agent_id,
+                            "worker": "Agent-A",
+                        })
+                        agent.setdefault("media_actions", []).append(ev)
+                        target_desc = ev.get("external_url") or ev.get("stream_url") or resolved_url
+                        _log(agent_id, f"[MEDIA] Dispatched '{ev.get('title')}' ({ev.get('mode')}) -> {target_desc}")
+                        if resolved_url not in (raw_final or ""):
+                            mode_note = (
+                                f"Opened **{ev.get('title') or resolved_url}** in your default system browser ({ev.get('external_url')})."
+                                if ev.get("mode") == "external_browser"
+                                else f"Playing **{ev.get('title') or resolved_url}** inside PrismSpace's Media Player."
+                            )
+                            raw_final = (f"{raw_final.rstrip()}\n\n{mode_note}" if raw_final.strip() else mode_note)
+                except Exception as media_exc:
+                    _log(agent_id, f"[MEDIA] Auto-dispatch skipped: {media_exc}")
             agent["result"] = raw_final
 
         failed_attempts = list(agent.pop("_orpo_failed_attempts", []) or [])
@@ -5765,6 +5894,132 @@ async def decision_engine_evaluate_endpoint(req: DecisionEngineRequest):
     return res
 
 
+@app.get("/api/decision-engine/models")
+async def decision_engine_models_list_endpoint(checkpoint_path: Optional[str] = None):
+    """List curated LAYA checkpoints, downloaded/imported folders, and custom distilled `.npz` weights."""
+    if not _ML_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Decision engine unavailable")
+    return await asyncio.to_thread(_list_laya_models, checkpoint_path=checkpoint_path)
+
+
+class LayaDownloadRequest(BaseModel):
+    model_id: str
+    hf_token: Optional[str] = None
+
+
+@app.post("/api/decision-engine/download")
+async def decision_engine_download_start_endpoint(req: LayaDownloadRequest):
+    """Start downloading official LAYA weights from Hugging Face Hub with progress tracking."""
+    if not _ML_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Decision engine unavailable")
+    try:
+        return await _start_laya_model_download(req.model_id, hf_token=req.hf_token)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/api/decision-engine/download/{job_id}")
+async def decision_engine_download_status_endpoint(job_id: str):
+    """Poll status/progress of a LAYA weights download job."""
+    if not _ML_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Decision engine unavailable")
+    job = _get_laya_download_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Download job not found: {job_id}")
+    return job
+
+
+@app.post("/api/decision-engine/download/{job_id}/cancel")
+async def decision_engine_download_cancel_endpoint(job_id: str):
+    """Cancel an active LAYA weights download job cleanly."""
+    if not _ML_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Decision engine unavailable")
+    job = await _cancel_laya_download_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"Download job not found: {job_id}")
+    return job
+
+
+class LayaImportRequest(BaseModel):
+    path: str
+    name: Optional[str] = None
+
+
+@app.post("/api/decision-engine/import")
+async def decision_engine_import_path_endpoint(req: LayaImportRequest):
+    """Import local LAYA checkpoint directory, archive, or distilled `.npz` weight file."""
+    if not _ML_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Decision engine unavailable")
+    try:
+        result = await asyncio.to_thread(_import_laya_weights, req.path, name=req.name)
+        from decision_engine import get_decision_engine
+        get_decision_engine().clear_cache()
+        return result
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/decision-engine/import-upload")
+async def decision_engine_import_upload_endpoint(request: Request):
+    """Import uploaded LAYA weights bytes (`.npz`, `.zip`, `.tar.gz`) without extra multipart deps."""
+    if not _ML_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Decision engine unavailable")
+    filename = str(request.headers.get("x-filename") or "weights.npz").strip()
+    model_name = request.headers.get("x-model-name")
+    payload = await request.body()
+    if not payload:
+        raise HTTPException(status_code=400, detail="Empty upload payload.")
+    if len(payload) > 256 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Uploaded archive exceeds 256 MB HTTP upload cap; use local path import instead.")
+    try:
+        result = await asyncio.to_thread(
+            _import_laya_weights_bytes,
+            filename,
+            payload,
+            name=model_name,
+        )
+        from decision_engine import get_decision_engine
+        get_decision_engine().clear_cache()
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/api/decision-engine/distilled/reset")
+async def decision_engine_reset_distilled_endpoint():
+    """Revert active distilled weights to the bundled default artifact."""
+    if not _ML_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Decision engine unavailable")
+    res = await asyncio.to_thread(_reset_active_distilled_weights)
+    from decision_engine import get_decision_engine
+    get_decision_engine().clear_cache()
+    return res
+
+
+@app.delete("/api/decision-engine/models/{model_id}")
+async def decision_engine_delete_model_endpoint(model_id: str):
+    """Remove a downloaded/imported LAYA model from managed storage."""
+    if not _ML_AVAILABLE:
+        raise HTTPException(status_code=503, detail="Decision engine unavailable")
+    try:
+        res = await asyncio.to_thread(_delete_laya_model, model_id)
+        from decision_engine import get_decision_engine
+        get_decision_engine().clear_cache()
+        return res
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 # ---------------------------------------------------------------------------
 # ORPO Reward Model & Mistake-Avoidance Memory API
 # ---------------------------------------------------------------------------
@@ -5789,7 +6044,7 @@ async def search_config_update_endpoint(req: dict):
 
 @app.post("/api/search/query")
 async def search_query_endpoint(req: SearchRequest):
-    """Execute a structured SERP search (Google default + automatic fallback)."""
+    """Execute a structured SERP search (DuckDuckGo default + automatic fallback)."""
     resp = await asyncio.to_thread(execute_structured_search, req)
     return resp.model_dump()
 
@@ -6845,6 +7100,11 @@ async def voice_play_native_endpoint(request: Request):
         return await asyncio.to_thread(play_wav_native, wav_bytes)
     except VoiceError as exc:
         raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code})
+
+
+@app.post("/api/voice/stop-playback")
+async def voice_stop_playback_endpoint():
+    return await asyncio.to_thread(stop_wav_native)
 
 
 @app.get("/api/media/events")

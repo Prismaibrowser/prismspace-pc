@@ -23,6 +23,8 @@ import {
   RefreshCw,
   ShieldAlert,
   Sparkles,
+  ThumbsDown,
+  ThumbsUp,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -89,12 +91,20 @@ export function DocumentWorkspace({
   agent,
   documentState,
   onStateUpdated,
+  feedbackRating,
+  onRateFeedback,
+  submittingFeedback = false,
 }: {
   agent: SwarmAgent;
   documentState: AgentDocumentState | null;
   onStateUpdated?: (next: AgentDocumentState) => void;
+  feedbackRating?: 'good' | 'bad';
+  onRateFeedback?: (rating: 'good' | 'bad', note?: string) => Promise<void> | void;
+  submittingFeedback?: boolean;
 }) {
   const [subtab, setSubtab] = useState<DocSubtab>('preview');
+  const [flaggingDoc, setFlaggingDoc] = useState(false);
+  const [docFlagNote, setDocFlagNote] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
   const [zoom, setZoom] = useState(100);
   const [pageImgUrl, setPageImgUrl] = useState<string | null>(null);
@@ -249,6 +259,41 @@ export function DocumentWorkspace({
               <Loader2 className="size-3 animate-spin" />
               Running
             </span>
+          )}
+          {activeArtifact && onRateFeedback && (
+            <div className="ml-1 flex items-center gap-1">
+              <button
+                type="button"
+                disabled={submittingFeedback}
+                onClick={() => {
+                  setFlaggingDoc(false);
+                  void onRateFeedback('good');
+                }}
+                className={cn(
+                  'inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer',
+                  feedbackRating === 'good'
+                    ? 'border-[#00df81]/45 bg-[#00df81]/15 text-[#00df81]'
+                    : 'border-white/[0.1] bg-white/[0.04] text-white/70 hover:bg-white/[0.09] hover:text-white',
+                )}
+                title="Helpful result (trains ORPO model)"
+              >
+                <ThumbsUp className="size-3" />
+              </button>
+              <button
+                type="button"
+                disabled={submittingFeedback}
+                onClick={() => setFlaggingDoc((prev) => !prev)}
+                className={cn(
+                  'inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors cursor-pointer',
+                  feedbackRating === 'bad' || flaggingDoc
+                    ? 'border-[#ff453a]/45 bg-[#ff453a]/15 text-[#ff6961]'
+                    : 'border-white/[0.1] bg-white/[0.04] text-white/70 hover:bg-white/[0.09] hover:text-white',
+                )}
+                title="Needs improvement (saves mistake rule to ORPO)"
+              >
+                <ThumbsDown className="size-3" />
+              </button>
+            </div>
           )}
         </div>
 
@@ -866,6 +911,81 @@ export function DocumentWorkspace({
                     </div>
                   )}
                 </div>
+
+                {/* ORPO Feedback Card after document output */}
+                {onRateFeedback && (
+                  <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-4 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-semibold text-white">Was this document helpful?</p>
+                        <p className="text-[11px] text-white/50">
+                          Your rating feeds directly into ORPO learning so future agent outputs improve.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={submittingFeedback}
+                          onClick={() => {
+                            setFlaggingDoc(false);
+                            void onRateFeedback('good');
+                          }}
+                          className={cn(
+                            'inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors cursor-pointer',
+                            feedbackRating === 'good'
+                              ? 'border-[#00df81]/45 bg-[#00df81]/15 text-[#00df81]'
+                              : 'border-white/[0.1] bg-white/[0.05] text-white/80 hover:bg-white/[0.1]',
+                          )}
+                        >
+                          <ThumbsUp className="size-3.5" />
+                          Helpful
+                        </button>
+                        <button
+                          type="button"
+                          disabled={submittingFeedback}
+                          onClick={() => setFlaggingDoc((prev) => !prev)}
+                          className={cn(
+                            'inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors cursor-pointer',
+                            feedbackRating === 'bad' || flaggingDoc
+                              ? 'border-[#ff453a]/45 bg-[#ff453a]/15 text-[#ff6961]'
+                              : 'border-white/[0.1] bg-white/[0.05] text-white/80 hover:bg-white/[0.1]',
+                          )}
+                        >
+                          <ThumbsDown className="size-3.5" />
+                          Needs Work
+                        </button>
+                      </div>
+                    </div>
+
+                    {flaggingDoc && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          setFlaggingDoc(false);
+                          const note = docFlagNote.trim();
+                          setDocFlagNote('');
+                          void onRateFeedback('bad', note);
+                        }}
+                        className="flex items-center gap-2 rounded-lg border border-[#ff453a]/25 bg-[#ff453a]/[0.06] p-2"
+                      >
+                        <input
+                          type="text"
+                          value={docFlagNote}
+                          onChange={(e) => setDocFlagNote(e.target.value)}
+                          placeholder="What went wrong or was missing? (optional)"
+                          className="min-w-0 flex-1 bg-transparent px-2 text-xs text-white placeholder:text-white/40 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          disabled={submittingFeedback}
+                          className="inline-flex h-7 items-center rounded-md bg-[#ff453a] px-3 text-xs font-medium text-white hover:opacity-90 cursor-pointer"
+                        >
+                          Save to ORPO
+                        </button>
+                      </form>
+                    )}
+                  </div>
+                )}
               </>
             )}
           </div>

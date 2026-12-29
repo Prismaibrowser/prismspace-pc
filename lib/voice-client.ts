@@ -401,19 +401,138 @@ export async function cancelNativeVoiceCapture(): Promise<void> {
   await prismFetch('/api/agent-swarm/voice/capture/cancel', { method: 'POST' }).catch(() => undefined);
 }
 
-export async function playWavNative(wavBytes: ArrayBuffer): Promise<void> {
-  const res = await prismFetch('/api/agent-swarm/voice/play', {
-    method: 'POST',
-    headers: { 'Content-Type': 'audio/wav' },
-    body: wavBytes,
-  });
-  if (!res.ok) {
-    const data = await res.json().catch(() => null);
-    throw new Error(
-      data?.detail?.message ||
-        (typeof data?.detail === 'string' ? data.detail : null) ||
-        `Native audio playback failed (${res.status})`,
-    );
+export async function playWavNative(wavBytes: ArrayBuffer, signal?: AbortSignal): Promise<void> {
+  const onAbort = () => {
+    void stopNativePlayback();
+  };
+  if (signal) {
+    if (signal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+  try {
+    const res = await prismFetch('/api/agent-swarm/voice/play', {
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+      body: wavBytes,
+      signal,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new Error(
+        data?.detail?.message ||
+          (typeof data?.detail === 'string' ? data.detail : null) ||
+          `Native audio playback failed (${res.status})`,
+      );
+    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+export async function stopNativePlayback(): Promise<void> {
+  await prismFetch('/api/agent-swarm/voice/stop-playback', { method: 'POST' }).catch(() => undefined);
+}
+
+/**
+ * Play synthesized WAV audio reliably across WebView and browser runtimes.
+ * On Tauri Linux (WebKitGTK), native PipeWire/PulseAudio/ALSA playback avoids silent WebAudio sinks.
+ */
+export async function playWavReliable(
+  wavBytes: ArrayBuffer,
+  opts?: {
+    signal?: AbortSignal;
+    ctxRef?: { current: AudioContext | null };
+    sourceRef?: { current: AudioBufferSourceNode | null };
+    onAnalyser?: (analyser: AnalyserNode | null) => void;
+  },
+): Promise<void> {
+  const signal = opts?.signal;
+  if (signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const isDesktopWebview =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__);
+  const preferNativeLinux =
+    isDesktopWebview &&
+    typeof navigator !== 'undefined' &&
+    /linux/i.test(navigator.platform || '');
+
+  if (preferNativeLinux) {
+    opts?.onAnalyser?.(null);
+    await playWavNative(wavBytes, signal);
+    return;
+  }
+
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx =
+      opts?.ctxRef?.current && opts.ctxRef.current.state !== 'closed'
+        ? opts.ctxRef.current
+        : new AudioCtx();
+    if (opts?.ctxRef) {
+      opts.ctxRef.current = ctx;
+    }
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    const audioBuffer = await ctx.decodeAudioData(wavBytes.slice(0));
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuffer;
+      src.connect(analyser);
+      analyser.connect(ctx.destination);
+      if (opts?.sourceRef) {
+        opts.sourceRef.current = src;
+      }
+      opts?.onAnalyser?.(analyser);
+
+      let settled = false;
+      const maxWaitMs = Math.max(1500, Math.round(audioBuffer.duration * 1000 + 1200));
+      const watchdog = window.setTimeout(() => finalize(), maxWaitMs);
+
+      const finalize = (err?: unknown) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(watchdog);
+        signal?.removeEventListener('abort', onAbort);
+        if (opts?.sourceRef) {
+          opts.sourceRef.current = null;
+        }
+        opts?.onAnalyser?.(null);
+        try {
+          src.onended = null;
+          src.stop();
+          src.disconnect();
+        } catch {
+          // ignore
+        }
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const onAbort = () => finalize(new DOMException('Aborted', 'AbortError'));
+      signal?.addEventListener('abort', onAbort, { once: true });
+      src.onended = () => finalize();
+      src.start(0);
+    });
+  } catch (err) {
+    if ((err as Error)?.name === 'AbortError' || signal?.aborted) {
+      throw err;
+    }
+    opts?.onAnalyser?.(null);
+    await playWavNative(wavBytes, signal);
   }
 }
 

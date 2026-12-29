@@ -110,42 +110,43 @@ class ObscuraSearchTests(unittest.TestCase):
             os.environ["PRISM_DATA_DIR"] = cls._prev_data
         cls._tmp.cleanup()
 
-    def test_google_is_default_and_urls_are_not_forced_to_bing(self):
+    def test_duckduckgo_is_default_and_google_search_is_blocked_for_agents(self):
         cfg = browser_agent.get_search_runtime_config()
-        self.assertEqual(cfg["default_engine"], "google")
+        self.assertEqual(cfg["default_engine"], "duckduckgo")
 
         default_url = browser_agent.build_search_engine_url("local llm inference")
-        self.assertTrue(default_url.startswith("https://www.google.com/search?"))
+        self.assertTrue(default_url.startswith("https://html.duckduckgo.com/html/?"))
         self.assertIn("q=local+llm+inference", default_url)
 
-        in_url = browser_agent.build_search_engine_url("ai news", engine="google", region="in")
-        self.assertTrue(in_url.startswith("https://www.google.co.in/search?"))
+        # Agent attempts to use google / google_scholar are remapped away from Google CAPTCHAs
+        mapped_google = browser_agent.build_search_engine_url("ai news", engine="google", region="in")
+        self.assertTrue(mapped_google.startswith("https://html.duckduckgo.com/html/?"))
 
         scholar_url = browser_agent.build_search_engine_url("ORPO preference optimization", engine="google_scholar")
-        self.assertTrue(scholar_url.startswith("https://scholar.google.com/scholar?"))
+        self.assertTrue(scholar_url.startswith("https://html.duckduckgo.com/html/?"))
 
-        # Preserve explicit engine URLs without forcing Bing
+        # Direct agent navigation to Google Search URLs is redirected away from CAPTCHA gates
         self.assertEqual(
             browser_agent._normalize_url("https://www.google.com/search?q=test"),
-            "https://www.google.com/search?q=test",
+            "https://html.duckduckgo.com/html/?q=test&kl=us-en",
         )
         self.assertEqual(
             browser_agent._normalize_url("https://search.brave.com/search?q=test"),
             "https://search.brave.com/search?q=test",
         )
-        # Bare non-URL text resolves to default Google search
+        # Bare non-URL text resolves to default DuckDuckGo search
         self.assertTrue(
-            browser_agent._normalize_url("open weight models").startswith("https://www.google.com/search?")
+            browser_agent._normalize_url("open weight models").startswith("https://html.duckduckgo.com/html/?")
         )
 
     def test_structured_serp_fallback_dedup_and_page_extraction(self):
         base = f"http://127.0.0.1:{self._port}"
-        # Simulate primary Google returning empty and Brave returning real results
+        # Simulate primary DuckDuckGo returning empty and Brave returning real results
         def _fake_obscura_adapter(req, eng, lang, reg, **_kw):
-            if eng == "google":
+            if eng == "duckduckgo":
                 return (
                     search_adapter.SearchResponse(
-                        search_metadata={"status": "error", "request_id": "s1", "query": req.query, "engine": "google", "timestamp": "2026-12-29T00:00:00Z", "duration_ms": 12, "result_count": 0, "language": lang},
+                        search_metadata={"status": "error", "request_id": "s1", "query": req.query, "engine": "duckduckgo", "timestamp": "2026-12-29T00:00:00Z", "duration_ms": 12, "result_count": 0, "language": lang},
                         search_information={"query_displayed": req.query, "total_results": None, "results_state": "blocked"},
                         errors=["blocked_captcha"],
                     ),
@@ -182,7 +183,7 @@ class ObscuraSearchTests(unittest.TestCase):
                 search_adapter.SearchRequest(query="test fallback", bypass_cache=True),
             )
             self.assertEqual(resp.search_metadata["engine"], "brave")
-            self.assertEqual(resp.search_metadata["fallback_from"], "google")
+            self.assertEqual(resp.search_metadata["fallback_from"], "duckduckgo")
             self.assertIsNone(resp.search_information["total_results"])
 
             multi = search_adapter.execute_multi_engine_search(
@@ -206,17 +207,56 @@ class ObscuraSearchTests(unittest.TestCase):
             body_text = r_prov.text
             self.assertNotIn("super-secret-serpapi-key-123", body_text)
             payload = r_prov.json()
-            self.assertEqual(payload["config"]["default_engine"], "google")
+            self.assertEqual(payload["config"]["default_engine"], "duckduckgo")
             self.assertTrue(payload["optional_apis"][0]["configured"])
 
         r_cfg = self._client.post("/api/search/config", json={"default_engine": "brave", "region": "uk"})
         self.assertEqual(r_cfg.status_code, 200)
         self.assertEqual(r_cfg.json()["default_engine"], "brave")
 
-        # Restore Google default
-        r_reset = self._client.post("/api/search/config", json={"default_engine": "google", "region": "us"})
-        self.assertEqual(r_reset.status_code, 200)
-        self.assertEqual(r_reset.json()["default_engine"], "google")
+        # Attempting to configure google remaps to duckduckgo cleanly
+        r_google = self._client.post("/api/search/config", json={"default_engine": "google", "region": "us"})
+        self.assertEqual(r_google.status_code, 200)
+        self.assertEqual(r_google.json()["default_engine"], "duckduckgo")
+
+    def test_smart_query_optimization_and_serp_url_unwrapping(self):
+        import base64
+        import research_engine
+
+        # Conversational wrapper & typos are cleaned before searching
+        q1 = browser_agent.optimize_search_query("sheets for billionairs")
+        self.assertNotIn("sheets", q1.lower())
+        self.assertIn("billionaires", q1.lower())
+        self.assertIn("net worth", q1.lower())
+
+        q2 = browser_agent.optimize_search_query(
+            "Create an excel sheet with top richest people list with their details"
+        )
+        self.assertNotIn("excel", q2.lower())
+        self.assertNotIn("details", q2.lower())
+        self.assertIn("top richest people", q2.lower())
+
+        # Plain queries stay untouched
+        self.assertEqual(browser_agent.optimize_search_query("open weight models"), "open weight models")
+
+        # Research plan avoids bogus 'official documentation overview' on ranking prompts
+        plan = research_engine.build_research_plan("sheets for billionairs", output_format="excel")
+        self.assertTrue(plan.requires_external_research)
+        self.assertTrue(all("official documentation" not in q.lower() for q in plan.queries))
+        self.assertTrue(any("billionaires" in q.lower() for q in plan.queries))
+
+        # Bing /ck/a, DuckDuckGo /l/?uddg=, Google /url?q=, and Yahoo RU= unwrap to real targets
+        target = "https://en.wikipedia.org/wiki/The_World%27s_Billionaires"
+        b64 = base64.urlsafe_b64encode(target.encode("utf-8")).decode("ascii").rstrip("=")
+        self.assertEqual(browser_agent.unwrap_serp_url(f"https://www.bing.com/ck/a?!&&u=a1{b64}"), target)
+        self.assertEqual(
+            browser_agent.unwrap_serp_url("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fforbes.com%2Fbillionaires%2F"),
+            "https://forbes.com/billionaires/",
+        )
+        self.assertEqual(
+            browser_agent.unwrap_serp_url("https://www.google.com/url?q=https://example.org/data&sa=U"),
+            "https://example.org/data",
+        )
 
 
 if __name__ == "__main__":

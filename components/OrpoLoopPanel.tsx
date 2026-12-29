@@ -9,18 +9,20 @@ import toast from 'react-hot-toast';
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   BarChart3,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Cpu,
-  FlaskConical,
   GitCompare,
   Play,
   RefreshCw,
   ShieldAlert,
   Sparkles,
+  ThumbsDown,
   ThumbsUp,
+  TrendingUp,
   XCircle,
 } from 'lucide-react';
 import {
@@ -31,6 +33,7 @@ import {
   rejectOrpoCandidate,
   runOrpoEvaluation,
   runOrpoReplaySimulation,
+  submitOrpoFeedback,
   validateOrpoTrainingDryRun,
   type OrpoCandidateRecord,
   type OrpoDashboardData,
@@ -39,6 +42,7 @@ import {
   type OrpoTracedRunSummary,
 } from '@/lib/agent-swarm-client';
 import {
+  computeBeginnerProjection,
   deriveDashboardViewStatus,
   getLifecycleBadgeMeta,
 } from '@/lib/orpo-ui-state';
@@ -47,6 +51,8 @@ import { cn } from '@/lib/utils';
 interface OrpoLoopPanelProps {
   initialRunId?: string | null;
   backendOnline: boolean | null;
+  feedbackByRun?: Record<string, 'good' | 'bad'>;
+  onFeedbackRecorded?: (runId: string, rating: 'good' | 'bad') => void;
 }
 
 const FRIENDLY_STAGE: Record<
@@ -169,17 +175,18 @@ function formatFriendlyBlocker(rawError: string | null | undefined): string | nu
 }
 
 function QualityHistoryChart({
-  runs,
+  runs = [],
   selectedRunId,
   onSelectRun,
 }: {
-  runs: OrpoTracedRunSummary[];
+  runs?: OrpoTracedRunSummary[];
   selectedRunId: string | null;
   onSelectRun: (runId: string) => void;
 }) {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
 
-  const ordered = useMemo(() => [...runs].slice(0, 12).reverse(), [runs]);
+  const safeRuns = Array.isArray(runs) ? runs : [];
+  const ordered = useMemo(() => [...safeRuns].slice(0, 12).reverse(), [safeRuns]);
   const evaluated = ordered.filter((r) => typeof r.latest_evaluation?.score === 'number');
 
   const avgScore = useMemo(() => {
@@ -304,15 +311,19 @@ function QualityHistoryChart({
 function LearningReadinessChart({
   splits,
 }: {
-  splits: OrpoDashboardData['lifecycle']['splits'];
+  splits?: OrpoDashboardData['lifecycle']['splits'] | null;
 }) {
-  const validTotal = splits.train + splits.validation + splits.holdout;
-  const totalWithInvalid = validTotal + splits.invalid_excluded;
+  const train = Number(splits?.train ?? 0);
+  const validation = Number(splits?.validation ?? 0);
+  const holdout = Number(splits?.holdout ?? 0);
+  const invalidExcluded = Number(splits?.invalid_excluded ?? 0);
+  const validTotal = train + validation + holdout;
+  const totalWithInvalid = validTotal + invalidExcluded;
   const segments = [
-    { key: 'train', label: 'Learning examples', value: splits.train, color: '#00df81' },
-    { key: 'validation', label: 'Practice check', value: splits.validation, color: '#38bdf8' },
-    { key: 'holdout', label: 'Final test', value: splits.holdout, color: '#fbbf24' },
-    { key: 'invalid', label: 'Skipped', value: splits.invalid_excluded, color: '#64748b' },
+    { key: 'train', label: 'Learning examples', value: train, color: '#00df81' },
+    { key: 'validation', label: 'Practice check', value: validation, color: '#38bdf8' },
+    { key: 'holdout', label: 'Final test', value: holdout, color: '#fbbf24' },
+    { key: 'invalid', label: 'Skipped', value: invalidExcluded, color: '#64748b' },
   ];
 
   const goalPairs = 2;
@@ -462,7 +473,19 @@ function BeforeAfterComparisonBars({
   );
 }
 
-export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPanelProps) {
+function formatTimestampSafe(ts: string | null | undefined): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString();
+}
+
+export function OrpoLoopPanel({
+  initialRunId = null,
+  backendOnline,
+  feedbackByRun = {},
+  onFeedbackRecorded,
+}: OrpoLoopPanelProps) {
   const [data, setData] = useState<OrpoDashboardData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -475,6 +498,8 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
   const [adHocReplay, setAdHocReplay] = useState<OrpoReplayReport | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [showTechDetails, setShowTechDetails] = useState(false);
+  const [flaggingRunId, setFlaggingRunId] = useState<string | null>(null);
+  const [flagNote, setFlagNote] = useState('');
 
   const refreshDashboard = useCallback(async () => {
     setLoading(true);
@@ -483,15 +508,13 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
       setData(next);
       setError(null);
       setFetchedAtMs(Date.now());
-      if (!selectedRunId && next.runs.length > 0) {
-        setSelectedRunId(next.runs[0].run_id);
-      }
+      setSelectedRunId((cur) => cur || (next.runs.length > 0 ? next.runs[0].run_id : null));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setLoading(false);
     }
-  }, [selectedRunId]);
+  }, []);
 
   useEffect(() => {
     void refreshDashboard();
@@ -533,6 +556,47 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
       setTraceDetail(updatedTrace);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Quality check failed');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRateRun = async (
+    run: OrpoTracedRunSummary,
+    rating: 'good' | 'bad',
+    note = '',
+  ) => {
+    setBusyAction(`rate:${run.run_id}`);
+    try {
+      const stepWithOutput = traceDetail?.run_id === run.run_id
+        ? [...(traceDetail.steps ?? [])].reverse().find((s) => s.output_summary)?.output_summary ?? ''
+        : '';
+      await submitOrpoFeedback({
+        prompt: run.objective || run.run_id,
+        rating,
+        run_id: run.run_id,
+        note: note.trim(),
+        chosen: rating === 'good' ? (stepWithOutput || `Completed run: ${run.objective}`) : '',
+        rejected: rating === 'bad' ? (stepWithOutput || `Run issues on: ${run.objective}`) : '',
+        task_mode: run.task_mode || 'general',
+        provider: run.provider,
+        model: run.model,
+      });
+      onFeedbackRecorded?.(run.run_id, rating);
+      setFlaggingRunId(null);
+      setFlagNote('');
+      toast.success(
+        rating === 'good'
+          ? 'Saved 👍 to ORPO learning memory'
+          : 'Saved 👎 so agents avoid this mistake next time',
+      );
+      await refreshDashboard();
+      if (selectedRunId === run.run_id) {
+        const updatedTrace = await getAgentRunTrace(run.run_id);
+        setTraceDetail(updatedTrace);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not save rating');
     } finally {
       setBusyAction(null);
     }
@@ -625,37 +689,40 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
   const lifecycleMeta = getLifecycleBadgeMeta(data?.lifecycle?.lifecycle_state);
   const stageMeta = FRIENDLY_STAGE[lifecycleMeta.state] || FRIENDLY_STAGE.insufficient_data;
   const friendlyBlocker = formatFriendlyBlocker(data?.lifecycle?.last_error);
+  const safeRuns = Array.isArray(data?.runs) ? data!.runs : [];
+  const safeCandidates = Array.isArray(data?.candidates) ? data!.candidates : [];
+  const projection = useMemo(() => computeBeginnerProjection(data), [data]);
 
   const flowSteps = [
     {
       num: '1',
       label: 'Run Tasks',
-      detail: data ? `${data.lifecycle.runs_traced} recorded` : '—',
-      done: (data?.lifecycle.runs_traced ?? 0) > 0,
+      detail: data ? `${data.lifecycle?.runs_traced ?? 0} recorded` : '—',
+      done: (data?.lifecycle?.runs_traced ?? 0) > 0,
     },
     {
       num: '2',
-      label: 'Check Quality',
-      detail: data ? `${data.lifecycle.evaluations_recorded} checked` : '—',
-      done: (data?.lifecycle.evaluations_recorded ?? 0) > 0,
+      label: 'Rate Output 👍 / 👎',
+      detail: data ? `${projection.totalRatings} rated · ${data.lifecycle?.evaluations_recorded ?? 0} checked` : '—',
+      done: projection.totalRatings > 0 || (data?.lifecycle?.evaluations_recorded ?? 0) > 0,
     },
     {
       num: '3',
-      label: 'Test Updates',
-      detail: data ? `${data.candidates.length} tested` : '—',
-      done: (data?.candidates.length ?? 0) > 0,
+      label: 'Test Upgrades',
+      detail: data ? `${safeCandidates.length} tested` : '—',
+      done: safeCandidates.length > 0,
     },
     {
       num: '4',
-      label: 'Apply Winner',
-      detail: data?.lifecycle.active_candidate_id ? 'Active' : 'Manual approval',
-      done: Boolean(data?.lifecycle.active_candidate_id),
+      label: 'Apply & Improve',
+      detail: data?.lifecycle?.active_candidate_id ? 'Active' : 'Your approval',
+      done: Boolean(data?.lifecycle?.active_candidate_id),
     },
   ];
 
   return (
     <div className="flex h-full min-h-0 flex-col gap-3.5 overflow-y-auto p-4">
-      {/* Header & Simple 4-Step Workflow */}
+      {/* Header & Beginner Workflow */}
       <div
         className="rounded-xl p-4"
         style={{ border: '1px solid var(--prism-border-card)', background: 'var(--prism-card)' }}
@@ -665,7 +732,7 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
             <div className="flex flex-wrap items-center gap-2">
               <Sparkles className="size-4 text-[#00df81]" />
               <h3 className="text-sm font-semibold text-white">
-                Evaluate
+                Evaluate & Improve Agents
               </h3>
               <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-slate-300">
                 <span className={cn('size-2 rounded-full', stageMeta.dot)} />
@@ -693,7 +760,7 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
               onClick={() => void handleRunReplay()}
               disabled={busyAction !== null || backendOnline === false}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 text-xs font-medium text-white/85 transition-colors hover:bg-white/[0.1] disabled:opacity-45 cursor-pointer"
-              title="Re-run past tasks in safe offline mode"
+              title="Re-run past tasks safely offline to measure progress"
             >
               <Play className="size-3.5 text-sky-400" />
               {busyAction === 'replay' ? 'Testing...' : 'Test Past Runs'}
@@ -703,20 +770,10 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
               onClick={() => void handleProposeCandidate()}
               disabled={busyAction !== null || backendOnline === false}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#00df81] px-3 text-xs font-semibold text-[#06190e] transition-opacity hover:opacity-90 disabled:opacity-45 cursor-pointer"
-              title="Test whether an improvement raises scores before applying"
+              title="Use your 👍 / 👎 ratings to test safer agent rules before applying"
             >
               <GitCompare className="size-3.5" />
-              {busyAction === 'propose' ? 'Testing...' : 'Find Improvements'}
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleDryRunTrain()}
-              disabled={busyAction !== null || backendOnline === false}
-              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/10 bg-white/[0.05] px-3 text-xs font-medium text-white/80 transition-colors hover:bg-white/[0.1] disabled:opacity-45 cursor-pointer"
-              title="Verify feedback examples are ready for learning"
-            >
-              <FlaskConical className="size-3.5 text-amber-300" />
-              {busyAction === 'dry-run' ? 'Checking...' : 'Check Feedback Data'}
+              {busyAction === 'propose' ? 'Testing...' : 'Improve Agents'}
             </button>
             <button
               type="button"
@@ -765,7 +822,7 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
       {/* Loading / Error states */}
       {viewStatus === 'loading' && (
         <div className="rounded-xl border border-white/10 bg-white/[0.03] p-6 text-center text-xs text-slate-400">
-          Loading run history and quality charts...
+          Loading run history and quality projection...
         </div>
       )}
 
@@ -787,26 +844,107 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
 
       {data && (
         <>
+          {/* Beginner Quality Projection Card */}
+          <div className="rounded-xl border border-white/[0.08] bg-white/[0.025] p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <TrendingUp className="size-4 text-[#00df81]" />
+                  <h4 className="text-xs font-semibold text-white">Simple Quality Projection</h4>
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  {projection.nextStepHint}
+                </p>
+              </div>
+              <div className="flex items-center gap-3 text-[11px]">
+                <span className="inline-flex items-center gap-1 rounded-md border border-[#00df81]/25 bg-[#00df81]/10 px-2 py-1 text-[#00df81]">
+                  <ThumbsUp className="size-3" />
+                  {projection.ratedGood} Helpful
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-md border border-rose-400/25 bg-rose-500/10 px-2 py-1 text-rose-300">
+                  <ThumbsDown className="size-3" />
+                  {projection.ratedBad} Needs Work
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="rounded-lg border border-white/[0.07] bg-black/25 p-3">
+                <div className="text-[11px] text-slate-400">Current Average Score</div>
+                <div className="mt-1 font-mono text-xl font-semibold text-white tabular-nums">
+                  {projection.avgScorePct !== null ? `${projection.avgScorePct}%` : 'No scores yet'}
+                </div>
+                <div className="mt-1 text-[10.5px] text-slate-400">
+                  {projection.passRatePct !== null
+                    ? `${projection.passRatePct}% of ${projection.evaluatedCount} checked run(s) passed`
+                    : 'Run a task or click Check Quality below'}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-white/[0.07] bg-black/25 p-3 sm:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="text-slate-300 font-medium">
+                    Where Your Agents Are Headed
+                  </span>
+                  <span className="text-[10.5px] text-slate-400">
+                    {projection.projectedLabel}
+                  </span>
+                </div>
+
+                <div className="mt-2.5 space-y-2">
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <span className="w-20 text-slate-400 shrink-0">Today</span>
+                    <div className="h-2 flex-1 overflow-hidden rounded-full bg-white/[0.08]">
+                      <div
+                        className="h-full rounded-full bg-slate-400 transition-all"
+                        style={{ width: `${Math.max(4, projection.avgScorePct ?? 10)}%` }}
+                      />
+                    </div>
+                    <span className="w-10 text-right font-mono text-slate-200 tabular-nums">
+                      {projection.avgScorePct !== null ? `${projection.avgScorePct}%` : '—'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2 text-[11px]">
+                    <span className="w-20 text-[#00df81] shrink-0 flex items-center gap-1">
+                      <ArrowRight className="size-3" />
+                      {projection.projectedIsVerified ? 'Tested' : 'Projected'}
+                    </span>
+                    <div className="h-2 flex-1 overflow-hidden rounded-full bg-white/[0.08]">
+                      <div
+                        className="h-full rounded-full bg-[#00df81] transition-all"
+                        style={{ width: `${Math.max(4, projection.projectedPct ?? 25)}%` }}
+                      />
+                    </div>
+                    <span className="w-10 text-right font-mono text-[#00df81] tabular-nums">
+                      {projection.projectedPct !== null ? `${projection.projectedPct}%` : '—'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
           {/* Visual Graphs Row: Score History + Learning Readiness */}
           <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-12">
             <div className="lg:col-span-7">
               <QualityHistoryChart
-                runs={data.runs}
+                runs={safeRuns}
                 selectedRunId={selectedRunId}
                 onSelectRun={setSelectedRunId}
               />
             </div>
             <div className="lg:col-span-5">
-              <LearningReadinessChart splits={data.lifecycle.splits} />
+              <LearningReadinessChart splits={data.lifecycle?.splits} />
             </div>
           </div>
 
           {/* Safe Test Preview Card */}
-          {adHocReplay && (
+          {adHocReplay && adHocReplay.metrics && (
             <div className="rounded-xl border border-sky-400/25 bg-sky-500/[0.06] p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-semibold text-sky-200">
-                  Safe Offline Test ({adHocReplay.total_cases} case{adHocReplay.total_cases === 1 ? '' : 's'})
+                  Safe Offline Test ({adHocReplay.total_cases ?? 0} case{(adHocReplay.total_cases ?? 0) === 1 ? '' : 's'})
                 </div>
                 <span
                   className={cn(
@@ -814,8 +952,8 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                     adHocReplay.gate_passed ? 'text-[#00df81]' : 'text-rose-300',
                   )}
                 >
-                  {adHocReplay.gate_passed ? 'Passed' : 'Did not pass'} ({adHocReplay.metrics.score_delta >= 0 ? '+' : ''}
-                  {Math.round(adHocReplay.metrics.score_delta * 100)}%)
+                  {adHocReplay.gate_passed ? 'Passed' : 'Did not pass'} ({(adHocReplay.metrics.score_delta ?? 0) >= 0 ? '+' : ''}
+                  {Math.round((adHocReplay.metrics.score_delta ?? 0) * 100)}%)
                 </span>
               </div>
               <BeforeAfterComparisonBars
@@ -838,19 +976,24 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                   <Activity className="size-4 text-[#00df81]" />
                   <h4 className="text-xs font-semibold text-white">Recent Agent Runs</h4>
                 </div>
-                <span className="text-[11px] text-slate-400">{data.runs.length} total</span>
+                <span className="text-[11px] text-slate-400">{safeRuns.length} total</span>
               </div>
 
-              {data.runs.length === 0 ? (
+              {safeRuns.length === 0 ? (
                 <p className="py-6 text-center text-xs text-slate-400">
                   No runs recorded yet.
                 </p>
               ) : (
-                <div className="max-h-[340px] space-y-2 overflow-y-auto pr-1">
-                  {data.runs.map((run) => {
+                <div className="max-h-[360px] space-y-2 overflow-y-auto pr-1">
+                  {safeRuns.map((run) => {
                     const isSelected = run.run_id === selectedRunId;
                     const ev = run.latest_evaluation;
                     const duration = formatDurationHuman(run.duration_ms);
+                    const userSigRating = ev?.provenance_kind === 'user_feedback'
+                      ? (ev.passed ? 'good' : 'bad')
+                      : undefined;
+                    const currentRating = feedbackByRun[run.run_id] || userSigRating;
+                    const isFlagging = flaggingRunId === run.run_id;
                     return (
                       <div
                         key={run.run_id}
@@ -892,26 +1035,81 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                           <span>· {run.trace_count} steps</span>
                           {duration && <span>· {duration}</span>}
                         </div>
-                        <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px]">
+                        <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
                           {ev ? (
                             <span className={ev.passed ? 'text-[#00df81]' : 'text-rose-300'}>
                               {ev.passed ? 'Passed' : 'Needs work'} · {formatScorePct(ev.score)}
                             </span>
                           ) : (
-                            <span className="text-slate-500">Not checked yet</span>
+                            <span className="text-slate-500">Not rated yet</span>
                           )}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleEvaluateRun(run.run_id);
-                            }}
-                            disabled={busyAction === `eval:${run.run_id}`}
-                            className="rounded border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-200 hover:bg-white/10 cursor-pointer"
-                          >
-                            Check Quality
-                          </button>
+                          <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              onClick={() => void handleRateRun(run, 'good')}
+                              disabled={busyAction === `rate:${run.run_id}`}
+                              className={cn(
+                                'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer',
+                                currentRating === 'good'
+                                  ? 'border-[#00df81]/50 bg-[#00df81]/15 text-[#00df81]'
+                                  : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10',
+                              )}
+                              title="Rate helpful (saves to ORPO)"
+                            >
+                              <ThumbsUp className="size-2.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFlaggingRunId((cur) => (cur === run.run_id ? null : run.run_id));
+                                setFlagNote('');
+                              }}
+                              disabled={busyAction === `rate:${run.run_id}`}
+                              className={cn(
+                                'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors cursor-pointer',
+                                currentRating === 'bad' || isFlagging
+                                  ? 'border-rose-400/50 bg-rose-500/15 text-rose-300'
+                                  : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/10',
+                              )}
+                              title="Rate needs work (saves mistake rule to ORPO)"
+                            >
+                              <ThumbsDown className="size-2.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleEvaluateRun(run.run_id)}
+                              disabled={busyAction === `eval:${run.run_id}`}
+                              className="rounded border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[10px] text-slate-200 hover:bg-white/10 cursor-pointer"
+                            >
+                              Check Quality
+                            </button>
+                          </div>
                         </div>
+                        {isFlagging && (
+                          <form
+                            onClick={(e) => e.stopPropagation()}
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void handleRateRun(run, 'bad', flagNote);
+                            }}
+                            className="mt-2 flex items-center gap-1.5 rounded-md border border-rose-400/25 bg-rose-500/[0.07] p-1.5"
+                          >
+                            <input
+                              type="text"
+                              value={flagNote}
+                              onChange={(e) => setFlagNote(e.target.value)}
+                              placeholder="What went wrong? (optional)"
+                              className="min-w-0 flex-1 bg-transparent px-1.5 text-[11px] text-white placeholder:text-white/40 focus:outline-none"
+                            />
+                            <button
+                              type="submit"
+                              disabled={busyAction === `rate:${run.run_id}`}
+                              className="rounded bg-rose-500 px-2 py-0.5 text-[10px] font-medium text-white hover:opacity-90 cursor-pointer"
+                            >
+                              Save
+                            </button>
+                          </form>
+                        )}
                       </div>
                     );
                   })}
@@ -930,14 +1128,14 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                 </h4>
                 {traceDetail && (
                   <span className="text-[11px] text-slate-400">
-                    {traceDetail.steps.length} steps
+                    {(traceDetail.steps ?? []).length} steps
                   </span>
                 )}
               </div>
 
               {traceLoading ? (
                 <p className="py-6 text-center text-xs text-slate-400">Loading steps...</p>
-              ) : !traceDetail || traceDetail.steps.length === 0 ? (
+              ) : !traceDetail || (traceDetail.steps ?? []).length === 0 ? (
                 <p className="py-6 text-center text-xs text-slate-400">
                   Pick a run on the left to see each action it took.
                 </p>
@@ -965,14 +1163,15 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                     </div>
                   )}
 
-                  <div className="max-h-[260px] space-y-1.5 overflow-y-auto pr-1">
-                    {traceDetail.steps.map((step) => {
+                  <div className="max-h-[280px] space-y-1.5 overflow-y-auto pr-1">
+                    {(traceDetail.steps ?? []).map((step) => {
                       const stepDur = formatDurationHuman(step.latency_ms);
                       const summary = formatStepPreview(
                         step.error_text,
                         step.output_summary,
                         step.input_summary,
                       );
+                      const tsText = formatTimestampSafe(step.ts);
                       return (
                         <div
                           key={step.seq}
@@ -994,7 +1193,7 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                             </div>
                             <div className="flex items-center gap-2 text-[10px] text-slate-500">
                               {stepDur && <span>{stepDur}</span>}
-                              <span>{new Date(step.ts).toLocaleTimeString()}</span>
+                              {tsText && <span>{tsText}</span>}
                             </div>
                           </div>
                           {summary && (
@@ -1019,23 +1218,24 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
             <div className="mb-3 flex items-center justify-between gap-2">
               <div>
                 <h4 className="text-xs font-semibold text-white">
-                  Suggested Improvements
+                  Agent Upgrades (Before & After)
                 </h4>
                 <p className="text-[11px] text-slate-400">
                   Tested safely offline before you decide to apply them.
                 </p>
               </div>
-              <span className="text-[11px] text-slate-400">{data.candidates.length} tested</span>
+              <span className="text-[11px] text-slate-400">{safeCandidates.length} tested</span>
             </div>
 
-            {data.candidates.length === 0 ? (
+            {safeCandidates.length === 0 ? (
               <p className="py-4 text-center text-xs text-slate-400">
-                No updates tested yet. Click <strong className="text-white">Find Improvements</strong> above once you have enough runs.
+                No updates tested yet. Click <strong className="text-white">Improve Agents</strong> above once you have rated a couple of runs.
               </p>
             ) : (
               <div className="space-y-2.5">
-                {data.candidates.map((cand) => {
-                  const m = cand.replay_summary.metrics;
+                {safeCandidates.map((cand) => {
+                  const m = cand.replay_summary?.metrics;
+                  const reasons = Array.isArray(cand.gate_reasons) ? cand.gate_reasons : [];
                   const statusLabel =
                     cand.status === 'promoted'
                       ? 'Active'
@@ -1096,15 +1296,17 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                       </div>
 
                       <BeforeAfterComparisonBars
-                        baseline={m.baseline_score}
-                        candidate={m.candidate_score}
-                        regressionPass={m.regression_pass_candidate}
-                        holdoutWin={m.holdout_win_candidate}
+                        baseline={m?.baseline_score ?? cand.baseline_score}
+                        candidate={m?.candidate_score ?? cand.candidate_score}
+                        regressionPass={m?.regression_pass_candidate}
+                        holdoutWin={m?.holdout_win_candidate}
                       />
 
-                      <p className="mt-2 text-[11px] text-slate-400">
-                        {cand.gate_reasons.join(' ')}
-                      </p>
+                      {reasons.length > 0 && (
+                        <p className="mt-2 text-[11px] text-slate-400">
+                          {reasons.join(' ')}
+                        </p>
+                      )}
                     </div>
                   );
                 })}
@@ -1112,7 +1314,7 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
             )}
           </div>
 
-          {/* Collapsible System Mode Details (truthful CPU/GPU note without cluttering header) */}
+          {/* Collapsible System Mode Details */}
           {data?.capabilities && (
             <div className="rounded-xl border border-white/[0.07] bg-white/[0.015] px-3.5 py-2.5 text-[11px] text-slate-400">
               <button
@@ -1130,7 +1332,7 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                   </span>
                 </span>
                 <span className="inline-flex items-center gap-1 text-slate-500">
-                  Details
+                  Technical Details
                   {showTechDetails ? (
                     <ChevronUp className="size-3.5" />
                   ) : (
@@ -1139,13 +1341,23 @@ export function OrpoLoopPanel({ initialRunId = null, backendOnline }: OrpoLoopPa
                 </span>
               </button>
               {showTechDetails && (
-                <div className="mt-2 border-t border-white/[0.06] pt-2 text-[10.5px] text-slate-400 space-y-1">
+                <div className="mt-2 border-t border-white/[0.06] pt-2 text-[10.5px] text-slate-400 space-y-2">
                   <div>
                     Scorer: <code className="text-slate-200">{data.capabilities.runtime_scorer_mode}</code> · Live LoRA:{' '}
                     {data.capabilities.live_lora_inference ? 'Yes' : 'No'} · CUDA Training:{' '}
                     {data.capabilities.live_training_ready ? 'Yes' : 'No'}
                   </div>
                   <div>{data.capabilities.limitation_note}</div>
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => void handleDryRunTrain()}
+                      disabled={busyAction !== null || backendOnline === false}
+                      className="rounded border border-white/10 bg-white/[0.04] px-2.5 py-1 text-[10.5px] text-slate-200 hover:bg-white/10 cursor-pointer"
+                    >
+                      {busyAction === 'dry-run' ? 'Checking...' : 'Check Training Dataset Readiness'}
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

@@ -422,6 +422,28 @@ class ORPORewardService:
                 )
                 conn.execute(
                     """
+                    CREATE TABLE IF NOT EXISTS positive_exemplars (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        prompt TEXT NOT NULL,
+                        prompt_norm TEXT NOT NULL,
+                        task_mode TEXT NOT NULL DEFAULT 'general',
+                        worker TEXT NOT NULL DEFAULT 'Agent-D',
+                        provider TEXT NOT NULL DEFAULT '',
+                        model TEXT NOT NULL DEFAULT '',
+                        response_excerpt TEXT NOT NULL,
+                        reward_score REAL NOT NULL DEFAULT 1.0,
+                        hits INTEGER NOT NULL DEFAULT 1,
+                        run_id TEXT NOT NULL DEFAULT '',
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_pos_exemplar_prompt ON positive_exemplars(prompt_norm)"
+                )
+                conn.execute(
+                    """
                     CREATE TABLE IF NOT EXISTS improvement_candidates (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         candidate_id TEXT NOT NULL UNIQUE,
@@ -754,6 +776,28 @@ class ORPORewardService:
             self._cache_vectors = vectors
             return items, idf, vectors
 
+    def _matching_positive_exemplars(self, query: str, *, limit: int = 2, min_sim: float = 0.35) -> list[dict[str, Any]]:
+        if not query:
+            return []
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT prompt, task_mode, provider, model, response_excerpt, hits FROM positive_exemplars ORDER BY updated_at DESC LIMIT 120"
+                ).fetchall()
+            finally:
+                conn.close()
+        if not rows:
+            return []
+        docs = [str(r["prompt"]).strip() for r in rows]
+        sims = self._compute_similarities(query, docs)
+        hits: list[tuple[float, dict[str, Any]]] = []
+        for row, sim in zip(rows, sims):
+            if sim >= min_sim:
+                hits.append((sim, {**dict(row), "similarity": round(float(sim), 3)}))
+        hits.sort(key=lambda item: item[0], reverse=True)
+        return [item for _, item in hits[:limit]]
+
     def retrieve_avoidance_guidance(
         self,
         objective: str,
@@ -763,68 +807,78 @@ class ORPORewardService:
         top_k: int = 3,
         min_sim: float = 0.20,
     ) -> dict[str, Any]:
-        """Find past mistakes from similar prompts and format concise avoidance guardrails."""
+        """Find past mistakes & proven positive exemplars from similar prompts and format concise guardrails."""
         query = (objective or "").strip()
         if not query:
-            return {"matches": [], "guidance_text": "", "count": 0}
+            return {"matches": [], "positive_matches": [], "guidance_text": "", "count": 0}
 
         rows, idf, vectors = self._load_cached_mistakes()
-        if not rows:
-            return {"matches": [], "guidance_text": "", "count": 0}
+        matches: list[MistakeMatch] = []
+        if rows:
+            docs = [str(r["prompt"]).strip() for r in rows]
+            cached_tokens = [r["_tokens"] for r in rows]
+            sims = self._compute_similarities(
+                query,
+                docs,
+                cached_idf=idf,
+                cached_vectors=vectors,
+                cached_tokens=cached_tokens,
+            )
 
-        docs = [str(r["prompt"]).strip() for r in rows]
-        cached_tokens = [r["_tokens"] for r in rows]
-        sims = self._compute_similarities(
-            query,
-            docs,
-            cached_idf=idf,
-            cached_vectors=vectors,
-            cached_tokens=cached_tokens,
-        )
-
-        scored: list[tuple[float, MistakeMatch]] = []
-        for row, sim in zip(rows, sims):
-            if sim < min_sim:
-                continue
-            # Mildly boost same task_mode / same worker / recurring mistakes
-            rank = sim * (1.0 + 0.12 * math.log1p(int(row["hits"])))
-            if task_mode and row["task_mode"] == task_mode:
-                rank *= 1.08
-            if worker and row["worker"] == worker:
-                rank *= 1.04
-            scored.append(
-                (
-                    rank,
-                    MistakeMatch(
-                        id=int(row["id"]),
-                        prompt=str(row["prompt"]),
-                        error_signature=str(row["error_signature"]),
-                        error_summary=str(row["error_summary"]),
-                        failed_path=str(row["failed_path"]),
-                        fix_hint=str(row["fix_hint"]),
-                        similarity=round(float(sim), 3),
-                        hits=int(row["hits"]),
-                        worker=str(row["worker"]),
-                        task_mode=str(row["task_mode"]),
-                    ),
+            scored: list[tuple[float, MistakeMatch]] = []
+            for row, sim in zip(rows, sims):
+                if sim < min_sim:
+                    continue
+                # Mildly boost same task_mode / same worker / recurring mistakes
+                rank = sim * (1.0 + 0.12 * math.log1p(int(row["hits"])))
+                if task_mode and row["task_mode"] == task_mode:
+                    rank *= 1.08
+                if worker and row["worker"] == worker:
+                    rank *= 1.04
+                scored.append(
+                    (
+                        rank,
+                        MistakeMatch(
+                            id=int(row["id"]),
+                            prompt=str(row["prompt"]),
+                            error_signature=str(row["error_signature"]),
+                            error_summary=str(row["error_summary"]),
+                            failed_path=str(row["failed_path"]),
+                            fix_hint=str(row["fix_hint"]),
+                            similarity=round(float(sim), 3),
+                            hits=int(row["hits"]),
+                            worker=str(row["worker"]),
+                            task_mode=str(row["task_mode"]),
+                        ),
+                    )
                 )
-            )
 
-        scored.sort(key=lambda item: item[0], reverse=True)
-        matches = [m for _, m in scored[: max(1, top_k)]]
-        if not matches:
-            return {"matches": [], "guidance_text": "", "count": 0}
+            scored.sort(key=lambda item: item[0], reverse=True)
+            matches = [m for _, m in scored[: max(1, top_k)]]
 
-        lines = ["## Past Issues to Avoid"]
-        for idx, m in enumerate(matches, 1):
-            avoid_part = f" Avoid `{m.failed_path}`." if m.failed_path else ""
-            hint_part = f" Instead: {m.fix_hint}" if m.fix_hint else ""
-            seen_part = f" (seen {m.hits}x)" if m.hits > 1 else ""
-            lines.append(
-                f"{idx}. [{m.error_signature}{seen_part}] Previous error: {_compact(m.error_summary, 160)}.{avoid_part}{hint_part}"
-            )
+        positive_matches = self._matching_positive_exemplars(query, limit=2, min_sim=max(0.35, min_sim))
+        if not matches and not positive_matches:
+            return {"matches": [], "positive_matches": [], "guidance_text": "", "count": 0}
+
+        lines: list[str] = []
+        if matches:
+            lines.append("## Past Issues to Avoid")
+            for idx, m in enumerate(matches, 1):
+                avoid_part = f" Avoid `{m.failed_path}`." if m.failed_path else ""
+                hint_part = f" Instead: {m.fix_hint}" if m.fix_hint else ""
+                seen_part = f" (seen {m.hits}x)" if m.hits > 1 else ""
+                lines.append(
+                    f"{idx}. [{m.error_signature}{seen_part}] Previous error: {_compact(m.error_summary, 160)}.{avoid_part}{hint_part}"
+                )
+        if positive_matches:
+            lines.append("## Proven Patterns Liked by Operator")
+            for idx, p in enumerate(positive_matches, 1):
+                lines.append(
+                    f"{idx}. Similar successful approach ({p.get('provider') or 'agent'}): {_compact(str(p.get('response_excerpt') or ''), 160)}"
+                )
         return {
             "matches": [m.to_dict() for m in matches],
+            "positive_matches": positive_matches,
             "guidance_text": "\n".join(lines),
             "count": len(matches),
         }
@@ -1299,8 +1353,22 @@ class ORPORewardService:
                 fix_hint=f"Avoid repeating: {_compact(clean_note, 160)}" if clean_note else "",
                 reward_score=0.1,
             )
+            # If no explicit chosen contrast was supplied, check if a prior positively rated response exists for this prompt
+            if not clean_chosen and clean_rejected:
+                p_norm = _normalize_text(prompt)
+                with self._lock:
+                    conn = self._connect()
+                    try:
+                        pos_row = conn.execute(
+                            "SELECT response_excerpt FROM positive_exemplars WHERE prompt_norm = ? ORDER BY updated_at DESC LIMIT 1",
+                            (p_norm,),
+                        ).fetchone()
+                        if pos_row and pos_row["response_excerpt"]:
+                            clean_chosen = str(pos_row["response_excerpt"])
+                    finally:
+                        conn.close()
             pair_res: dict[str, Any] = {"inserted": False, "pair_id": -1}
-            if clean_chosen and clean_rejected:
+            if clean_chosen and clean_rejected and clean_chosen != clean_rejected:
                 pair_res = self.insert_validated_preference_pair(
                     prompt=prompt,
                     chosen=clean_chosen,
@@ -1323,9 +1391,99 @@ class ORPORewardService:
                 "preference_error": pair_res.get("error"),
             }
 
-        # rating == "good": require an explicit distinct rejected contrast before emitting preference pair
+        # rating == "good": store positive exemplar and pair against any prior real bad output on the same prompt
+        now_iso = _utc_now()
+        p_norm = _normalize_text(prompt)
+        if clean_chosen and len(clean_chosen) >= 12:
+            with self._lock:
+                conn = self._connect()
+                try:
+                    existing_pos = conn.execute(
+                        "SELECT id, hits FROM positive_exemplars WHERE prompt_norm = ? ORDER BY id DESC LIMIT 1",
+                        (p_norm,),
+                    ).fetchone()
+                    if existing_pos:
+                        conn.execute(
+                            """
+                            UPDATE positive_exemplars
+                            SET response_excerpt = ?, provider = ?, model = ?, worker = ?, hits = ?, updated_at = ?, run_id = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                clean_chosen,
+                                str(provider or ""),
+                                str(model or ""),
+                                str(worker or "Agent-D"),
+                                int(existing_pos["hits"] or 1) + 1,
+                                now_iso,
+                                str(run_id or ""),
+                                int(existing_pos["id"]),
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO positive_exemplars (
+                                prompt, prompt_norm, task_mode, worker, provider, model,
+                                response_excerpt, reward_score, hits, run_id, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, 1.0, 1, ?, ?, ?)
+                            """,
+                            (
+                                redact_sensitive_text(prompt, max_chars=2000),
+                                p_norm,
+                                str(task_mode or "general"),
+                                str(worker or "Agent-D"),
+                                str(provider or ""),
+                                str(model or ""),
+                                clean_chosen,
+                                str(run_id or ""),
+                                now_iso,
+                                now_iso,
+                            ),
+                        )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+        if clean_chosen and not clean_rejected:
+            # Look up an actual prior rejected/failed response for this prompt (never a synthetic placeholder)
+            with self._lock:
+                conn = self._connect()
+                try:
+                    bad_trace = conn.execute(
+                        """
+                        SELECT rt.output_summary
+                        FROM run_traces rt
+                        JOIN run_summaries rs ON rs.run_id = rt.run_id
+                        WHERE rs.run_id != ?
+                          AND LOWER(TRIM(rs.objective)) = LOWER(TRIM(?))
+                          AND rt.event_type IN ('run_ended', 'user_feedback')
+                          AND rt.status IN ('bad', 'failed', 'error')
+                          AND LENGTH(TRIM(rt.output_summary)) >= 16
+                        ORDER BY rt.id DESC LIMIT 1
+                        """,
+                        (str(run_id or ""), prompt),
+                    ).fetchone()
+                    if bad_trace and bad_trace["output_summary"]:
+                        clean_rejected = str(bad_trace["output_summary"]).strip()
+                    else:
+                        bad_m = conn.execute(
+                            """
+                            SELECT error_summary FROM mistake_records
+                            WHERE prompt_norm = ? AND LENGTH(TRIM(error_summary)) >= 24
+                            ORDER BY updated_at DESC LIMIT 1
+                            """,
+                            (p_norm,),
+                        ).fetchone()
+                        if bad_m and bad_m["error_summary"]:
+                            cand_rej = str(bad_m["error_summary"]).strip()
+                            if not cand_rej.lower().startswith(("flag", "error:", "previous failed")):
+                                clean_rejected = cand_rej
+                finally:
+                    conn.close()
+
         pair_res = {"inserted": False, "pair_id": -1}
-        if clean_chosen and clean_rejected:
+        if clean_chosen and clean_rejected and clean_chosen != clean_rejected:
             pair_res = self.insert_validated_preference_pair(
                 prompt=prompt,
                 chosen=clean_chosen,
@@ -1343,6 +1501,7 @@ class ORPORewardService:
             "ok": True,
             "rating": "good",
             "mistake_id": None,
+            "positive_saved": bool(clean_chosen and len(clean_chosen) >= 12),
             "preference_pair_id": pair_res["pair_id"] if pair_res.get("inserted") else None,
             "preference_split": pair_res.get("split"),
             "preference_error": pair_res.get("error"),
@@ -1642,7 +1801,8 @@ class ORPORewardService:
         for r in trace_rows:
             meta: dict[str, Any] = {}
             try:
-                meta = json.loads(r["metadata_json"] or "{}")
+                parsed_meta = json.loads(r["metadata_json"] or "{}")
+                meta = parsed_meta if isinstance(parsed_meta, dict) else {}
             except Exception:
                 meta = {}
             steps.append({
@@ -1667,7 +1827,8 @@ class ORPORewardService:
         evaluations = []
         for e in eval_rows:
             try:
-                signals = json.loads(e["signals_json"] or "{}")
+                parsed_signals = json.loads(e["signals_json"] or "{}")
+                signals = parsed_signals if isinstance(parsed_signals, dict) else {}
             except Exception:
                 signals = {}
             evaluations.append({
@@ -1719,7 +1880,8 @@ class ORPORewardService:
                     latest_eval = None
                     if eval_row:
                         try:
-                            signals = json.loads(eval_row["signals_json"] or "{}")
+                            parsed_signals = json.loads(eval_row["signals_json"] or "{}")
+                            signals = parsed_signals if isinstance(parsed_signals, dict) else {}
                         except Exception:
                             signals = {}
                         latest_eval = {
@@ -2409,6 +2571,19 @@ class ORPORewardService:
                 run_cnt = int(conn.execute("SELECT COUNT(*) FROM run_summaries").fetchone()[0] or 0)
                 eval_cnt = int(conn.execute("SELECT COUNT(*) FROM run_evaluations").fetchone()[0] or 0)
                 fail_cnt = int(conn.execute("SELECT COUNT(*) FROM mistake_records").fetchone()[0] or 0)
+                good_fb_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM run_evaluations WHERE provenance_kind = 'user_feedback' AND passed = 1"
+                    ).fetchone()[0]
+                    or 0
+                )
+                bad_fb_cnt = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM run_evaluations WHERE provenance_kind = 'user_feedback' AND passed = 0"
+                    ).fetchone()[0]
+                    or 0
+                )
+                pos_ex_cnt = int(conn.execute("SELECT COUNT(*) FROM positive_exemplars").fetchone()[0] or 0)
             finally:
                 conn.close()
 
@@ -2453,6 +2628,9 @@ class ORPORewardService:
             "splits": splits,
             "runs_traced": run_cnt,
             "evaluations_recorded": eval_cnt,
+            "good_feedback_count": good_fb_cnt,
+            "bad_feedback_count": bad_fb_cnt,
+            "positive_exemplars_count": pos_ex_cnt,
         }
 
     def get_dashboard(self, *, run_limit: int = 15, candidate_limit: int = 10) -> dict[str, Any]:
@@ -2479,15 +2657,18 @@ class ORPORewardService:
         candidates = []
         for r in cand_rows:
             try:
-                replay_rep = json.loads(r["replay_report_json"] or "{}")
+                parsed_rep = json.loads(r["replay_report_json"] or "{}")
+                replay_rep = parsed_rep if isinstance(parsed_rep, dict) else {}
             except Exception:
                 replay_rep = {}
             try:
-                gate_reasons = json.loads(r["gate_reasons_json"] or "[]")
+                parsed_reasons = json.loads(r["gate_reasons_json"] or "[]")
+                gate_reasons = parsed_reasons if isinstance(parsed_reasons, list) else []
             except Exception:
                 gate_reasons = []
             try:
-                split_manifest = json.loads(r["split_manifest_json"] or "{}")
+                parsed_manifest = json.loads(r["split_manifest_json"] or "{}")
+                split_manifest = parsed_manifest if isinstance(parsed_manifest, dict) else {}
             except Exception:
                 split_manifest = {}
             candidates.append({

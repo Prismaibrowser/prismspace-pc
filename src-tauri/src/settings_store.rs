@@ -249,11 +249,11 @@ pub struct SearchSettings {
 impl Default for SearchSettings {
     fn default() -> Self {
         Self {
-            default_engine: "google".to_string(),
+            default_engine: "duckduckgo".to_string(),
             alternative_engines: vec![
                 "brave".to_string(),
-                "duckduckgo".to_string(),
                 "bing".to_string(),
+                "yahoo".to_string(),
             ],
             auto_fallback: true,
             multi_engine_enabled: true,
@@ -424,14 +424,18 @@ impl AppSettings {
             self.decision_engine.min_confidence = self.decision_engine.min_confidence.clamp(0.0, 1.0);
         }
         let valid_engines = [
-            "google", "brave", "duckduckgo", "bing", "yahoo", "yandex", "baidu", "startpage",
-            "google_scholar", "google_news", "google_images", "google_patents", "google_books",
+            "duckduckgo", "brave", "bing", "yahoo", "yandex", "baidu", "startpage",
+            "bing_news", "youtube",
         ];
         let def_eng = self.search.default_engine.trim().to_ascii_lowercase();
         self.search.default_engine = if valid_engines.contains(&def_eng.as_str()) {
             def_eng
+        } else if def_eng == "google_news" {
+            "bing_news".to_string()
+        } else if def_eng == "google_videos" {
+            "youtube".to_string()
         } else {
-            "google".to_string()
+            "duckduckgo".to_string()
         };
         self.search.alternative_engines = self
             .search
@@ -767,6 +771,21 @@ mod tests {
         assert!(s.voice.answer_simple_in_floating);
         assert!(s.voice.open_complex_in_swarm);
         assert!(!s.voice.save_recordings);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn google_search_setting_sanitizes_to_duckduckgo_default() {
+        let dir = temp_dir("search-sanitize");
+        let store = SettingsStore::load_or_init(&dir);
+        let updated = store
+            .update(|s| {
+                s.search.default_engine = "google".to_string();
+                s.search.alternative_engines = vec!["google_scholar".to_string(), "brave".to_string()];
+            })
+            .unwrap();
+        assert_eq!(updated.search.default_engine, "duckduckgo");
+        assert_eq!(updated.search.alternative_engines, vec!["brave".to_string()]);
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -81,6 +81,7 @@ class _ResearchFixtureHandler(http.server.BaseHTTPRequestHandler):
 class DocumentIntelligenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        browser_agent.shutdown_browser_engine()
         cls._prev_private = os.environ.get("PRISM_OBSCURA_ALLOW_PRIVATE_NETWORK")
         os.environ["PRISM_OBSCURA_ALLOW_PRIVATE_NETWORK"] = "1"
         cls._tmp = tempfile.TemporaryDirectory()
@@ -426,6 +427,58 @@ class DocumentIntelligenceTests(unittest.TestCase):
         )
         self.assertEqual(r_regen.status_code, 200)
         self.assertEqual(r_regen.json()["artifact"]["template"], "minimal_editorial")
+
+    def test_sheet_intent_detection_and_empty_excel_no_value_error(self):
+        self.assertEqual(
+            document_pipeline.detect_document_generation_type("sheets for billionairs"),
+            "excel",
+        )
+        # Keep Google Sheets OAuth tasks routed away from offline Excel pipeline
+        self.assertIsNone(
+            document_pipeline.detect_document_generation_type("read my google sheet budget")
+        )
+
+        # Ensure copying schema placeholder ('Item'/'Score' + empty rows + =AVERAGE(B5:B6)) never yields #VALUE!
+        dossier = research_engine.assemble_research_dossier(
+            research_engine.ResearchPlan(
+                topic="Top Richest People",
+                objective="sheets for billionairs",
+                output_format="excel",
+                requires_external_research=False,
+            ),
+            [],
+        )
+        coerced = document_pipeline._coerce_excel_spec(
+            {
+                "title": "Top Richest People List",
+                "sheets": [
+                    {
+                        "name": "Data",
+                        "columns": [{"header": "Item"}, {"header": "Score"}],
+                        "rows": [],
+                        "totals_row": ["Average", "=AVERAGE(B5:B6)"],
+                    }
+                ],
+            },
+            objective="sheets for billionairs",
+            dossier=dossier,
+        )
+        self.assertEqual(coerced.sheets, [])
+
+        out_path = Path(self._tmp.name) / "xl_empty_guard" / "guarded.xlsx"
+        empty_totals_spec = excel_engine.ExcelWorkbookSpec(
+            title="Empty Guard",
+            sheets=[
+                excel_engine.ExcelSheetSpec(
+                    name="Data",
+                    columns=[excel_engine.ExcelColumnSpec(header="Item"), excel_engine.ExcelColumnSpec(header="Score")],
+                    rows=[],
+                    totals_row=["Average", "=AVERAGE(B5:B6)"],
+                )
+            ],
+        )
+        res = excel_engine.render_and_validate_workbook(empty_totals_spec, output_path=out_path)
+        self.assertEqual(res["error_count"], 0, msg=res["warnings"])
 
 
 if __name__ == "__main__":

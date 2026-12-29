@@ -48,9 +48,10 @@ import {
   getNativeVoiceCaptureStatus,
   getVoiceStatus,
   mapMicrophoneError,
-  playWavNative,
+  playWavReliable,
   runPrismVoiceTurn,
   startNativeVoiceCapture,
+  stopNativePlayback,
   stopNativeVoiceCapture,
   suppressWakeWordListener,
   synthesizeVoiceWav,
@@ -276,6 +277,10 @@ export function PrismFloatingAssistant({
 
   const stopPlayback = useCallback(
     (resetPhase = true) => {
+      if (abortRef.current && phaseRef.current === 'speaking') {
+        abortRef.current.abort();
+      }
+      void stopNativePlayback();
       if (playbackSourceRef.current) {
         try {
           playbackSourceRef.current.onended = null;
@@ -318,7 +323,10 @@ export function PrismFloatingAssistant({
     [setPhaseSync, stopPlayback, teardownCapture],
   );
 
-  const refreshRuntimeContext = useCallback(async () => {
+  const refreshRuntimeContext = useCallback(async (): Promise<{
+    settings: AppSettings | null;
+    status: VoiceStatusSnapshot | null;
+  }> => {
     try {
       const next = await getAppSettings();
       settingsRef.current = next;
@@ -333,11 +341,11 @@ export function PrismFloatingAssistant({
       setModelMeta(resolveActiveModelAndProvider(next));
       const vs = await getVoiceStatus(next.voice.model_dir, next.voice.personaplex_url).catch(() => null);
       if (vs) setVoiceStatus(vs);
-      return next;
+      return { settings: next, status: vs };
     } catch {
-      return settingsRef.current;
+      return { settings: settingsRef.current, status: voiceStatus };
     }
-  }, []);
+  }, [voiceStatus]);
 
   useEffect(() => {
     void refreshRuntimeContext();
@@ -387,49 +395,23 @@ export function PrismFloatingAssistant({
         });
         if (controller.signal.aborted) return;
 
-        try {
-          const AudioCtx =
-            window.AudioContext ||
-            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-          if (!playbackCtxRef.current || playbackCtxRef.current.state === 'closed') {
-            playbackCtxRef.current = new AudioCtx();
-          }
-          const ctx = playbackCtxRef.current;
-          if (ctx.state === 'suspended') {
-            await ctx.resume();
-          }
-          const audioBuffer = await ctx.decodeAudioData(wavBytes.slice(0));
-          if (controller.signal.aborted) return;
-
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 256;
-          const src = ctx.createBufferSource();
-          src.buffer = audioBuffer;
-          src.connect(analyser);
-          analyser.connect(ctx.destination);
-
-          playbackSourceRef.current = src;
-          playbackAnalyserRef.current = analyser;
-          startLevelMeter(analyser);
-
-          src.onended = () => {
-            playbackSourceRef.current = null;
-            playbackAnalyserRef.current = null;
-            stopLevelMeter();
-            if (phaseRef.current === 'speaking') {
-              setPhaseSync('idle');
-              scheduleIdleReturn();
+        await playWavReliable(wavBytes, {
+          signal: controller.signal,
+          ctxRef: playbackCtxRef,
+          sourceRef: playbackSourceRef,
+          onAnalyser: (analyser) => {
+            playbackAnalyserRef.current = analyser;
+            if (analyser) {
+              startLevelMeter(analyser);
+            } else {
+              stopLevelMeter();
             }
-          };
-          src.start(0);
-        } catch {
-          if (controller.signal.aborted) return;
-          stopLevelMeter();
-          await playWavNative(wavBytes);
-          if (phaseRef.current === 'speaking') {
-            setPhaseSync('idle');
-            scheduleIdleReturn();
-          }
+          },
+        });
+        stopLevelMeter();
+        if (phaseRef.current === 'speaking') {
+          setPhaseSync('idle');
+          scheduleIdleReturn();
         }
       } catch (err) {
         stopLevelMeter();
@@ -460,7 +442,8 @@ export function PrismFloatingAssistant({
       setInputText('');
       setAnswerExpanded(false);
 
-      const curSettings = settingsRef.current || (await refreshRuntimeContext());
+      const refreshed = await refreshRuntimeContext();
+      const curSettings = settingsRef.current || refreshed.settings;
       const activeMeta = resolveActiveModelAndProvider(curSettings);
       setModelMeta(activeMeta);
 
@@ -633,7 +616,10 @@ export function PrismFloatingAssistant({
     setErrorMessage(null);
     setHandoffNotice(null);
 
-    const curSettings = settingsRef.current || (await refreshRuntimeContext());
+    const refreshed = settingsRef.current
+      ? { settings: settingsRef.current, status: voiceStatus }
+      : await refreshRuntimeContext();
+    const curSettings = refreshed.settings;
     const vSettings = curSettings?.voice || DEFAULT_VOICE_SETTINGS;
     if (!vSettings.enabled) {
       setPhaseSync('idle');
@@ -658,7 +644,7 @@ export function PrismFloatingAssistant({
           const st = await getNativeVoiceCaptureStatus();
           setLiveLevel(st.level);
           const now = performance.now();
-          if (st.level > 0.08) {
+          if (st.level > 0.035) {
             speechHeard = true;
             lastVoiceAt = now;
           }
@@ -726,7 +712,7 @@ export function PrismFloatingAssistant({
         }
         const rms = Math.sqrt(sumSq / input.length);
         const now = performance.now();
-        if (rms > 0.015) {
+        if (rms > 0.008) {
           if (!speechHeard) {
             speechHeard = true;
             speechStartMs = now;
@@ -806,19 +792,21 @@ export function PrismFloatingAssistant({
     const onActivated = async (trigger: string) => {
       setWindowVisible(true);
       visibleRef.current = true;
-      const latest = await refreshRuntimeContext();
+      const { settings: latest, status: freshStatus } = await refreshRuntimeContext();
       const vs = latest?.voice || DEFAULT_VOICE_SETTINGS;
       if (trigger === 'wake') {
         setPhaseSync('wake_detected');
       }
+      const statusToCheck = freshStatus || voiceStatus;
       const asrInstalled = Boolean(
-        voiceStatus?.asr_models?.some((m) => m.id === vs.asr_model && m.installed),
+        statusToCheck?.asr_models?.some((m) => m.id === vs.asr_model && m.installed),
       );
       if (vs.enabled && (trigger === 'wake' || trigger === 'shortcut' || trigger === 'tray')) {
-        if (asrInstalled || voiceStatus === null) {
+        if (asrInstalled || statusToCheck === null) {
           window.setTimeout(() => void startListening(), 120);
           return;
         }
+        setErrorMessage('Download a speech recognition (ASR) model in Voice Settings to speak, or type below.');
       }
       setPhaseSync('idle');
       window.setTimeout(() => inputRef.current?.focus(), 80);

@@ -82,6 +82,33 @@ export default function Home() {
     };
   }, []);
 
+  // Web-mode SSE wake-word listener (desktop Tauri handles this via native tray/event bridge)
+  useEffect(() => {
+    if (
+      isTauri() ||
+      !onboardingSettings?.voice?.enabled ||
+      !onboardingSettings?.voice?.wake_word_enabled
+    ) {
+      return;
+    }
+    const es = new EventSource('/api/agent-swarm/voice/wake/events');
+    es.onmessage = (msg) => {
+      try {
+        const ev = JSON.parse(msg.data) as { event?: string; status?: WakeWordStatus };
+        if (ev.event === 'wake_detected') {
+          void showPrismAssistant('wake');
+        } else if (ev.event === 'status' && ev.status) {
+          setWakeStatus(ev.status);
+        }
+      } catch {
+        // ignore keepalive / malformed chunk
+      }
+    };
+    return () => {
+      es.close();
+    };
+  }, [onboardingSettings?.voice?.enabled, onboardingSettings?.voice?.wake_word_enabled]);
+
   // Handle Google OAuth result (redirected back from /api/auth/google/callback)
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);

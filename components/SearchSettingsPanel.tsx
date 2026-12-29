@@ -17,21 +17,20 @@ import {
 } from '@/lib/desktop-settings';
 
 const PRIMARY_ENGINES: { id: SearchEngineId; label: string; note: string }[] = [
-  { id: 'google', label: 'Google', note: 'Primary web search (default)' },
+  { id: 'duckduckgo', label: 'DuckDuckGo', note: 'Primary web search (default)' },
   { id: 'brave', label: 'Brave', note: 'Independent web index' },
-  { id: 'duckduckgo', label: 'DuckDuckGo', note: 'Privacy-focused search' },
-  { id: 'bing', label: 'Bing', note: 'Microsoft fallback coverage' },
+  { id: 'bing', label: 'Bing', note: 'Microsoft web coverage' },
+  { id: 'bing_news', label: 'Bing News', note: 'Current events & news' },
+  { id: 'youtube', label: 'YouTube', note: 'Video discovery' },
   { id: 'yahoo', label: 'Yahoo', note: 'Additional discovery' },
   { id: 'yandex', label: 'Yandex', note: 'International search' },
   { id: 'baidu', label: 'Baidu', note: 'Chinese-language research' },
-  { id: 'startpage', label: 'Startpage', note: 'Private Google results' },
-  { id: 'google_scholar', label: 'Google Scholar', note: 'Academic papers' },
-  { id: 'google_news', label: 'Google News', note: 'Current events' },
+  { id: 'startpage', label: 'Startpage', note: 'Privacy-oriented results' },
 ];
 
 const ALT_ENGINE_OPTIONS: { id: SearchEngineId; label: string }[] = [
-  { id: 'brave', label: 'Brave' },
   { id: 'duckduckgo', label: 'DuckDuckGo' },
+  { id: 'brave', label: 'Brave' },
   { id: 'bing', label: 'Bing' },
   { id: 'yahoo', label: 'Yahoo' },
   { id: 'yandex', label: 'Yandex' },

@@ -1863,7 +1863,7 @@ class WakeWordService:
             return
 
         chunk_bytes = self.CHUNK_SAMPLES * 2
-        header_checked = not strip_wav_header
+        header_buf = bytearray() if strip_wav_header else None
         first_chunk_seen = False
 
         try:
@@ -1884,10 +1884,13 @@ class WakeWordService:
                     first_chunk_seen = True
                     ready_ev.set()
 
-                if not header_checked:
-                    header_checked = True
-                    if raw[:4] == b"RIFF" and len(raw) > 44:
-                        raw = raw[44:]
+                if header_buf is not None:
+                    header_buf.extend(raw)
+                    if len(header_buf) < 44:
+                        continue
+                    combined = bytes(header_buf)
+                    header_buf = None
+                    raw = combined[44:] if combined[:4] == b"RIFF" else combined
 
                 if len(raw) % 2 == 1:
                     raw = raw[:-1]
@@ -2225,7 +2228,7 @@ class VoiceTurnRecorder:
             return
 
         chunk_bytes = self.CHUNK_SAMPLES * 2
-        header_checked = not strip_header
+        header_buf = bytearray() if strip_header else None
         first_seen = False
         try:
             while not self._stop_event.is_set():
@@ -2246,10 +2249,13 @@ class VoiceTurnRecorder:
                 if not first_seen:
                     first_seen = True
                     ready_ev.set()
-                if not header_checked:
-                    header_checked = True
-                    if raw[:4] == b"RIFF" and len(raw) > 44:
-                        raw = raw[44:]
+                if header_buf is not None:
+                    header_buf.extend(raw)
+                    if len(header_buf) < 44:
+                        continue
+                    combined = bytes(header_buf)
+                    header_buf = None
+                    raw = combined[44:] if combined[:4] == b"RIFF" else combined
                 if len(raw) % 2 == 1:
                     raw = raw[:-1]
                 if not raw:
@@ -2361,16 +2367,57 @@ def get_turn_recorder() -> VoiceTurnRecorder:
     return _TURN_RECORDER
 
 
+_PLAYBACK_LOCK = threading.RLock()
+_ACTIVE_PLAY_PROC: Optional[subprocess.Popen[bytes]] = None
+
+
+def stop_wav_native() -> dict[str, Any]:
+    """Stop any in-progress native OS WAV playback immediately."""
+    global _ACTIVE_PLAY_PROC
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            winmm = ctypes.windll.winmm
+            winmm.PlaySoundW.argtypes = [wintypes.LPCVOID, wintypes.HMODULE, wintypes.DWORD]
+            winmm.PlaySoundW.restype = wintypes.BOOL
+            winmm.PlaySoundW(None, None, 0)
+        except Exception:
+            pass
+    with _PLAYBACK_LOCK:
+        proc = _ACTIVE_PLAY_PROC
+        _ACTIVE_PLAY_PROC = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    return {"ok": True, "stopped": True}
+
+
 def play_wav_native(wav_bytes: bytes) -> dict[str, Any]:
     """In-memory native OS audio playback fallback when WebView AudioContext cannot play."""
+    global _ACTIVE_PLAY_PROC
     if not wav_bytes:
         raise VoiceError("Audio payload is empty.", code="empty_audio")
+    stop_wav_native()
+
     if sys.platform == "win32":
         import ctypes
+        from ctypes import wintypes
 
         SND_MEMORY = 0x0004
         SND_NODEFAULT = 0x0002
-        ok = bool(ctypes.windll.winmm.PlaySoundW(wav_bytes, None, SND_MEMORY | SND_NODEFAULT))
+        winmm = ctypes.windll.winmm
+        winmm.PlaySoundW.argtypes = [wintypes.LPCVOID, wintypes.HMODULE, wintypes.DWORD]
+        winmm.PlaySoundW.restype = wintypes.BOOL
+        buf = ctypes.create_string_buffer(wav_bytes, len(wav_bytes))
+        ok = bool(winmm.PlaySoundW(ctypes.cast(buf, wintypes.LPCVOID), None, SND_MEMORY | SND_NODEFAULT))
         if not ok:
             raise VoiceError("Windows audio playback failed.", code="playback_failed")
         return {"ok": True, "backend": "winmm"}
@@ -2378,8 +2425,24 @@ def play_wav_native(wav_bytes: bytes) -> dict[str, Any]:
     for cmd_name in ("paplay", "pw-play", "aplay"):
         exe = shutil.which(cmd_name)
         if exe:
-            args = [exe, "-"] if cmd_name == "pw-play" else [exe]
-            proc = subprocess.run(args, input=wav_bytes, capture_output=True, timeout=60.0)
+            args = [exe, "-"] if cmd_name in ("pw-play", "aplay") else [exe]
+            proc = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            with _PLAYBACK_LOCK:
+                _ACTIVE_PLAY_PROC = proc
+            try:
+                proc.communicate(input=wav_bytes, timeout=60.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise VoiceError("Native audio playback timed out.", code="playback_failed")
+            finally:
+                with _PLAYBACK_LOCK:
+                    if _ACTIVE_PLAY_PROC is proc:
+                        _ACTIVE_PLAY_PROC = None
             if proc.returncode == 0:
                 return {"ok": True, "backend": cmd_name}
     raise VoiceError("No native Linux audio player (paplay/pw-play/aplay) succeeded.", code="playback_failed")
@@ -2421,6 +2484,8 @@ def classify_prism_voice_route(
     Rule: When uncertain, missing decision, or matching any tool/code/research/multi-step cue,
     always prefer the full Agent Swarm execution path (`route="agent_swarm"`).
     """
+    from media_tools import is_media_request_objective
+
     cleaned = (transcript or "").strip()
     if not cleaned:
         return {
@@ -2444,7 +2509,7 @@ def classify_prism_voice_route(
             "conservative_override": True,
         }
 
-    if _COMPLEX_ACTION_RE.search(cleaned):
+    if _COMPLEX_ACTION_RE.search(cleaned) or is_media_request_objective(cleaned):
         if open_complex_in_swarm:
             return {
                 "route": "agent_swarm",

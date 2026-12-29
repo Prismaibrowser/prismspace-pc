@@ -164,11 +164,53 @@ def _sigmoid(z: float) -> float:
     return ez / (1.0 + ez)
 
 
+def _active_marker_path() -> Path:
+    from runtime_paths import data_dir
+
+    return data_dir() / ".active_distilled_weights"
+
+
 def _resolve_weights_path(explicit: Optional[Path] = None) -> Path:
+    if explicit is not None:
+        return explicit
     env_path = os.environ.get("PRISM_DISTILLED_DECISION_WEIGHTS")
     if env_path:
         return Path(env_path).expanduser()
-    return explicit or DEFAULT_WEIGHTS_PATH
+    try:
+        marker = _active_marker_path()
+        if marker.is_file():
+            custom_raw = marker.read_text(encoding="utf-8").strip()
+            if custom_raw:
+                cand = Path(custom_raw).expanduser()
+                if cand.is_file():
+                    return cand
+    except Exception:
+        pass
+    return DEFAULT_WEIGHTS_PATH
+
+
+def validate_distilled_weights_file(path: Path) -> dict[str, Any]:
+    """Validate required tensor shapes inside a `.npz` distilled decision artifact."""
+    if np is None:
+        raise RuntimeError("numpy is required to validate distilled decision weights.")
+    if not path.is_file():
+        raise FileNotFoundError(f"Distilled weights file not found: {path}")
+    with np.load(path, allow_pickle=False) as data:
+        required = ("W_cat", "b_cat", "W_comp", "b_comp", "W_bin", "b_bin", "W_retry", "b_retry")
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise ValueError(f"Invalid distilled weights archive; missing arrays: {', '.join(missing)}")
+        w_cat = data["W_cat"]
+        b_cat = data["b_cat"]
+        if getattr(w_cat, "ndim", 0) != 2 or w_cat.shape[0] != TOTAL_DIM or w_cat.shape[1] != len(TASK_CATEGORIES):
+            raise ValueError(
+                f"Incompatible W_cat shape {getattr(w_cat, 'shape', None)}; expected ({TOTAL_DIM}, {len(TASK_CATEGORIES)})."
+            )
+        if getattr(b_cat, "shape", None) != (len(TASK_CATEGORIES),):
+            raise ValueError(f"Incompatible b_cat shape {getattr(b_cat, 'shape', None)}.")
+        meta_raw = str(data["meta_json"].tolist()) if "meta_json" in data else "{}"
+        meta = json.loads(meta_raw) if meta_raw else {}
+    return meta if isinstance(meta, dict) else {}
 
 
 class DistilledDecisionClassifier:
@@ -227,9 +269,14 @@ class DistilledDecisionClassifier:
     def get_status(self, path: Optional[Path] = None) -> dict[str, Any]:
         target = _resolve_weights_path(path)
         ready = self._ensure_loaded(target)
+        try:
+            is_custom = target.resolve() != DEFAULT_WEIGHTS_PATH.resolve()
+        except Exception:
+            is_custom = str(target) != str(DEFAULT_WEIGHTS_PATH)
         return {
             "available": ready,
             "path": str(target),
+            "is_custom": is_custom,
             "size_bytes": target.stat().st_size if target.is_file() else 0,
             "error": None if ready else self._load_error,
             "meta": dict(self._meta),
@@ -333,6 +380,46 @@ class DistilledDecisionClassifier:
 
 
 _DISTILLED_SINGLETON = DistilledDecisionClassifier()
+
+
+def import_distilled_weights_file(
+    src_path: Path,
+    dest_dir: Path,
+    *,
+    name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Validate, copy into managed storage, and activate a custom `.npz` weight file."""
+    import shutil
+
+    meta = validate_distilled_weights_file(src_path)
+    raw_name = (name or src_path.stem or "custom_distilled").strip()
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_name).strip(".-") or "custom_distilled"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_file = (dest_dir / f"{safe_stem}.npz").resolve()
+    if src_path.resolve() != dest_file:
+        shutil.copy2(src_path, dest_file)
+    marker = _active_marker_path()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(str(dest_file), encoding="utf-8")
+    _DISTILLED_SINGLETON.clear()
+    status = _DISTILLED_SINGLETON.get_status(dest_file)
+    return {
+        "kind": "distilled",
+        "name": safe_stem,
+        "path": str(dest_file),
+        "size_bytes": dest_file.stat().st_size,
+        "meta": meta,
+        "status": status,
+    }
+
+
+def reset_active_distilled_weights() -> dict[str, Any]:
+    """Revert active distilled weights back to bundled `distilled_decision_weights.npz`."""
+    marker = _active_marker_path()
+    if marker.is_file():
+        marker.unlink(missing_ok=True)
+    _DISTILLED_SINGLETON.clear()
+    return _DISTILLED_SINGLETON.get_status()
 
 
 def get_distilled_classifier() -> DistilledDecisionClassifier:

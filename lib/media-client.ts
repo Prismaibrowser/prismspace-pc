@@ -29,6 +29,7 @@ export interface MediaActionEvent {
 }
 
 const handledExternalActionIds = new Set<string>();
+const handledPlayActionIds = new Set<string>();
 
 export async function fetchMediaEvents(afterSeq = 0): Promise<{
   latest_seq: number;
@@ -113,6 +114,18 @@ export async function processMediaActionEvent(ev: MediaActionEvent): Promise<voi
       toast.error(err instanceof Error ? err.message : 'Could not open browser for media');
     }
     return;
+  }
+
+  if (ev.action === 'play') {
+    const dedupKey = ev.action_id || `${ev.seq ?? ''}:${ev.stream_url || ev.url || ''}`;
+    if (dedupKey && handledPlayActionIds.has(dedupKey)) return;
+    if (dedupKey) {
+      handledPlayActionIds.add(dedupKey);
+      if (handledPlayActionIds.size > 200) {
+        const first = handledPlayActionIds.values().next().value;
+        if (first) handledPlayActionIds.delete(first);
+      }
+    }
   }
 
   if (typeof window !== 'undefined') {

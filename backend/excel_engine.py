@@ -906,8 +906,8 @@ def render_and_validate_workbook(
 
         data_end_row = max(data_start_row, cur_r - 1)
 
-        # Optional Totals Row
-        if s_spec.totals_row:
+        # Optional Totals Row (skip if there are no data rows to avoid self-referential formulas)
+        if s_spec.totals_row and s_spec.rows:
             ws.row_dimensions[cur_r].height = 21
             for c_idx in range(1, n_cols + 1):
                 raw_v = s_spec.totals_row[c_idx - 1] if c_idx - 1 < len(s_spec.totals_row) else None

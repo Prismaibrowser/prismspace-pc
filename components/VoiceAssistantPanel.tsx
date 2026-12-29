@@ -24,8 +24,9 @@ import {
   encodeFloat32ChunksToWav,
   getVoiceStatus,
   mapMicrophoneError,
-  playWavNative,
+  playWavReliable,
   startNativeVoiceCapture,
+  stopNativePlayback,
   stopNativeVoiceCapture,
   synthesizeVoiceWav,
   transcribeWavAudio,
@@ -197,6 +198,7 @@ export function VoiceAssistantPanel({
       if (abortControllerRef.current && phaseRef.current === 'speaking') {
         abortControllerRef.current.abort();
       }
+      void stopNativePlayback();
       if (playbackSourceRef.current) {
         try {
           playbackSourceRef.current.onended = null;
@@ -307,43 +309,14 @@ export function VoiceAssistantPanel({
         });
         if (controller.signal.aborted) return;
 
-        try {
-          const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-          if (!playbackCtxRef.current || playbackCtxRef.current.state === 'closed') {
-            playbackCtxRef.current = new AudioCtx();
-          }
-          const ctx = playbackCtxRef.current;
-          if (ctx.state === 'suspended') {
-            await ctx.resume();
-          }
-
-          const audioBuffer = await ctx.decodeAudioData(wavBytes.slice(0));
-          if (controller.signal.aborted) return;
-
-          const analyser = ctx.createAnalyser();
-          analyser.fftSize = 256;
-          const src = ctx.createBufferSource();
-          src.buffer = audioBuffer;
-          src.connect(analyser);
-          analyser.connect(ctx.destination);
-
-          playbackSourceRef.current = src;
-          setPlaybackAnalyser(analyser);
-          src.onended = () => {
-            playbackSourceRef.current = null;
-            setPlaybackAnalyser(null);
-            if (phaseRef.current === 'speaking') {
-              setPhaseSync('idle');
-            }
-          };
-          src.start(0);
-        } catch {
-          if (controller.signal.aborted) return;
-          setPlaybackAnalyser(null);
-          await playWavNative(wavBytes);
-          if (phaseRef.current === 'speaking') {
-            setPhaseSync('idle');
-          }
+        await playWavReliable(wavBytes, {
+          signal: controller.signal,
+          ctxRef: playbackCtxRef,
+          sourceRef: playbackSourceRef,
+          onAnalyser: setPlaybackAnalyser,
+        });
+        if (phaseRef.current === 'speaking') {
+          setPhaseSync('idle');
         }
       } catch (err) {
         if ((err as Error)?.name === 'AbortError') {

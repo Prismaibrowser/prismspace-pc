@@ -84,9 +84,15 @@ _WEB_APP_EXCLUDE_RE = re.compile(
     re.I,
 )
 
+_GOOGLE_WORKSPACE_SHEET_RE = re.compile(
+    r"\b(gsheets|google\s+sheets?|gdocs|google\s+docs?|google\s+drive|gdrive)\b",
+    re.I,
+)
+
 _EXCEL_DOC_RE = re.compile(
     r"(\.xlsx?\b|\b(?:excel|xlsx|spreadsheet|workbook|worksheets?)\b|"
-    r"\b(?:financial\s+model|kpi\s+(?:tracker|dashboard|sheet)|budget\s+sheet|calculated\s+report)\b)",
+    r"\b(?:financial\s+model|kpi\s+(?:tracker|dashboard|sheet)|budget\s+sheet|calculated\s+report)\b|"
+    r"(?:^|\b)(?:create|make|generate|build)?\s*(?:an?\s+)?sheets?\s+(?:for|of|about|on|with)\b)",
     re.I,
 )
 
@@ -102,6 +108,8 @@ def detect_document_generation_type(objective: str) -> Optional[Literal["pdf", "
     """Detect if an objective is a PDF or Excel production task without colliding with web-app coding."""
     text = (objective or "").strip()
     if not text or _WEB_APP_EXCLUDE_RE.search(text):
+        return None
+    if _GOOGLE_WORKSPACE_SHEET_RE.search(text) and not re.search(r"\b(excel|xlsx|\.xlsx?)\b", text, re.I):
         return None
     has_excel = bool(_EXCEL_DOC_RE.search(text))
     has_pdf = bool(_PDF_DOC_RE.search(text))
@@ -208,7 +216,7 @@ def _default_stages(generation_type: Literal["pdf", "excel"], *, research_needed
     raw_defs = [
         ("understand_request", "Understand Request", "Analyze goal, format, scope, and source requirements."),
         ("plan_research", "Research Planning", "Decompose topic into focused search queries." if research_needed else "Skipped — using user-supplied inputs."),
-        ("gather_information", "Obscura Web Gathering", "Run parallel Bing search & open candidate pages in Obscura." if research_needed else "Read local uploaded documents and provided inputs."),
+        ("gather_information", "Obscura Web Gathering", "Run parallel Google/multi-engine search & open candidate pages in Obscura." if research_needed else "Read local uploaded documents and provided inputs."),
         ("extract_content", "Content & Table Extraction", "Extract structured passages, tables, dates, and metadata."),
         ("verify_claims", "Evidence Verification", "Cross-reference claims, flag conflicts, audit provenance."),
         ("plan_document", "Structure Planning", f"Select {'PDF template & outline' if generation_type == 'pdf' else 'worksheets, formulas & chart plan'}."),
@@ -514,21 +522,27 @@ def _coerce_excel_spec(
                     )
                 )
         rows = [r for r in (raw_s.get("rows") or []) if isinstance(r, list)]
+        header_names = [c.header.strip().lower() for c in cols]
+        # Reject empty schema-placeholder sheets copied from the prompt example
+        if not rows and header_names == ["item", "score"]:
+            continue
         charts: list[ExcelChartSpec] = []
-        for ch in raw_s.get("charts") or []:
-            if isinstance(ch, dict) and ch.get("title"):
-                ct = str(ch.get("chart_type") or "bar").lower()
-                if ct not in ("bar", "line", "pie", "area"):
-                    ct = "bar"
-                charts.append(
-                    ExcelChartSpec(
-                        chart_type=ct,  # type: ignore[arg-type]
-                        title=str(ch["title"]),
-                        category_col=max(1, int(ch.get("category_col") or 1)),
-                        value_cols=[max(1, int(vc)) for vc in (ch.get("value_cols") or [2])],
-                        position=str(ch.get("position") or "G4"),
+        if rows:
+            for ch in raw_s.get("charts") or []:
+                if isinstance(ch, dict) and ch.get("title"):
+                    ct = str(ch.get("chart_type") or "bar").lower()
+                    if ct not in ("bar", "line", "pie", "area"):
+                        ct = "bar"
+                    charts.append(
+                        ExcelChartSpec(
+                            chart_type=ct,  # type: ignore[arg-type]
+                            title=str(ch["title"]),
+                            category_col=max(1, int(ch.get("category_col") or 1)),
+                            value_cols=[max(1, int(vc)) for vc in (ch.get("value_cols") or [2])],
+                            position=str(ch.get("position") or "G4"),
+                        )
                     )
-                )
+        totals_row = raw_s.get("totals_row") if (rows and isinstance(raw_s.get("totals_row"), list)) else None
         kind = str(raw_s.get("kind") or "data")
         if kind not in ("dashboard", "summary", "data", "calculations", "analysis", "charts", "sources"):
             kind = "data"
@@ -540,7 +554,7 @@ def _coerce_excel_spec(
                 subtitle=str(raw_s.get("subtitle") or ""),
                 columns=cols,
                 rows=rows,
-                totals_row=raw_s.get("totals_row") if isinstance(raw_s.get("totals_row"), list) else None,
+                totals_row=totals_row,
                 auto_filter=bool(raw_s.get("auto_filter", True)),
                 charts=charts,
             )
@@ -763,6 +777,38 @@ async def run_document_pipeline(
     elif research_needed:
         t_plan = time.perf_counter()
         _update_stage(run_id, "plan_research", status="running", t0=t_plan)
+        if llm_draft_fn is not None and any(not q.startswith(("http://", "https://")) for q in plan.queries):
+            try:
+                from browser_agent import optimize_search_query
+
+                q_sys = (
+                    "Convert the user request into 2-3 short, typo-free Google search queries (3-7 words each) "
+                    "that quickly find authoritative factual tables, lists, or primary sources. "
+                    "NEVER include prompt wrapper words like 'excel', 'sheet', 'sheets', 'pdf', 'create', 'report', or raw typos. "
+                    'Return ONLY valid JSON: {"topic": "clean topic", "queries": ["query 1", "query 2"]}'
+                )
+                raw_q_reply = await asyncio.wait_for(
+                    llm_draft_fn(q_sys, f"User Request: {objective}"),
+                    timeout=6.0,
+                )
+                q_obj = recover_json_object(raw_q_reply)
+                if isinstance(q_obj, dict) and isinstance(q_obj.get("queries"), list):
+                    llm_queries: list[str] = [
+                        q for q in plan.queries if q.startswith(("http://", "https://"))
+                    ]
+                    seen_lq: set[str] = {q.lower() for q in llm_queries}
+                    for raw_q in q_obj["queries"][:3]:
+                        if isinstance(raw_q, str) and raw_q.strip():
+                            opt_q = optimize_search_query(raw_q.strip())
+                            if opt_q and opt_q.lower() not in seen_lq:
+                                seen_lq.add(opt_q.lower())
+                                llm_queries.append(opt_q)
+                    if llm_queries:
+                        plan.queries = llm_queries[:4]
+                    if isinstance(q_obj.get("topic"), str) and q_obj["topic"].strip():
+                        plan.topic = optimize_search_query(q_obj["topic"].strip())[:180] or plan.topic
+            except Exception:
+                pass
         _log_msg(f"🔎 [RESEARCH] Planned {len(plan.queries)} query angle(s): {plan.queries}")
         _update_stage(
             run_id,
@@ -784,7 +830,7 @@ async def run_document_pipeline(
             log_fn=log_fn,
             cancel_check=cancel_check,
         )
-        extracted_n = sum(1 for s in raw_sources if s.extraction_status == "extracted")
+        extracted_n = sum(1 for s in raw_sources if s.extraction_status in ("extracted", "snippet_only"))
         _update_stage(
             run_id,
             "gather_information",
@@ -1168,17 +1214,17 @@ _EXCEL_JSON_SCHEMA_HINT = """Output ONE ```json { ... } ``` object with this exa
   "title": "Workbook Title",
   "subtitle": "Scope and date",
   "workbook_type": "analysis|dashboard|financial|comparison|tracker",
-  "kpis": [{"label": "Total / Metric", "formula_or_value": "=SUM('Data'!B5:B10)", "number_format": "#,##0.00"}],
+  "kpis": [{"label": "Total / Metric", "formula_or_value": "=COUNTA('Data'!A5:A14)", "number_format": "#,##0"}],
   "sheets": [
     {
       "name": "Data",
       "kind": "data|summary|dashboard|calculations|analysis",
       "title": "Sheet Heading",
-      "columns": [{"header": "Item", "number_format": null, "align": "left"}, {"header": "Score", "number_format": "#,##0.0", "align": "right"}],
-      "rows": [["Row A", 12.5], ["Row B", 18.0]],
+      "columns": [{"header": "Column Name", "number_format": null, "align": "left"}, {"header": "Numeric Metric", "number_format": "#,##0.0", "align": "right"}],
+      "rows": [["Real Entity 1", 100.0], ["Real Entity 2", 85.0]],
       "totals_row": ["Average", "=AVERAGE(B5:B6)"],
       "charts": [{"chart_type": "bar|line|pie", "title": "Comparison", "category_col": 1, "value_cols": [2], "position": "F4"}]
     }
   ]
 }
-IMPORTANT: Title row is Row 1, Subtitle is Row 2, Header row starts at Row 4 (or Row 7 on first sheet if kpis are included), data starts immediately after header row. Use Excel formulas (=SUM, =AVERAGE, =IF, =INDEX/MATCH, never XLOOKUP/FILTER/UNIQUE)."""
+IMPORTANT: Replace the example fields with REAL domain columns and REAL extracted rows from the Evidence Ledger. If rows is empty, set totals_row to null and charts to []. Header row starts at Row 4 (or Row 7 on first sheet if kpis are non-empty); match formula ranges to the exact data start/end rows. Use Excel formulas (=SUM, =AVERAGE, =IF, =INDEX/MATCH, never XLOOKUP/FILTER/UNIQUE)."""

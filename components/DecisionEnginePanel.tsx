@@ -4,15 +4,38 @@
  */
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { isTauri } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { ExternalLink, FolderOpen, RefreshCw, ShieldCheck, Sliders, Zap } from 'lucide-react';
+import {
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Sliders,
+  Trash2,
+  Upload,
+  X,
+  Zap,
+} from 'lucide-react';
 import toast from 'react-hot-toast';
 import { AppleSwitch } from '@/components/unlumen-ui/apple-switch';
 import {
+  cancelLayaDownloadJob,
+  deleteLayaModel,
   getDecisionEngineStatus,
+  getLayaDownloadJob,
+  importLayaWeightsFromPath,
+  listLayaModels,
+  resetDistilledWeights,
+  startLayaDownload,
+  uploadLayaWeightsFile,
   type DecisionEngineStatusResponse,
+  type LayaDownloadJob,
+  type LayaModelsListResponse,
   type SwarmAgent,
   type TypedExecutionDecision,
 } from '@/lib/agent-swarm-client';
@@ -125,6 +148,14 @@ export function AgentDecisionTelemetryCard({ agent }: { agent: SwarmAgent }) {
   );
 }
 
+function formatBytesCompact(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 MB';
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  if (mb >= 1) return `${mb.toFixed(0)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
 export function DecisionEngineSettingsPanel({
   settings,
   onSettingsUpdated,
@@ -134,15 +165,24 @@ export function DecisionEngineSettingsPanel({
 }) {
   const cfg = settings.decision_engine;
   const [status, setStatus] = useState<DecisionEngineStatusResponse | null>(null);
+  const [modelsInfo, setModelsInfo] = useState<LayaModelsListResponse | null>(null);
   const [loadingStatus, setLoadingStatus] = useState(false);
   const [ckptInput, setCkptInput] = useState(cfg.laya_checkpoint_path || '');
   const [saving, setSaving] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [activeJob, setActiveJob] = useState<LayaDownloadJob | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const refreshStatus = useCallback(async (overrideCfg?: DecisionEngineSettings) => {
     setLoadingStatus(true);
+    const activeCfg = overrideCfg || settings.decision_engine;
     try {
-      const next = await getDecisionEngineStatus(overrideCfg || settings.decision_engine);
+      const [next, mInfo] = await Promise.all([
+        getDecisionEngineStatus(activeCfg),
+        listLayaModels(activeCfg.laya_checkpoint_path).catch(() => null),
+      ]);
       setStatus(next);
+      if (mInfo) setModelsInfo(mInfo);
     } catch {
       setStatus(null);
     } finally {
@@ -158,7 +198,7 @@ export function DecisionEngineSettingsPanel({
     setCkptInput(cfg.laya_checkpoint_path || '');
   }, [cfg.laya_checkpoint_path]);
 
-  const applyPatch = async (patch: Partial<DecisionEngineSettings>) => {
+  const applyPatch = useCallback(async (patch: Partial<DecisionEngineSettings>) => {
     setSaving(true);
     const merged: DecisionEngineSettings = { ...cfg, ...patch };
     try {
@@ -169,6 +209,134 @@ export function DecisionEngineSettingsPanel({
       toast.error(err instanceof Error ? err.message : 'Could not update decision engine settings');
     } finally {
       setSaving(false);
+    }
+  }, [cfg, onSettingsUpdated, refreshStatus]);
+
+  // Poll active Hugging Face LAYA download job until done
+  useEffect(() => {
+    if (!activeJob || activeJob.done) return;
+    let cancelled = false;
+    const timer = setInterval(() => {
+      void getLayaDownloadJob(activeJob.job_id)
+        .then(async (job) => {
+          if (cancelled) return;
+          setActiveJob(job);
+          if (job.done) {
+            if (job.status === 'completed' && job.checkpoint_path) {
+              toast.success(`${job.label} downloaded cleanly`);
+              setCkptInput(job.checkpoint_path);
+              const runtimeReady = Boolean(modelsInfo?.runtime_installed || status?.laya?.runtime_installed);
+              await applyPatch({
+                laya_checkpoint_path: job.checkpoint_path,
+                ...(runtimeReady ? { laya_enabled: true } : {}),
+              });
+            } else if (job.status === 'error') {
+              toast.error(job.error || 'Download failed');
+              void refreshStatus();
+            } else {
+              void refreshStatus();
+            }
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setActiveJob(null);
+        });
+    }, 900);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [activeJob, applyPatch, modelsInfo?.runtime_installed, refreshStatus, status?.laya?.runtime_installed]);
+
+  const handleStartDownload = async (modelId: string) => {
+    try {
+      const job = await startLayaDownload(modelId);
+      setActiveJob(job);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not start LAYA weights download');
+    }
+  };
+
+  const handleCancelDownload = async () => {
+    if (!activeJob) return;
+    try {
+      const next = await cancelLayaDownloadJob(activeJob.job_id);
+      setActiveJob(next);
+      toast('Download cancelled');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not cancel download');
+    }
+  };
+
+  const handleImportResult = async (res: { kind: string; name: string; path: string; runtime_installed?: boolean }) => {
+    if (res.kind === 'checkpoint') {
+      setCkptInput(res.path);
+      await applyPatch({
+        laya_checkpoint_path: res.path,
+        ...(res.runtime_installed ? { laya_enabled: true } : {}),
+      });
+      toast.success(`Imported checkpoint "${res.name}"`);
+    } else {
+      await refreshStatus();
+      toast.success(`Imported distilled weights "${res.name}" (<2ms CPU ready)`);
+    }
+  };
+
+  const handleImportPathDialog = async (directoryMode: boolean) => {
+    setImporting(true);
+    try {
+      const selected = await openDialog({
+        directory: directoryMode,
+        multiple: false,
+        title: directoryMode ? 'Import LAYA Checkpoint Folder' : 'Import LAYA Weights File (.npz, .zip, .tar.gz)',
+        ...(directoryMode
+          ? {}
+          : {
+              filters: [
+                {
+                  name: 'LAYA Weights & Archives',
+                  extensions: ['npz', 'zip', 'tar', 'gz', 'tgz'],
+                },
+              ],
+            }),
+      });
+      if (typeof selected === 'string' && selected.trim()) {
+        const res = await importLayaWeightsFromPath(selected.trim());
+        await handleImportResult(res);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not import weights');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleWebFileUpload = async (file: File | undefined | null) => {
+    if (!file) return;
+    setImporting(true);
+    try {
+      const res = await uploadLayaWeightsFile(file);
+      await handleImportResult(res);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not upload weights');
+    } finally {
+      setImporting(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleDeleteModel = async (modelId: string, modelPath?: string | null) => {
+    try {
+      await deleteLayaModel(modelId);
+      if (modelPath && ckptInput === modelPath) {
+        setCkptInput('');
+        await applyPatch({ laya_checkpoint_path: null, laya_enabled: false });
+      } else {
+        await refreshStatus();
+      }
+      toast.success(`Removed "${modelId}"`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Could not delete model');
     }
   };
 
@@ -254,30 +422,209 @@ export function DecisionEngineSettingsPanel({
 
         <div className="space-y-3 px-4 py-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label htmlFor="laya-ckpt-input" className="text-xs font-medium text-slate-200">
-              Local LAYA checkpoint directory (no automatic download)
-            </label>
+            <div>
+              <div className="text-xs font-medium text-slate-200">
+                Download &amp; Import LAYA Weights
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-400">
+                Fast distilled weights run at &lt;2 ms on CPU; download or import full LAYA weights below.
+              </div>
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={() => void openExternalUrl('https://nandhakishorm.github.io/laya/staged-adoption/')}
                 className="inline-flex items-center gap-1 text-[11px] font-medium text-[#00df81] hover:underline cursor-pointer"
               >
-                LAYA Setup Guide
+                LAYA Docs
                 <ExternalLink className="size-3" />
               </button>
               <button
                 type="button"
-                onClick={() => void openExternalUrl('https://github.com/NandhaKishorM/laya')}
+                onClick={() => void openExternalUrl('https://huggingface.co/convaiinnovations/laya-typed-decisions')}
                 className="inline-flex items-center gap-1 text-[11px] text-slate-300 hover:text-white hover:underline cursor-pointer"
               >
-                GitHub
+                Hugging Face
                 <ExternalLink className="size-3" />
               </button>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          {status?.distilled_model && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.06] bg-white/[0.02] px-3 py-2 text-[11px]">
+              <div className="flex items-center gap-2 text-slate-300">
+                <CheckCircle2 className="size-3.5 text-[#00df81]" />
+                <span>
+                  Active fast weights:{' '}
+                  <strong className="font-medium text-white">
+                    {status.distilled_model.is_custom ? 'Imported distilled (.npz)' : 'Built-in LAYA-distilled (.npz)'}
+                  </strong>{' '}
+                  <span className="text-slate-500">({formatBytesCompact(status.distilled_model.size_bytes)})</span>
+                </span>
+              </div>
+              {status.distilled_model.is_custom && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await resetDistilledWeights();
+                    await refreshStatus();
+                    toast.success('Reverted to built-in distilled weights');
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] text-slate-300 hover:text-white cursor-pointer"
+                >
+                  <RotateCcw className="size-3" />
+                  Reset default
+                </button>
+              )}
+            </div>
+          )}
+
+          {activeJob && !activeJob.done && (
+            <div className="space-y-2 rounded-lg border border-[#00df81]/30 bg-[#00df81]/[0.06] p-3">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-white">{activeJob.phase}</span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-[11px] text-[#00df81]">
+                    {activeJob.percent}%{' '}
+                    {activeJob.total_bytes > 0
+                      ? `(${formatBytesCompact(activeJob.downloaded_bytes)} / ${formatBytesCompact(activeJob.total_bytes)})`
+                      : ''}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelDownload()}
+                    className="inline-flex items-center gap-1 rounded border border-white/[0.15] bg-white/[0.06] px-2 py-0.5 text-[11px] text-slate-200 hover:bg-white/[0.12] cursor-pointer"
+                  >
+                    <X className="size-3" />
+                    Cancel
+                  </button>
+                </div>
+              </div>
+              <div className="h-1.5 overflow-hidden rounded-full bg-white/[0.08]">
+                <div
+                  className="h-full bg-[#00df81] transition-all duration-300"
+                  style={{ width: `${Math.max(4, activeJob.percent)}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-2">
+            {(modelsInfo?.catalog || []).map((item) => {
+              const isDownloadingThis = Boolean(activeJob && !activeJob.done && activeJob.model_id === item.id);
+              return (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#070a0f]/80 px-3 py-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-xs font-medium text-white">{item.name}</span>
+                      {item.size_mb && (
+                        <span className="font-mono text-[10px] text-slate-400">~{item.size_mb} MB</span>
+                      )}
+                      {item.license && (
+                        <span className="font-mono text-[10px] text-slate-500">{item.license}</span>
+                      )}
+                    </div>
+                    {item.summary && (
+                      <p className="mt-0.5 text-[11px] text-slate-400">{item.summary}</p>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {item.installed ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={saving || item.is_active}
+                          onClick={async () => {
+                            if (!item.installed_path) return;
+                            setCkptInput(item.installed_path);
+                            await applyPatch({
+                              laya_checkpoint_path: item.installed_path,
+                              ...(modelsInfo?.runtime_installed ? { laya_enabled: true } : {}),
+                            });
+                          }}
+                          className={cn(
+                            'h-7 rounded-md px-2.5 text-[11px] font-medium transition-colors cursor-pointer',
+                            item.is_active
+                              ? 'border border-[#00df81]/35 bg-[#00df81]/15 text-[#00df81]'
+                              : 'border border-white/[0.1] bg-white/[0.06] text-white hover:bg-white/[0.12]'
+                          )}
+                        >
+                          {item.is_active ? 'Active' : 'Use'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteModel(item.id, item.installed_path)}
+                          title="Remove downloaded weights"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-rose-300 cursor-pointer"
+                        >
+                          <Trash2 className="size-3.5" />
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={Boolean(activeJob && !activeJob.done) || isDownloadingThis}
+                        onClick={() => void handleStartDownload(item.id)}
+                        className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#00df81]/30 bg-[#00df81]/12 px-2.5 text-[11px] font-medium text-[#00df81] hover:bg-[#00df81]/20 disabled:opacity-45 cursor-pointer"
+                      >
+                        <Download className="size-3" />
+                        Download
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {(modelsInfo?.custom_checkpoints || []).map((item) => (
+              <div
+                key={item.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/[0.07] bg-[#070a0f]/80 px-3 py-2"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-white">{item.name}</div>
+                  <div className="font-mono text-[10px] text-slate-400">
+                    Imported · {formatBytesCompact(item.size_bytes)}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={saving || item.is_active}
+                    onClick={async () => {
+                      if (!item.installed_path) return;
+                      setCkptInput(item.installed_path);
+                      await applyPatch({
+                        laya_checkpoint_path: item.installed_path,
+                        ...(modelsInfo?.runtime_installed ? { laya_enabled: true } : {}),
+                      });
+                    }}
+                    className={cn(
+                      'h-7 rounded-md px-2.5 text-[11px] font-medium cursor-pointer',
+                      item.is_active
+                        ? 'border border-[#00df81]/35 bg-[#00df81]/15 text-[#00df81]'
+                        : 'border border-white/[0.1] bg-white/[0.06] text-white hover:bg-white/[0.12]'
+                    )}
+                  >
+                    {item.is_active ? 'Active' : 'Use'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteModel(item.id, item.installed_path)}
+                    title="Remove imported weights"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-rose-300 cursor-pointer"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 pt-1">
             <input
               id="laya-ckpt-input"
               type="text"
@@ -286,30 +633,46 @@ export function DecisionEngineSettingsPanel({
               placeholder="/path/to/local/laya-typed-decisions"
               className="h-9 min-w-0 flex-1 rounded-lg border border-white/[0.1] bg-[#070a0f] px-3 font-mono text-xs text-white placeholder:text-slate-500 focus:border-[#00df81] focus:outline-none"
             />
-            {isTauri() && (
-              <button
-                type="button"
-                disabled={saving}
-                onClick={async () => {
-                  try {
-                    const selected = await openDialog({
-                      directory: true,
-                      multiple: false,
-                      title: 'Select Local LAYA Checkpoint Directory',
-                    });
-                    if (typeof selected === 'string' && selected.trim()) {
-                      setCkptInput(selected);
-                      await applyPatch({ laya_checkpoint_path: selected.trim() });
-                    }
-                  } catch {
-                    toast.error('Could not open folder picker');
-                  }
-                }}
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 text-xs font-medium text-slate-200 hover:bg-white/[0.08] cursor-pointer"
-              >
-                <FolderOpen className="size-3.5 text-slate-400" />
-                Browse
-              </button>
+            {isTauri() ? (
+              <>
+                <button
+                  type="button"
+                  disabled={saving || importing}
+                  onClick={() => void handleImportPathDialog(true)}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 text-xs font-medium text-slate-200 hover:bg-white/[0.08] cursor-pointer"
+                >
+                  <FolderOpen className="size-3.5 text-slate-400" />
+                  Import Folder
+                </button>
+                <button
+                  type="button"
+                  disabled={saving || importing}
+                  onClick={() => void handleImportPathDialog(false)}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 text-xs font-medium text-slate-200 hover:bg-white/[0.08] cursor-pointer"
+                >
+                  <Upload className="size-3.5 text-slate-400" />
+                  Import File
+                </button>
+              </>
+            ) : (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".npz,.zip,.tar,.tar.gz,.tgz"
+                  className="hidden"
+                  onChange={(e) => void handleWebFileUpload(e.target.files?.[0])}
+                />
+                <button
+                  type="button"
+                  disabled={saving || importing}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/[0.1] bg-white/[0.04] px-3 text-xs font-medium text-slate-200 hover:bg-white/[0.08] cursor-pointer"
+                >
+                  <Upload className="size-3.5 text-slate-400" />
+                  Import File
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -321,17 +684,11 @@ export function DecisionEngineSettingsPanel({
             </button>
           </div>
 
-          <div className="rounded-lg bg-white/[0.025] px-3 py-2 text-[11px] leading-relaxed text-slate-400">
-            Optional setup: install <code className="font-mono text-slate-300">laya==0.6.0</code> in your Python runtime, download a checkpoint folder (containing <code className="font-mono text-slate-300">config.json</code> and model weights) following the{' '}
-            <button
-              type="button"
-              onClick={() => void openExternalUrl('https://nandhakishorm.github.io/laya/staged-adoption/')}
-              className="text-[#00df81] hover:underline cursor-pointer"
-            >
-              LAYA documentation
-            </button>
-            , and select that directory above. Leave empty to use built-in deterministic routing.
-          </div>
+          {!status?.laya?.runtime_installed && (
+            <div className="rounded-lg bg-white/[0.025] px-3 py-2 text-[11px] leading-relaxed text-slate-400">
+              Built-in distilled LAYA weights handle fast routing (&lt;2 ms) with zero extra runtime dependencies. To execute full neural Hugging Face checkpoints directly, install <code className="font-mono text-slate-300">laya==0.6.0</code> in your Python environment and toggle the LAYA backend above.
+            </div>
+          )}
 
           {status?.laya?.checkpoint_note && cfg.laya_enabled && (
             <p className="text-[11px] text-amber-300">{status.laya.checkpoint_note}</p>

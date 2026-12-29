@@ -30,6 +30,7 @@ import concurrent.futures
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -39,7 +40,7 @@ import time
 import uuid
 from datetime import datetime
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, unquote, urlencode, urlparse
 
 VIEWPORT_WIDTH = 1280
 VIEWPORT_HEIGHT = 720
@@ -165,8 +166,8 @@ def unsubscribe_browser_updates(
 
 _SEARCH_CONFIG_LOCK = threading.RLock()
 _SEARCH_RUNTIME_CONFIG: dict[str, Any] = {
-    "default_engine": "google",
-    "alternative_engines": ["brave", "duckduckgo", "bing"],
+    "default_engine": "duckduckgo",
+    "alternative_engines": ["brave", "bing", "yahoo"],
     "auto_fallback": True,
     "multi_engine_enabled": True,
     "max_concurrent_searches": 3,
@@ -176,18 +177,29 @@ _SEARCH_RUNTIME_CONFIG: dict[str, Any] = {
     "result_limit": 10,
 }
 
-_GOOGLE_REGION_DOMAINS: dict[str, str] = {
-    "us": "www.google.com",
-    "in": "www.google.co.in",
-    "uk": "www.google.co.uk",
-    "gb": "www.google.co.uk",
-    "ca": "www.google.ca",
-    "au": "www.google.com.au",
-    "de": "www.google.de",
-    "fr": "www.google.fr",
-    "jp": "www.google.co.jp",
-    "sg": "www.google.com.sg",
+# Google Search domains consistently gate headless/automated browsers behind CAPTCHA.
+# Agents never use Google Search; any legacy Google engine preference maps to CAPTCHA-free alternatives.
+_DISALLOWED_AGENT_GOOGLE_MAP: dict[str, str] = {
+    "google": "duckduckgo",
+    "google_scholar": "duckduckgo",
+    "google_news": "bing_news",
+    "google_images": "brave",
+    "google_videos": "youtube",
+    "google_patents": "duckduckgo",
+    "google_books": "duckduckgo",
 }
+
+
+def map_agent_search_engine(engine: Optional[str]) -> str:
+    """Normalize an engine ID for agents, remapping disallowed Google Search engines."""
+    eng = (engine or "").strip().lower()
+    if not eng:
+        return "duckduckgo"
+    if eng in _DISALLOWED_AGENT_GOOGLE_MAP:
+        return _DISALLOWED_AGENT_GOOGLE_MAP[eng]
+    if eng.startswith("google_"):
+        return "duckduckgo"
+    return eng
 
 
 def get_search_runtime_config() -> dict[str, Any]:
@@ -197,21 +209,21 @@ def get_search_runtime_config() -> dict[str, Any]:
 
 def update_search_runtime_config(patch: dict[str, Any]) -> dict[str, Any]:
     valid_engines = {
-        "google", "brave", "duckduckgo", "bing", "yahoo", "yandex", "baidu", "startpage",
-        "google_scholar", "google_news", "google_images", "google_patents", "google_books",
-        "bing_news", "serpapi",
+        "duckduckgo", "brave", "bing", "yahoo", "yandex", "baidu", "startpage",
+        "bing_news", "youtube", "serpapi",
     }
     with _SEARCH_CONFIG_LOCK:
         if isinstance(patch.get("default_engine"), str):
-            eng = patch["default_engine"].strip().lower()
+            eng = map_agent_search_engine(patch["default_engine"])
             if eng in valid_engines:
                 _SEARCH_RUNTIME_CONFIG["default_engine"] = eng
         if isinstance(patch.get("alternative_engines"), list):
-            _SEARCH_RUNTIME_CONFIG["alternative_engines"] = [
-                str(e).strip().lower()
-                for e in patch["alternative_engines"]
-                if str(e).strip().lower() in valid_engines
-            ]
+            alts: list[str] = []
+            for raw in patch["alternative_engines"]:
+                eng = map_agent_search_engine(str(raw))
+                if eng in valid_engines and eng not in alts:
+                    alts.append(eng)
+            _SEARCH_RUNTIME_CONFIG["alternative_engines"] = alts
         if "auto_fallback" in patch:
             _SEARCH_RUNTIME_CONFIG["auto_fallback"] = bool(patch["auto_fallback"])
         if "multi_engine_enabled" in patch:
@@ -235,6 +247,156 @@ def update_search_runtime_config(patch: dict[str, Any]) -> dict[str, Any]:
         return dict(_SEARCH_RUNTIME_CONFIG)
 
 
+_TYPO_FIXES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:billionairs|billionars|billonaires?|billionares?)\b", re.I), "billionaires"),
+    (re.compile(r"\b(?:millionairs|millonaires?|millionares?)\b", re.I), "millionaires"),
+    (re.compile(r"\bpepole\b", re.I), "people"),
+    (re.compile(r"\brichect\b", re.I), "richest"),
+    (re.compile(r"\bdetials\b", re.I), "details"),
+    (re.compile(r"\bstatistcs\b", re.I), "statistics"),
+    (re.compile(r"\breserch\b", re.I), "research"),
+    (re.compile(r"\bcomparision\b", re.I), "comparison"),
+    (re.compile(r"\btech?nol+ogy\b|\btechonlogy\b", re.I), "technology"),
+    (re.compile(r"\bperformence\b", re.I), "performance"),
+    (re.compile(r"\bartifical\b", re.I), "artificial"),
+    (re.compile(r"\binteligence\b|\bintelligance\b", re.I), "intelligence"),
+    (re.compile(r"\bcompaines\b", re.I), "companies"),
+    (re.compile(r"\bcountires\b|\bcoutries\b", re.I), "countries"),
+    (re.compile(r"\binfomation\b|\binformaton\b", re.I), "information"),
+)
+
+_SEARCH_ACTION_PREFIX_RE = re.compile(
+    r"^(?:please\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+)?"
+    r"(?:"
+    r"(?:create|generate|make|build|write|produce|export|prepare|give\s+me|find\s+me|show\s+me|"
+    r"search(?:\s+and\s+(?:open|play|watch))?(?:\s+the\s+web|\s+online|\s+google|\s+youtube|\s+internet)?\s*(?:for)?|"
+    r"look\s+up)\s+"
+    r"|"
+    r"(?:open(?:\s+up)?|play|watch)\s+(?=(?:(?:an|a|the|some|me)\s+)?(?:[\w'&.-]+\s+){0,2}(?:video|videos|clip|clips|song|songs|music|track|tracks|audio|podcast|playlist|tutorial|tutorials|movie|youtube)\b)"
+    r")"
+    r"(?:(?:an|a|the)\b\s+)?(?:(?:detailed|comprehensive|professional|polished|complete|quick|good|best)\b\s+)?",
+    re.I,
+)
+
+_ARTIFACT_WRAPPER_RE = re.compile(
+    r"^(?:(?:excel|xlsx|pdf|csv|word|powerpoint)\s+)?"
+    r"(?:sheets?|spreadsheets?|workbooks?|worksheets?|reports?|documents?|pdfs?|tables?|charts?|"
+    r"dashboards?|presentations?|slides?|study\s+guides?|literature\s+reviews?|research\s+papers?|lists?|"
+    r"videos?|clips?|songs?|music|tracks?|tutorials?)\s+"
+    r"(?:for|of|on|about|with|regarding|explaining|showing|demonstrating)\s+",
+    re.I,
+)
+
+_TRAILING_ARTIFACT_NOISE_RE = re.compile(
+    r"\s*(?:list\s+)?(?:with\s+(?:their|all|full|complete)?\s*details|with\s+sources|"
+    r"in\s+(?:an?\s+)?(?:excel|xlsx|pdf|sheet|spreadsheet|workbook|table|chart)(?:\s+format)?|"
+    r"and\s+(?:all\s+)?(?:their\s+)?details|step\s+by\s+step)\s*$",
+    re.I,
+)
+
+
+def optimize_search_query(raw_query: str) -> str:
+    """
+    Convert conversational prompts or artifact requests (e.g. 'sheets for billionairs',
+    'Create an excel sheet with top richest people list with their details') into clean,
+    typo-corrected, high-signal search keywords while preserving explicit queries verbatim.
+    """
+    text = re.sub(r"\s+", " ", (raw_query or "").strip())
+    if not text:
+        return ""
+    if text.startswith(('"', "http://", "https://")) or any(
+        op in text.lower() for op in ("site:", "filetype:", "intitle:", "inurl:")
+    ):
+        return text
+
+    had_artifact_wrapper = False
+    cleaned = text
+    for _ in range(3):
+        prev = cleaned
+        after_action = _SEARCH_ACTION_PREFIX_RE.sub("", cleaned).strip(" .,:;-")
+        if after_action != cleaned:
+            had_artifact_wrapper = True
+            cleaned = after_action
+        after_art = _ARTIFACT_WRAPPER_RE.sub("", cleaned).strip(" .,:;-")
+        if after_art != cleaned:
+            had_artifact_wrapper = True
+            cleaned = after_art
+        after_tail = _TRAILING_ARTIFACT_NOISE_RE.sub("", cleaned).strip(" .,:;-")
+        if after_tail != cleaned:
+            had_artifact_wrapper = True
+            cleaned = after_tail
+        if cleaned == prev:
+            break
+
+    if not cleaned:
+        cleaned = text
+
+    for pat, repl in _TYPO_FIXES:
+        cleaned = pat.sub(repl, cleaned)
+
+    low = cleaned.lower()
+    words = cleaned.split()
+    if had_artifact_wrapper and len(words) <= 4:
+        if re.search(r"\b(billionaires?|millionaires?|richest|wealthiest|net\s+worth)\b", low):
+            if "net worth" not in low:
+                cleaned = f"{cleaned} list net worth"
+            elif "list" not in low and "ranking" not in low:
+                cleaned = f"{cleaned} ranking list"
+        elif re.search(r"\b(top|best|largest|biggest|highest|countries|companies|cities|ranked)\b", low) and "list" not in low and "ranking" not in low:
+            cleaned = f"{cleaned} ranking list data"
+
+    return cleaned
+
+
+def unwrap_serp_url(raw_url: str) -> str:
+    """Resolve search-engine redirect URLs (Bing /ck/a, DuckDuckGo /l/?uddg=, Google /url, Yahoo RU=)."""
+    url = (raw_url or "").strip()
+    if not url:
+        return ""
+    if url.startswith("//"):
+        url = f"https:{url}"
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        qs = parse_qs(parsed.query or "")
+
+        if "bing.com" in host and path.startswith("/ck/a"):
+            u_vals = qs.get("u") or []
+            if u_vals:
+                tok = u_vals[0]
+                if tok.startswith("a1") and len(tok) > 2:
+                    payload = tok[2:]
+                    pad = "=" * ((4 - len(payload) % 4) % 4)
+                    try:
+                        decoded = base64.urlsafe_b64decode(payload + pad).decode("utf-8", errors="ignore")
+                        if decoded.startswith(("http://", "https://")):
+                            return decoded
+                    except Exception:
+                        pass
+
+        if "duckduckgo.com" in host and path.startswith("/l/"):
+            uddg = qs.get("uddg") or []
+            if uddg and uddg[0].startswith(("http://", "https://")):
+                return unquote(uddg[0])
+
+        if "google." in host and path == "/url":
+            for param in ("q", "url"):
+                vals = qs.get(param) or []
+                if vals and vals[0].startswith(("http://", "https://")):
+                    return vals[0]
+
+        if "search.yahoo.com" in host:
+            m = re.search(r"/RU=([^/]+)/RK=", url)
+            if m:
+                decoded = unquote(m.group(1))
+                if decoded.startswith(("http://", "https://")):
+                    return decoded
+    except Exception:
+        pass
+    return url
+
+
 def build_search_engine_url(
     query: str,
     *,
@@ -246,9 +408,9 @@ def build_search_engine_url(
     result_limit: Optional[int] = None,
     page: int = 1,
 ) -> str:
-    """Build a search URL for the configured engine (Google by default)."""
+    """Build a CAPTCHA-free search URL for the configured agent engine (DuckDuckGo by default)."""
     cfg = get_search_runtime_config()
-    eng = (engine or cfg.get("default_engine") or "google").strip().lower()
+    eng = map_agent_search_engine(engine or cfg.get("default_engine") or "duckduckgo")
     lang = (language or cfg.get("language") or "en").strip().lower()
     reg = (region if region is not None else cfg.get("region") or "us").strip().lower()
     safe = (safe_search or cfg.get("safe_search") or "moderate").strip().lower()
@@ -256,37 +418,8 @@ def build_search_engine_url(
     q = (query or "").strip()
     start_offset = max(0, (max(1, page) - 1) * limit)
 
-    tbs_map = {"day": "qdr:d", "week": "qdr:w", "month": "qdr:m", "year": "qdr:y"}
-    tbs_val = tbs_map.get((time_range or "").lower())
-
-    if eng == "google_scholar":
-        params = {"q": q, "hl": lang}
-        if start_offset:
-            params["start"] = str(start_offset)
-        return f"https://scholar.google.com/scholar?{urlencode(params)}"
-
-    if eng in ("google", "google_news", "google_images", "google_patents", "google_books"):
-        if eng == "google_patents":
-            return f"https://patents.google.com/?{urlencode({'q': q, 'oq': q})}"
-        domain = _GOOGLE_REGION_DOMAINS.get(reg, "www.google.com")
-        params: dict[str, str] = {"q": q, "hl": lang}
-        if reg and len(reg) == 2:
-            params["gl"] = reg
-        if safe == "strict":
-            params["safe"] = "active"
-        elif safe == "off":
-            params["safe"] = "off"
-        if eng == "google_news":
-            params["tbm"] = "nws"
-        elif eng == "google_images":
-            params["tbm"] = "isch"
-        elif eng == "google_books":
-            params["tbm"] = "bks"
-        if tbs_val:
-            params["tbs"] = tbs_val
-        if start_offset:
-            params["start"] = str(start_offset)
-        return f"https://{domain}/search?{urlencode(params)}"
+    if eng == "youtube":
+        return f"https://www.youtube.com/results?{urlencode({'search_query': q})}"
 
     if eng == "brave":
         params = {"q": q, "source": "web"}
@@ -300,7 +433,7 @@ def build_search_engine_url(
         params = {"q": q}
         if reg and len(reg) == 2:
             params["kl"] = f"{reg}-{lang}"
-        return f"https://duckduckgo.com/?{urlencode(params)}"
+        return f"https://html.duckduckgo.com/html/?{urlencode(params)}"
 
     if eng in ("bing", "bing_news"):
         params = {"q": q, "setlang": lang}
@@ -321,7 +454,10 @@ def build_search_engine_url(
     if eng == "startpage":
         return f"https://www.startpage.com/sp/search?{urlencode({'query': q, 'language': lang})}"
 
-    return f"https://www.google.com/search?{urlencode({'q': q, 'hl': lang})}"
+    params = {"q": q}
+    if reg and len(reg) == 2:
+        params["kl"] = f"{reg}-{lang}"
+    return f"https://html.duckduckgo.com/html/?{urlencode(params)}"
 
 
 def _normalize_url(raw_url: str) -> str:
@@ -329,12 +465,31 @@ def _normalize_url(raw_url: str) -> str:
     if not url:
         raise ValueError("URL is required for browser_navigate.")
     if url.startswith("search://"):
-        q = url[len("search://"):].strip()
+        q = optimize_search_query(url[len("search://"):].strip())
         return build_search_engine_url(q)
     if not url.startswith(("http://", "https://", "about:", "data:")):
         if " " in url or ("." not in url and not url.startswith("localhost")):
-            return build_search_engine_url(url)
+            return build_search_engine_url(optimize_search_query(url))
         url = f"https://{url}"
+
+    # Block agent navigation to Google Search / Google Scholar / Google Patents (triggers CAPTCHA)
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        is_google_search_host = (
+            re.match(r"^(?:www\.)?google\.", host)
+            or host.startswith(("scholar.google.", "patents.google.", "news.google.", "books.google.", "images.google."))
+        )
+        if is_google_search_host and path in ("", "/", "/search", "/scholar", "/sorry/index", "/webhp", "/imghp", "/videohp"):
+            qs = parse_qs(parsed.query)
+            q_val = (qs.get("q") or [""])[0].strip()
+            if q_val:
+                target_eng = "bing_news" if (host.startswith("news.google.") or qs.get("tbm") == ["nws"]) else ("youtube" if qs.get("tbm") == ["vid"] else "duckduckgo")
+                return build_search_engine_url(optimize_search_query(q_val) or q_val, engine=target_eng)
+            return "https://html.duckduckgo.com/html/"
+    except Exception:
+        pass
     return url
 
 
@@ -348,6 +503,7 @@ def _detect_bot_challenge(url: str, title: str, text: str, dom_hit: str = "") ->
         marker in low_url
         for marker in (
             "/sorry/",
+            "consent.google.",
             "challenges.cloudflare.com",
             "captcha",
             "bot-check",
@@ -367,6 +523,7 @@ def _detect_bot_challenge(url: str, title: str, text: str, dom_hit: str = "") ->
         "one more step",
         "pardon our interruption",
         "robot check",
+        "before you continue to google",
     )
     for m in title_markers:
         if m in low_title:
@@ -384,6 +541,7 @@ def _detect_bot_challenge(url: str, title: str, text: str, dom_hit: str = "") ->
             "press & hold",
             "human verification",
             "pardon our interruption",
+            "before you continue to google",
         )
         for m in body_markers:
             if m in low_text:
@@ -866,6 +1024,7 @@ class _ObscuraWorkerThread:
         self._obscura_runtime_dir: Optional[tempfile.TemporaryDirectory[str]] = None
         self._obscura_log_handle: Any = None
         self._cdp_ws_url: Optional[str] = None
+        self._obscura_allow_private: bool = False
 
         self._pw: Any = None
         self._browser: Any = None
@@ -875,7 +1034,12 @@ class _ObscuraWorkerThread:
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._start_lock:
-            if self._thread and self._thread.is_alive() and self._loop is not None:
+            if (
+                self._thread
+                and self._thread.is_alive()
+                and self._loop is not None
+                and not self._loop.is_closed()
+            ):
                 return self._loop
             self._ready_event.clear()
             self._thread = threading.Thread(
@@ -885,7 +1049,7 @@ class _ObscuraWorkerThread:
             )
             self._thread.start()
         self._ready_event.wait(timeout=10.0)
-        if self._loop is None:
+        if self._loop is None or self._loop.is_closed():
             raise RuntimeError("Obscura asyncio worker loop failed to initialize")
         return self._loop
 
@@ -898,12 +1062,17 @@ class _ObscuraWorkerThread:
         try:
             loop.run_forever()
         finally:
-            pending = asyncio.all_tasks(loop)
-            for task in pending:
-                task.cancel()
-            if pending:
-                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-            loop.close()
+            try:
+                pending = asyncio.all_tasks(loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.close()
+            finally:
+                if self._loop is loop:
+                    self._loop = None
+                    self._browser_lock = None
 
     def _read_obscura_log_tail(self, log_path: pathlib.Path, max_chars: int = 1200) -> str:
         try:
@@ -944,14 +1113,21 @@ class _ObscuraWorkerThread:
             self._obscura_runtime_dir = None
 
     async def _ensure_obscura_server(self) -> str:
+        want_private = os.getenv("PRISM_OBSCURA_ALLOW_PRIVATE_NETWORK", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         if (
             self._obscura_proc is not None
             and self._obscura_proc.poll() is None
             and self._cdp_ws_url
+            and self._obscura_allow_private == want_private
         ):
             return self._cdp_ws_url
 
         self._stop_obscura_process()
+        self._obscura_allow_private = want_private
         obscura_bin = get_obscura_binary_path()
         runtime_dir = tempfile.TemporaryDirectory(prefix="prism-obscura-")
         runtime_path = pathlib.Path(runtime_dir.name)
@@ -1272,18 +1448,26 @@ class _ObscuraWorkerThread:
         return fut.result(timeout=timeout)
 
     def shutdown(self) -> None:
-        if self._thread and self._thread.is_alive() and self._loop and not self._loop.is_closed():
+        thread = self._thread
+        loop = self._loop
+        if thread and thread.is_alive() and loop and not loop.is_closed():
             try:
                 self.submit(self._close_all, timeout=8.0)
             except Exception:
                 self._stop_obscura_process()
             try:
-                self._loop.call_soon_threadsafe(self._loop.stop)
+                loop.call_soon_threadsafe(loop.stop)
             except Exception:
                 pass
-            self._thread.join(timeout=3.0)
+            thread.join(timeout=3.0)
         else:
             self._stop_obscura_process()
+        with self._start_lock:
+            if self._thread is thread:
+                self._thread = None
+            if self._loop is loop:
+                self._loop = None
+                self._browser_lock = None
 
 
 _OBSCURA_THREAD = _ObscuraWorkerThread()
@@ -1377,6 +1561,7 @@ _STRUCTURED_EXTRACT_JS = """({ selector, includeLinks, selectors, maxTextChars }
     let serpEngine = null;
     if (!selector) {
         if (host.includes('scholar.google.')) serpEngine = 'google_scholar';
+        else if (host.includes('youtube.com') && path.startsWith('/results')) serpEngine = 'youtube';
         else if (host.includes('google.') && path.startsWith('/search')) serpEngine = 'google';
         else if (host.includes('search.brave.com')) serpEngine = 'brave';
         else if (host.includes('duckduckgo.com') && location.search.includes('q=')) serpEngine = 'duckduckgo';
@@ -1409,15 +1594,26 @@ _STRUCTURED_EXTRACT_JS = """({ selector, includeLinks, selectors, maxTextChars }
         };
 
         if (serpEngine === 'google') {
-            for (const block of Array.from(document.querySelectorAll('#search div.g, #rso > div')).slice(0, 20)) {
+            for (const block of Array.from(document.querySelectorAll('#search div.g, #rso > div, #rso div.MjjYud, #rso div.N54PNb')).slice(0, 28)) {
                 const h3 = block.querySelector('h3');
-                const a = (h3 && h3.closest('a[href]')) || block.querySelector('a[href]');
+                const a = (h3 && h3.closest('a[href]')) || block.querySelector('a[jsname="UWckNb"][href]') || block.querySelector('a[href]');
                 const href = a?.href || '';
-                if (!href || href.includes('google.com/search')) continue;
-                const sn = block.querySelector('.VwiC3b, [data-sncf], .IsZvec, .st');
+                if (!href || href.includes('google.com/search') || href.includes('accounts.google.') || href.includes('support.google.')) continue;
+                const sn = block.querySelector('.VwiC3b, [data-sncf], .IsZvec, .st, [style*="-webkit-line-clamp"]');
                 const cite = block.querySelector('cite');
                 pushItem(h3?.innerText || a?.innerText || '', href, sn?.innerText || '', cite?.innerText || '');
                 if (results.length >= 12) break;
+            }
+            if (results.length === 0) {
+                for (const h3 of Array.from(document.querySelectorAll('#search a[href] h3, #rso a[href] h3, main a[href] h3')).slice(0, 20)) {
+                    const a = h3.closest('a[href]');
+                    const href = a?.href || '';
+                    if (!href || href.includes('google.com/search') || href.includes('accounts.google.') || href.includes('support.google.')) continue;
+                    const card = h3.closest('div[data-hveid], div.g, div');
+                    const sn = card?.parentElement?.querySelector('.VwiC3b, [data-sncf], .IsZvec, span');
+                    pushItem(h3.innerText || a?.innerText || '', href, sn?.innerText || '', '');
+                    if (results.length >= 12) break;
+                }
             }
             const abEl = document.querySelector('[data-attrid="wa:/description"], .IZ6rdc, .hgKElc, .Z0LcW');
             if (abEl && cleanText(abEl.innerText)) {
@@ -1437,6 +1633,21 @@ _STRUCTURED_EXTRACT_JS = """({ selector, includeLinks, selectors, maxTextChars }
                     relatedQuestions.push({ question: qText });
                 }
             }
+        } else if (serpEngine === 'youtube') {
+            for (const item of Array.from(document.querySelectorAll('ytd-video-renderer, ytd-reel-item-renderer')).slice(0, 12)) {
+                const a = item.querySelector('a#video-title[href], a[href*="/watch?v="], a[href*="/shorts/"]');
+                const href = a?.href || '';
+                if (!href) continue;
+                const ch = cleanText(item.querySelector('#channel-name, ytd-channel-name')?.innerText || '');
+                pushItem(a?.innerText || a?.getAttribute('title') || '', href, ch, href, { source: ch || 'youtube.com' });
+            }
+            if (results.length === 0) {
+                for (const a of Array.from(document.querySelectorAll('a[href*="/watch?v="]')).slice(0, 12)) {
+                    const titleTxt = cleanText(a.getAttribute('title') || a.innerText || '');
+                    if (titleTxt.length < 4) continue;
+                    pushItem(titleTxt, a.href, '', a.href, { source: 'youtube.com' });
+                }
+            }
         } else if (serpEngine === 'google_scholar') {
             for (const item of Array.from(document.querySelectorAll('.gs_r.gs_or.gs_scl')).slice(0, 12)) {
                 const a = item.querySelector('.gs_rt a[href]');
@@ -1445,24 +1656,27 @@ _STRUCTURED_EXTRACT_JS = """({ selector, includeLinks, selectors, maxTextChars }
                 pushItem(a?.innerText || item.querySelector('.gs_rt')?.innerText || '', a?.href || '', sn, metaLine, { source: metaLine });
             }
         } else if (serpEngine === 'brave') {
-            for (const item of Array.from(document.querySelectorAll('#results .snippet[data-type="web"], #results .fdb')).slice(0, 12)) {
-                const a = item.querySelector('a.result-header, a[href]');
-                const sn = item.querySelector('.snippet-description, .snippet-content');
+            for (const item of Array.from(document.querySelectorAll('#results .snippet[data-type="web"], #results .fdb, #results .snippet')).slice(0, 16)) {
+                const a = item.querySelector('a.result-header, a.heading-serpresult, a[href]');
+                const sn = item.querySelector('.snippet-description, .snippet-content, .content');
                 const cite = item.querySelector('cite, .netloc');
                 pushItem(item.querySelector('.title, .snippet-title')?.innerText || a?.innerText || '', a?.href || '', sn?.innerText || '', cite?.innerText || '');
+                if (results.length >= 12) break;
             }
         } else if (serpEngine === 'duckduckgo') {
-            for (const item of Array.from(document.querySelectorAll('article[data-testid="result"], .result')).slice(0, 12)) {
+            for (const item of Array.from(document.querySelectorAll('article[data-testid="result"], .result, .web-result')).slice(0, 16)) {
                 const a = item.querySelector('a[data-testid="result-title-a"], a.result__a, h2 a[href]');
                 const sn = item.querySelector('[data-result="snippet"], .result__snippet');
                 pushItem(a?.innerText || '', a?.href || '', sn?.innerText || '', a?.href || '');
+                if (results.length >= 12) break;
             }
         } else if (serpEngine === 'bing') {
-            for (const li of Array.from(document.querySelectorAll('#b_results li.b_algo, .news-card')).slice(0, 12)) {
-                const a = li.querySelector('h2 a[href], a.title[href]');
+            for (const li of Array.from(document.querySelectorAll('#b_results li.b_algo, .news-card')).slice(0, 16)) {
+                const a = li.querySelector('h2 a[href], .b_title a[href], a.title[href]');
                 const desc = li.querySelector('.b_caption p, p, .snippet');
                 const cite = li.querySelector('cite, .b_attribution');
                 pushItem(a?.innerText || '', a?.href || '', desc?.innerText || '', cite?.innerText || '');
+                if (results.length >= 12) break;
             }
         } else if (serpEngine === 'yahoo') {
             for (const li of Array.from(document.querySelectorAll('#web ol li .algo, .dd.algo')).slice(0, 12)) {
@@ -1666,14 +1880,30 @@ def execute_browser_extract_structured(
             except Exception as nav_exc:
                 if "timeout" not in str(nav_exc).lower():
                     raise
-            if "bing.com/search" in (page.url or "").lower():
+            cur_low = (page.url or "").lower()
+            if "bing.com/search" in cur_low:
                 try:
                     await page.wait_for_selector("#b_results li.b_algo, #b_results", timeout=2500)
                 except Exception:
                     pass
-            elif "google." in (page.url or "").lower() and "/search" in (page.url or "").lower():
+            elif "google." in cur_low and "/search" in cur_low:
                 try:
-                    await page.wait_for_selector("#search div.g, #rso", timeout=2500)
+                    await page.wait_for_selector("#search div.g, #search a h3, #rso a h3, #rso", timeout=2500)
+                except Exception:
+                    pass
+            elif "youtube.com/results" in cur_low:
+                try:
+                    await page.wait_for_selector("ytd-video-renderer a#video-title, a[href*='/watch?v=']", timeout=2500)
+                except Exception:
+                    pass
+            elif "search.brave.com" in cur_low:
+                try:
+                    await page.wait_for_selector("#results .snippet, #results .fdb", timeout=2500)
+                except Exception:
+                    pass
+            elif "duckduckgo.com" in cur_low:
+                try:
+                    await page.wait_for_selector("article[data-testid='result'], .result, .web-result", timeout=2500)
                 except Exception:
                     pass
 
@@ -1720,6 +1950,22 @@ def execute_browser_extract_structured(
             f"[BROWSER] {target_worker} extracted {cur_url} "
             f"(tables={len(data.get('tables') or [])}, status={inaccessible_reason or 'ok'})"
         )
+        raw_sr = list(data.get("search_results") or [])
+        cleaned_sr = []
+        for sr in raw_sr:
+            item = dict(sr)
+            if item.get("href"):
+                item["href"] = unwrap_serp_url(str(item["href"]))
+            cleaned_sr.append(item)
+
+        raw_links = list(data.get("links") or [])
+        cleaned_links = []
+        for lnk in raw_links:
+            item = dict(lnk)
+            if item.get("href"):
+                item["href"] = unwrap_serp_url(str(item["href"]))
+            cleaned_links.append(item)
+
         return {
             "ok": inaccessible_reason is None,
             "status": "blocked_captcha" if challenge_reason else ("inaccessible" if inaccessible_reason else "extracted"),
@@ -1731,8 +1977,8 @@ def execute_browser_extract_structured(
             "text": text,
             "paragraphs": list(data.get("paragraphs") or []),
             "tables": list(data.get("tables") or []),
-            "links": list(data.get("links") or []),
-            "search_results": list(data.get("search_results") or []),
+            "links": cleaned_links,
+            "search_results": cleaned_sr,
             "serp_engine": data.get("serp_engine"),
             "answer_box": data.get("answer_box"),
             "knowledge_graph": data.get("knowledge_graph"),
@@ -1833,14 +2079,20 @@ def execute_browser_tool(
             except Exception as nav_exc:
                 if "timeout" not in str(nav_exc).lower():
                     raise
-            if "bing.com/search" in (page.url or "").lower():
+            nav_low = (page.url or "").lower()
+            if "bing.com/search" in nav_low:
                 try:
                     await page.wait_for_selector("#b_results li.b_algo, #b_results", timeout=2000)
                 except Exception:
                     pass
-            elif "google." in (page.url or "").lower() and "/search" in (page.url or "").lower():
+            elif "google." in nav_low and "/search" in nav_low:
                 try:
-                    await page.wait_for_selector("#search div.g, #rso", timeout=2000)
+                    await page.wait_for_selector("#search div.g, #search a h3, #rso a h3, #rso", timeout=2000)
+                except Exception:
+                    pass
+            elif "duckduckgo.com" in nav_low:
+                try:
+                    await page.wait_for_selector("article[data-testid='result'], .result, .web-result", timeout=2000)
                 except Exception:
                     pass
 

@@ -271,6 +271,17 @@ class VoiceServiceTests(unittest.TestCase):
         rec.cancel()
         self.assertFalse(rec.get_status()["capturing"])
 
+    def test_native_playback_and_stop_endpoint(self) -> None:
+        with patch.object(voice_service.shutil, "which", return_value=None):
+            with self.assertRaises(voice_service.VoiceError) as ctx:
+                voice_service.play_wav_native(_make_pcm16_wav(np.full(1600, 0.1, dtype=np.float32)))
+            self.assertEqual(ctx.exception.code, "playback_failed")
+
+        with TestClient(self.app_mod.app) as client:
+            stop_res = client.post("/api/voice/stop-playback")
+            self.assertEqual(stop_res.status_code, 200)
+            self.assertTrue(stop_res.json()["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

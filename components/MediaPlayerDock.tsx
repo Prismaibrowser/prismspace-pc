@@ -252,7 +252,7 @@ export function MediaPlayerDock() {
           exit={{ opacity: 0, y: 10, scale: 0.98 }}
           transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
           aria-label="PrismSpace Media Player"
-          className={`fixed bottom-20 right-4 z-[950] overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0c0f15]/95 text-slate-100 shadow-[0_24px_64px_rgba(0,0,0,0.8)] backdrop-blur-xl sm:bottom-[92px] sm:right-[30px] ${
+          className={`fixed bottom-20 right-4 z-[1300] overflow-hidden rounded-2xl border border-white/[0.1] bg-[#0c0f15]/95 text-slate-100 shadow-[0_24px_64px_rgba(0,0,0,0.8)] backdrop-blur-xl sm:bottom-[92px] sm:right-[30px] ${
             track.mediaType === 'audio' || minimized
               ? 'w-[min(92vw,360px)]'
               : expandedVideo

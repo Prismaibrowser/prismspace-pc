@@ -31,6 +31,7 @@ from typing import Any, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from distilled_decision_model import get_distilled_classifier
+from media_tools import is_media_request_objective
 from typed_decision_adapter import get_laya_adapter
 
 DECISION_SCHEMA_VERSION = "1.0.0"
@@ -179,9 +180,9 @@ _CODING_RE = re.compile(
 )
 _TOOL_RE = re.compile(
     r"\b(browser|navigate|click|scrape|crawl|screenshot|extract|gmail|email|gdrive|google\s*drive|gdocs|gsheets|calendar|github|sqlite|terminal|shell|command|read_file|write_file|search_files|mcp|"
-    r"play\s+(?:[\w'&.-]+\s+){0,4}(?:song|music|track|video|audio|playlist|youtube|spotify|vimeo|mp3|mp4|wav|webm|flac|file)|"
+    r"(?:search(?:\s+and)?\s+)?(?:play|open|watch|find|look\s+up|put\s+on|stream|load)\s+(?:a\s+|an\s+|the\s+|some\s+)?(?:[\w'&.-]+\s+){0,4}(?:song|music|track|video|clip|audio|podcast|playlist|youtube|spotify|vimeo|mp3|mp4|wav|webm|flac|file)|"
     r"listen\s+to\b|watch\s+(?:[\w'&.-]+\s+){0,4}(?:video|clip|youtube)|"
-    r"on\s+(?:youtube|spotify|netflix|soundcloud|twitch|vimeo)|"
+    r"on\s+(?:youtube|spotify|netflix|soundcloud|twitch|vimeo|dailymotion|bilibili)|"
     r"pause\s+(?:music|song|video|playback|media)|resume\s+(?:music|song|video|playback|media)|"
     r"(?:next|previous)\s+(?:song|track)|mute\s+(?:audio|volume|media)|unmute|"
     r"open\s+.+\s+in\s+(?:the\s+)?browser)\b",
@@ -562,7 +563,8 @@ class DecisionEngine:
         words = len(low.split())
         urls = _URL_RE.findall(stripped)
         has_coding = bool(_CODING_RE.search(low))
-        has_tool = bool(_TOOL_RE.search(low) or urls)
+        is_media_task = is_media_request_objective(stripped)
+        has_tool = bool(_TOOL_RE.search(low) or urls or is_media_task)
         has_research = bool(_RESEARCH_RE.search(low))
         has_planning = bool(_PLANNING_RE.search(low))
         has_data = bool(_DATA_ANALYSIS_RE.search(low))
@@ -673,6 +675,24 @@ class DecisionEngine:
                         else "Focused single-unit coding task."
                     ],
                 }
+
+        # 3b. Single-worker media / video / audio search & playback requests
+        if is_media_task and not has_coding and not has_parallel_cue:
+            return {
+                "task_category": "tool_operation",
+                "task_complexity": 1,
+                "requires_parallelization": False,
+                "requires_decomposition": False,
+                "requires_specialist": False,
+                "requires_human_review": safety_required,
+                "retry_recommendation": "request_human_review" if safety_required else "retry_corrected_plan",
+                "needs_browser": True,
+                "needs_tools": True,
+                "skip_planning_overhead": False,
+                "tab_mode_hint": "same_tab",
+                "confidence": 0.90,
+                "reasons": ["Media search/playback task handled cleanly by a single browser+media worker."],
+            }
 
         # 4. Clear comparative / multi-URL research
         if (has_research or has_parallel_cue) and (len(urls) >= 2 or re.search(r"\b(compare|versus|vs\.?)\b", low)):

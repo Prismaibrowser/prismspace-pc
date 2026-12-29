@@ -12,7 +12,7 @@
  * Shows live agent status, log streaming, HITL controls, and a task launcher.
  */
 
-import { useState, useEffect, useRef, useCallback, useMemo, type ReactNode } from 'react';
+import { Component, useState, useEffect, useRef, useCallback, useMemo, type ReactNode } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { BorderBeam } from 'border-beam';
 import { AgentSwarmIcon } from '@/components/tools/ToolIcons';
@@ -551,6 +551,48 @@ function TransferProgress({ status, onCancel }: { status: TransferStatus | null;
   );
 }
 
+class OrpoPanelErrorBoundary extends Component<
+  { children: ReactNode; onRetry?: () => void },
+  { error: Error | null }
+> {
+  constructor(props: { children: ReactNode; onRetry?: () => void }) {
+    super(props);
+    this.state = { error: null };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="flex h-full items-center justify-center p-6">
+          <div className="max-w-md rounded-xl border border-rose-400/30 bg-rose-500/10 p-5 text-center space-y-3">
+            <AlertCircle className="mx-auto size-6 text-rose-300" />
+            <h3 className="text-sm font-semibold text-white">Evaluate view hit an unexpected error</h3>
+            <p className="text-xs text-rose-200/80 break-words">
+              {this.state.error.message || 'Could not render performance view.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ error: null });
+                this.props.onRetry?.();
+              }}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#00df81] px-3.5 text-xs font-semibold text-[#06190e] hover:opacity-90 cursor-pointer"
+            >
+              <RefreshCw className="size-3.5" />
+              Reload Evaluate
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 // ── View types ──────────────────────────────────────────────────────────────
 type SwarmView = 'launch' | 'runs' | 'improvements' | 'settings';
 type InspectorTab = 'dag' | 'documents' | 'browser' | 'workspace' | 'logs' | 'checkpoints' | 'output';
@@ -1066,6 +1108,8 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
   const [orpoFeedbackByRun, setOrpoFeedbackByRun] = useState<Record<string, 'good' | 'bad'>>({});
   const [flaggingRunId, setFlaggingRunId] = useState<string | null>(null);
   const [flagNote, setFlagNote] = useState('');
+  const [chatFlagId, setChatFlagId] = useState<string | null>(null);
+  const [chatFlagNote, setChatFlagNote] = useState('');
   const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const [memoryStatus, setMemoryStatus] = useState<OrpoStatus | null>(null);
   const [learnedIssues, setLearnedIssues] = useState<OrpoMistake[]>([]);
@@ -1085,12 +1129,54 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
     }
   }, []);
 
+  const handleRateAgentRun = useCallback(
+    async (
+      agent: SwarmAgent,
+      rating: 'good' | 'bad',
+      note = '',
+      contentOverride?: string,
+    ) => {
+      setSubmittingFeedback(true);
+      try {
+        const text = (contentOverride ?? agent.result ?? '').trim();
+        await submitOrpoFeedback({
+          prompt: agent.objective || 'Agent Swarm run',
+          rating,
+          run_id: agent.id,
+          note: note.trim(),
+          chosen: rating === 'good' ? text : '',
+          rejected: rating === 'bad' ? text : '',
+          task_mode: agent.semantic_plan?.tab_mode ?? 'general',
+          provider: agent.provider,
+          model: agent.model,
+        });
+        setOrpoFeedbackByRun((prev) => ({ ...prev, [agent.id]: rating }));
+        setFlaggingRunId(null);
+        setFlagNote('');
+        setChatFlagId(null);
+        setChatFlagNote('');
+        toast.success(
+          rating === 'good'
+            ? 'Saved 👍 to ORPO learning memory'
+            : 'Saved 👎 so agents avoid this mistake next time',
+        );
+        void refreshRunMemory();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : 'Could not save feedback');
+      } finally {
+        setSubmittingFeedback(false);
+      }
+    },
+    [refreshRunMemory],
+  );
+
   useEffect(() => {
     if (activeView === 'settings') {
       void refreshRunMemory();
     }
   }, [activeView, refreshRunMemory]);
   const autoSwitchedBrowserRef = useRef<string | null>(null);
+  const seenAgentMediaRef = useRef<Set<string>>(new Set());
   const hasLoadedAgentsRef = useRef(false);
 
   const logsEndRef = useRef<HTMLDivElement>(null);
@@ -2084,6 +2170,23 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
       stopStream();
     };
   }, [selectedId, selectedAgent?.status]);
+
+  // Immediately execute newly emitted media_actions (external YouTube/DRM browser handoff or in-app playback)
+  useEffect(() => {
+    if (!selectedAgent?.media_actions?.length) return;
+    const isFreshRun =
+      !isTerminal(selectedAgent.status) ||
+      (prevSelectedStatusRef.current?.id === selectedAgent.id &&
+        !isTerminal(prevSelectedStatusRef.current.status));
+    for (const ev of selectedAgent.media_actions) {
+      const key = `${selectedAgent.id}:${ev.action_id || `${ev.seq ?? ''}:${ev.external_url || ev.stream_url || ev.url || ''}`}`;
+      if (seenAgentMediaRef.current.has(key)) continue;
+      seenAgentMediaRef.current.add(key);
+      if (isFreshRun) {
+        void processMediaActionEvent(ev);
+      }
+    }
+  }, [selectedAgent?.id, selectedAgent?.status, selectedAgent?.media_actions]);
 
   // Stream live Document Intelligence state (Preview, Generation Steps, Research Sources, Output)
   useEffect(() => {
@@ -3131,6 +3234,78 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           {message.role === 'assistant' && linkedAgent && (
                             <SwarmExecutionPlan agent={linkedAgent} compact className="mt-2" />
                           )}
+                          {message.role === 'assistant' && message.status !== 'pending' && (linkedAgent || message.agentId) && (
+                            <div className="mt-2 pt-2 border-t border-white/5 space-y-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[10px] text-white/40">Rate for ORPO</span>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={submittingFeedback}
+                                    onClick={() => {
+                                      if (linkedAgent) {
+                                        void handleRateAgentRun(linkedAgent, 'good', '', message.content);
+                                      }
+                                    }}
+                                    className={cn(
+                                      'inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[10.5px] font-medium transition-colors cursor-pointer',
+                                      linkedAgent && orpoFeedbackByRun[linkedAgent.id] === 'good'
+                                        ? 'border-[#30d158]/45 bg-[#30d158]/15 text-[#30d158]'
+                                        : 'border-white/[0.1] bg-white/[0.04] text-white/70 hover:bg-white/[0.09] hover:text-white',
+                                    )}
+                                    title="Helpful response (teaches ORPO)"
+                                  >
+                                    <ThumbsUp className="size-3" />
+                                    Good
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={submittingFeedback}
+                                    onClick={() => {
+                                      const key = String(message.id);
+                                      setChatFlagId((cur) => (cur === key ? null : key));
+                                      setChatFlagNote('');
+                                    }}
+                                    className={cn(
+                                      'inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[10.5px] font-medium transition-colors cursor-pointer',
+                                      (linkedAgent && orpoFeedbackByRun[linkedAgent.id] === 'bad') ||
+                                        chatFlagId === String(message.id)
+                                        ? 'border-[#ff453a]/45 bg-[#ff453a]/15 text-[#ff6961]'
+                                        : 'border-white/[0.1] bg-white/[0.04] text-white/70 hover:bg-white/[0.09] hover:text-white',
+                                    )}
+                                    title="Needs work (saves mistake rule to ORPO)"
+                                  >
+                                    <ThumbsDown className="size-3" />
+                                    Fix
+                                  </button>
+                                </div>
+                              </div>
+                              {chatFlagId === String(message.id) && linkedAgent && (
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void handleRateAgentRun(linkedAgent, 'bad', chatFlagNote, message.content);
+                                  }}
+                                  className="flex items-center gap-1.5 rounded-md border border-[#ff453a]/25 bg-[#ff453a]/[0.06] p-1.5"
+                                >
+                                  <input
+                                    type="text"
+                                    value={chatFlagNote}
+                                    onChange={(e) => setChatFlagNote(e.target.value)}
+                                    placeholder="What went wrong? (optional)"
+                                    className="min-w-0 flex-1 bg-transparent px-1.5 text-[11px] text-white placeholder:text-white/40 focus:outline-none"
+                                  />
+                                  <button
+                                    type="submit"
+                                    disabled={submittingFeedback}
+                                    className="rounded bg-[#ff453a] px-2 py-0.5 text-[10.5px] font-medium text-white hover:opacity-90 cursor-pointer"
+                                  >
+                                    Save
+                                  </button>
+                                </form>
+                              )}
+                            </div>
+                          )}
                           {canResumeMsg && linkedAgent && (
                             <div className="mt-2 pt-2 flex items-center gap-2 border-t border-white/5">
                               <button
@@ -3503,6 +3678,11 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           agent={selectedAgent}
                           documentState={documentState}
                           onStateUpdated={setDocumentState}
+                          feedbackRating={orpoFeedbackByRun[selectedAgent.id]}
+                          submittingFeedback={submittingFeedback}
+                          onRateFeedback={(rating, note) =>
+                            handleRateAgentRun(selectedAgent, rating, note ?? '')
+                          }
                         />
                       </motion.div>
 
@@ -3649,34 +3829,13 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                                   <button
                                     type="button"
                                     disabled={submittingFeedback}
-                                    onClick={async () => {
-                                      setSubmittingFeedback(true);
-                                      try {
-                                        await submitOrpoFeedback({
-                                          prompt: selectedAgent.objective || 'Agent Swarm run',
-                                          rating: 'good',
-                                          run_id: selectedAgent.id,
-                                          chosen: selectedAgent.result ?? '',
-                                          task_mode: selectedAgent.semantic_plan?.tab_mode ?? 'general',
-                                          provider: selectedAgent.provider,
-                                          model: selectedAgent.model,
-                                        });
-                                        setOrpoFeedbackByRun((prev) => ({ ...prev, [selectedAgent.id]: 'good' }));
-                                        setFlaggingRunId(null);
-                                        toast.success('Feedback saved');
-                                        void refreshRunMemory();
-                                      } catch (err) {
-                                        toast.error(err instanceof Error ? err.message : 'Could not save feedback');
-                                      } finally {
-                                        setSubmittingFeedback(false);
-                                      }
-                                    }}
+                                    onClick={() => void handleRateAgentRun(selectedAgent, 'good')}
                                     className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-all active:scale-[0.97] cursor-pointer ${
                                       orpoFeedbackByRun[selectedAgent.id] === 'good'
                                         ? 'border-[#30d158]/40 bg-[#30d158]/15 text-[#30d158]'
                                         : 'border-white/[0.1] bg-white/[0.05] text-white/75 hover:bg-white/[0.1] hover:text-white'
                                     }`}
-                                    title="Mark output helpful"
+                                    title="Mark output helpful (feeds ORPO)"
                                   >
                                     <ThumbsUp className="size-3.5" />
                                   </button>
@@ -3713,30 +3872,9 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                           </div>
                           {flaggingRunId === selectedAgent.id && (
                             <form
-                              onSubmit={async (e) => {
+                              onSubmit={(e) => {
                                 e.preventDefault();
-                                setSubmittingFeedback(true);
-                                try {
-                                  await submitOrpoFeedback({
-                                    prompt: selectedAgent.objective || 'Agent Swarm run',
-                                    rating: 'bad',
-                                    run_id: selectedAgent.id,
-                                    note: flagNote.trim(),
-                                    rejected: selectedAgent.result ?? '',
-                                    task_mode: selectedAgent.semantic_plan?.tab_mode ?? 'general',
-                                    provider: selectedAgent.provider,
-                                    model: selectedAgent.model,
-                                  });
-                                  setOrpoFeedbackByRun((prev) => ({ ...prev, [selectedAgent.id]: 'bad' }));
-                                  setFlaggingRunId(null);
-                                  setFlagNote('');
-                                  toast.success('Issue saved for future runs');
-                                  void refreshRunMemory();
-                                } catch (err) {
-                                  toast.error(err instanceof Error ? err.message : 'Could not save issue');
-                                } finally {
-                                  setSubmittingFeedback(false);
-                                }
+                                void handleRateAgentRun(selectedAgent, 'bad', flagNote);
                               }}
                               className="mb-4 flex items-center gap-2 rounded-xl border border-[#ff453a]/25 bg-[#ff453a]/[0.06] p-2.5"
                             >
@@ -3836,6 +3974,75 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
                               <p className="text-sm font-medium text-white/75">
                                 Generating output…
                               </p>
+                            </div>
+                          )}
+                          {selectedAgent.result && isTerminal(selectedAgent.status) && (
+                            <div className="mt-4 rounded-xl border border-white/[0.08] bg-white/[0.025] p-4 space-y-3">
+                              <div className="flex flex-wrap items-center justify-between gap-3">
+                                <div>
+                                  <p className="text-xs font-semibold text-white">
+                                    Rate this result for ORPO learning
+                                  </p>
+                                  <p className="text-[11px] text-white/50">
+                                    Thumbs up reinforces what worked; thumbs down saves mistakes so future agents improve.
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    disabled={submittingFeedback}
+                                    onClick={() => void handleRateAgentRun(selectedAgent, 'good')}
+                                    className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-all active:scale-[0.97] cursor-pointer ${
+                                      orpoFeedbackByRun[selectedAgent.id] === 'good'
+                                        ? 'border-[#30d158]/40 bg-[#30d158]/15 text-[#30d158]'
+                                        : 'border-white/[0.1] bg-white/[0.05] text-white/80 hover:bg-white/[0.1] hover:text-white'
+                                    }`}
+                                  >
+                                    <ThumbsUp className="size-3.5" />
+                                    Helpful
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={submittingFeedback}
+                                    onClick={() => {
+                                      setFlaggingRunId((cur) => (cur === selectedAgent.id ? null : selectedAgent.id));
+                                      setFlagNote('');
+                                    }}
+                                    className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-all active:scale-[0.97] cursor-pointer ${
+                                      orpoFeedbackByRun[selectedAgent.id] === 'bad' || flaggingRunId === selectedAgent.id
+                                        ? 'border-[#ff453a]/40 bg-[#ff453a]/15 text-[#ff6961]'
+                                        : 'border-white/[0.1] bg-white/[0.05] text-white/80 hover:bg-white/[0.1] hover:text-white'
+                                    }`}
+                                  >
+                                    <ThumbsDown className="size-3.5" />
+                                    Needs Work
+                                  </button>
+                                </div>
+                              </div>
+                              {flaggingRunId === selectedAgent.id && (
+                                <form
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void handleRateAgentRun(selectedAgent, 'bad', flagNote);
+                                  }}
+                                  className="flex items-center gap-2 rounded-lg border border-[#ff453a]/25 bg-[#ff453a]/[0.06] p-2"
+                                >
+                                  <input
+                                    type="text"
+                                    value={flagNote}
+                                    onChange={(e) => setFlagNote(e.target.value)}
+                                    placeholder="What went wrong or should be improved? (optional)"
+                                    className="min-w-0 flex-1 bg-transparent px-2 text-xs text-white placeholder:text-white/40 focus:outline-none"
+                                  />
+                                  <button
+                                    type="submit"
+                                    disabled={submittingFeedback}
+                                    className="inline-flex h-7 items-center rounded-md bg-[#ff453a] px-3 text-xs font-medium text-white transition-opacity hover:opacity-90 cursor-pointer"
+                                  >
+                                    Save to ORPO
+                                  </button>
+                                </form>
+                              )}
                             </div>
                           )}
                         </div>
@@ -3966,7 +4173,16 @@ export function AgentSwarm({ onClose }: AgentSwarmProps) {
           style={{ willChange: 'transform, opacity' }}
         >
           {activeView === 'improvements' && (
-            <OrpoLoopPanel initialRunId={selectedId} backendOnline={backendOnline} />
+            <OrpoPanelErrorBoundary>
+              <OrpoLoopPanel
+                initialRunId={selectedId}
+                backendOnline={backendOnline}
+                feedbackByRun={orpoFeedbackByRun}
+                onFeedbackRecorded={(runId, rating) =>
+                  setOrpoFeedbackByRun((prev) => ({ ...prev, [runId]: rating }))
+                }
+              />
+            </OrpoPanelErrorBoundary>
           )}
         </motion.div>
 

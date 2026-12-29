@@ -166,7 +166,8 @@ fn is_allowed_external_url(parsed: &url::Url) -> bool {
             || host == "platform.deepseek.com"
             || host == "ollama.com"
             || (host == "huggingface.co"
-                && parsed.path().starts_with("/nvidia/personaplex-7b-v1"))
+                && (parsed.path().starts_with("/nvidia/personaplex-7b-v1")
+                    || parsed.path().starts_with("/convaiinnovations/laya")))
             || (host == "nandhakishorm.github.io" && parsed.path().starts_with("/laya"))
             || (host == "github.com"
                 && (parsed.path().starts_with("/Prismaibrowser/prismspace-pc")
@@ -190,6 +191,9 @@ fn is_allowed_search_url(parsed: &url::Url) -> bool {
                 host,
                 "search.brave.com"
                     | "duckduckgo.com"
+                    | "html.duckduckgo.com"
+                    | "www.youtube.com"
+                    | "youtube.com"
                     | "www.bing.com"
                     | "search.yahoo.com"
                     | "yandex.com"
@@ -939,10 +943,8 @@ pub fn run() {
                     return;
                 }
                 if window.label() == "main" {
-                    let quitting = app
-                        .state::<prism_assistant::PrismAssistantState>()
-                        .quitting
-                        .load(Ordering::Acquire);
+                    let prism_state = app.state::<prism_assistant::PrismAssistantState>();
+                    let quitting = prism_state.quitting.load(Ordering::Acquire);
                     if !quitting {
                         let settings = app.state::<SettingsStore>().get();
                         let keep_in_tray = settings.background.run_in_background
@@ -950,6 +952,14 @@ pub fn run() {
                         if keep_in_tray {
                             api.prevent_close();
                             let _ = window.hide();
+                        } else {
+                            // Hidden prism-assistant window stays mounted, so exit explicitly
+                            // rather than leaving a headless zombie process behind.
+                            api.prevent_close();
+                            prism_state.quitting.store(true, Ordering::Release);
+                            prism_assistant::shutdown_prism_assistant(app);
+                            shutdown_backend_for_update(app);
+                            app.exit(0);
                         }
                     }
                 }
